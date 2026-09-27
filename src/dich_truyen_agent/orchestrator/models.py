@@ -127,6 +127,52 @@ class OrchestratorConfig(BaseModel):
 
         return 5
 
+    @classmethod
+    def resolve_models(
+        cls,
+        explicit_global: str | None = None,
+        explicit_translation: str | None = None,
+        env_file: Path | None = None,
+    ) -> tuple[str, str]:
+        """Resolve (global_model, translation_model) with cascade precedence:
+        CLI explicit -> OS environment variable -> .env file -> fallback defaults.
+        """
+        resolved_global = "gemini-3.8-flash-high"
+        resolved_translation = "gemini-3.8-flash-medium"
+
+        if env_file and env_file.is_file():
+            try:
+                for line in env_file.read_text(encoding="utf-8").splitlines():
+                    line = line.strip()
+                    if line.startswith("#") or not line:
+                        continue
+                    if line.startswith("DICH_TRUYEN_GLOBAL_MODEL="):
+                        val = line.split("=", 1)[1].strip().strip('"').strip("'")
+                        if val:
+                            resolved_global = val
+                    elif line.startswith("DICH_TRUYEN_TRANSLATION_MODEL="):
+                        val = line.split("=", 1)[1].strip().strip('"').strip("'")
+                        if val:
+                            resolved_translation = val
+            except Exception:
+                pass
+
+        env_g = os.environ.get("DICH_TRUYEN_GLOBAL_MODEL")
+        if env_g and env_g.strip():
+            resolved_global = env_g.strip()
+
+        env_t = os.environ.get("DICH_TRUYEN_TRANSLATION_MODEL")
+        if env_t and env_t.strip():
+            resolved_translation = env_t.strip()
+
+        if explicit_global is not None and explicit_global.strip():
+            resolved_global = explicit_global.strip()
+
+        if explicit_translation is not None and explicit_translation.strip():
+            resolved_translation = explicit_translation.strip()
+
+        return resolved_global, resolved_translation
+
 
 class RunPolicy(BaseModel):
     """Execution policy pinned for a run and preserved across pause/resume."""
