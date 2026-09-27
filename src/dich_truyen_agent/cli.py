@@ -987,6 +987,13 @@ def run_orchestrate(args: argparse.Namespace) -> Any:
             explicit_batch_size=batch_size_arg,
             env_file=PROJECT_ROOT / ".env",
         )
+        effective_global_model, effective_translation_model = (
+            OrchestratorConfig.resolve_models(
+                explicit_global=args.agy_model,
+                explicit_translation=args.agy_translation_model,
+                env_file=PROJECT_ROOT / ".env",
+            )
+        )
 
         try:
             config = OrchestratorConfig(
@@ -1013,8 +1020,8 @@ def run_orchestrate(args: argparse.Namespace) -> Any:
                 allow_harness_permission_bypass=getattr(
                     args, "allow_harness_permission_bypass", False
                 ),
-                global_model=args.agy_model,
-                translation_model=args.agy_translation_model,
+                global_model=effective_global_model,
+                translation_model=effective_translation_model,
             )
         except Exception as e:
             return RunOutcome(
