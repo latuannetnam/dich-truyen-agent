@@ -93,6 +93,6 @@ def test_clone_book_for_benchmark(tmp_path: Path):
     with open(target_dir / "state.yaml", encoding="utf-8") as f:
         target_state = yaml.safe_load(f)
     assert target_state["chapters"][0]["raw"]["status"] == "completed"
-    assert target_state["chapters"][0]["translation"]["status"] == "not_started"
+    assert target_state["chapters"][0]["translation"]["status"] == "pending"
     assert target_state["chapters"][0]["translation"]["canonical_path"] is None
     assert (target_dir / "checkpoints" / "crawl-approved.yaml").exists()

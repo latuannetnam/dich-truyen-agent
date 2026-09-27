@@ -92,7 +92,7 @@ def clone_book_for_benchmark(
                 "chapter_id": ch.get("chapter_id"),
                 "raw": ch.get("raw"),
                 "translation": {
-                    "status": "not_started",
+                    "status": "pending",
                     "canonical_path": None,
                     "sha256": None,
                     "updated_at": None,
