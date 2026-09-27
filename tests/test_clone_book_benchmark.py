@@ -61,6 +61,11 @@ def test_clone_book_for_benchmark(tmp_path: Path):
     with open(source_dir / "state.yaml", "w", encoding="utf-8") as f:
         yaml.safe_dump(source_state, f)
 
+    (source_dir / "checkpoints").mkdir()
+    (source_dir / "checkpoints" / "crawl-approved.yaml").write_text(
+        "checkpoint_type: crawl-approved\n", encoding="utf-8"
+    )
+
     # Perform clone
     clone_book_for_benchmark(
         source_dir=source_dir,
@@ -90,3 +95,4 @@ def test_clone_book_for_benchmark(tmp_path: Path):
     assert target_state["chapters"][0]["raw"]["status"] == "completed"
     assert target_state["chapters"][0]["translation"]["status"] == "not_started"
     assert target_state["chapters"][0]["translation"]["canonical_path"] is None
+    assert (target_dir / "checkpoints" / "crawl-approved.yaml").exists()

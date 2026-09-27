@@ -42,6 +42,14 @@ def clone_book_for_benchmark(
             if src_rep.exists():
                 shutil.copy2(src_rep, target_reports / rname)
 
+    # 4b. Copy crawl-approved checkpoint
+    src_crawl_approved = source_dir / "checkpoints" / "crawl-approved.yaml"
+    if src_crawl_approved.exists():
+        (target_dir / "checkpoints").mkdir(parents=True, exist_ok=True)
+        shutil.copy2(
+            src_crawl_approved, target_dir / "checkpoints" / "crawl-approved.yaml"
+        )
+
     # 5. Process book.yaml
     src_book_path = source_dir / "book.yaml"
     if src_book_path.exists():
