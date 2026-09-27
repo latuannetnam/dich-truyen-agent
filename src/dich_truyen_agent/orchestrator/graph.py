@@ -252,7 +252,15 @@ def build_orchestrator_graph(
         )
 
         # Dispatch agent
-        model = config.global_model if config else None
+        model = (
+            resolve_model_for_phase(
+                "profile_repair",
+                global_model=config.global_model,
+                translation_model=config.translation_model,
+            )
+            if config
+            else None
+        )
         runner.run_phase(
             phase="profile_repair",
             workspace=workspace_root,
@@ -516,7 +524,10 @@ def build_orchestrator_graph(
             return {"status": "blocked", "error_message": "book.yaml missing"}
         metadata = load_yaml_model(paths.book, BookMetadata)
 
-        author_unresolved = not metadata.author or metadata.author.strip() in ("", "Unknown")
+        author_unresolved = not metadata.author or metadata.author.strip() in (
+            "",
+            "Unknown",
+        )
         needs_translation = (
             not metadata.translated_title
             or author_unresolved
