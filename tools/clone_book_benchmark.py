@@ -69,11 +69,11 @@ def clone_book_for_benchmark(
 
     with open(target_dir / "glossary.yaml", "w", encoding="utf-8") as f:
         yaml.safe_dump(
-            {"schema_version": glossary_schema, "terms": []}
+            {"schema_version": glossary_schema, "terms": {}}
             if reset_glossary
             else (
                 yaml.safe_load(open(src_glossary_path, encoding="utf-8"))
-                or {"schema_version": 1, "terms": []}
+                or {"schema_version": 1, "terms": {}}
             ),
             f,
             allow_unicode=True,

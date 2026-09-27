@@ -31,7 +31,7 @@ def test_clone_book_for_benchmark(tmp_path: Path):
 
     source_glossary = {
         "schema_version": 1,
-        "terms": [{"source": "仙府", "target": "Tiên Phủ", "category": "term"}],
+        "terms": {"仙府": {"translation": "Tiên Phủ", "category": "term"}},
     }
     with open(source_dir / "glossary.yaml", "w", encoding="utf-8") as f:
         yaml.safe_dump(source_glossary, f)
@@ -88,7 +88,7 @@ def test_clone_book_for_benchmark(tmp_path: Path):
 
     with open(target_dir / "glossary.yaml", encoding="utf-8") as f:
         target_glossary = yaml.safe_load(f)
-    assert target_glossary["terms"] == []
+    assert target_glossary["terms"] == {}
 
     with open(target_dir / "state.yaml", encoding="utf-8") as f:
         target_state = yaml.safe_load(f)
