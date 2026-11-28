@@ -125,7 +125,7 @@ On resume, runtime policy options (start/stop phase, models, scope, timeouts) ar
 
 - `--agy-model <slug>`: Global / profile-repair model slug (default `gemini-4-neon-high`).
 - `--agy-escalation-model <slug>`: Model slug for metadata translation, seed chapters, and retry escalations (default `gemini-4-neon-medium`).
-- `--agy-translation-model <slug>`: Bulk chapter translation model slug (default `gemini-4-hydrogen-low`).
+- `--agy-translation-model <slug>`: Bulk chapter translation model slug (default `gemini-4-hydrogen-medium`).
 - `--seed-chapters <int>`: Initial chapters translated with `--agy-escalation-model` before switching to `--agy-translation-model` (default `3`; `0` disables seed routing).
 - `--quota-floor-5h <float>`: 5-hour quota floor fraction (default `0.10`). When reached, the orchestrator releases its workspace lock, sleeps outside the graph until reset, and resumes automatically unless `--no-quota-wait` is set.
 - `--quota-floor-weekly <float>`: Weekly quota floor fraction (default `0.10`). When reached, the orchestrator pauses safely (`exit code 2`) for `--resume` once quota refreshes.

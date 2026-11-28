@@ -62,7 +62,7 @@ Current versions:
   AZW3, MOBI, and PDF export derivatives via Calibre integration. See ADR-0008.
 - **v2.8 - Agy Ultra zero-credit guard, warm stream-json micro-batches & lean context:**
   Replaces sunset Gemini 3.8 defaults with tiered Gemini 4 routing
-  (`gemini-4-neon-high`, `gemini-4-neon-medium`, `gemini-4-hydrogen-low`), enforces
+  (`gemini-4-neon-high`, `gemini-4-neon-medium`, `gemini-4-hydrogen-medium`), enforces
   session-level `"useG1Credits": false` and ephemeral `--settings` permissions,
   adds 0-token `/usage` quota probing (`UltraQuotaGuard`) with outer-loop 5-hour
   wait and LangGraph 1.2 `durability="sync"` 3-branch resume, introduces warm
@@ -256,7 +256,7 @@ Gemini 4 tiering via `resolve_model_for_phase()`:
 - `metadata_translation`: `escalation_model` (`--agy-escalation-model`, default `gemini-4-neon-medium`).
 - `chapter_translation`: `escalation_model` for leading `seed_chapters` (default `3`) and
   retry attempts (`attempt >= 2`); `translation_model` (`--agy-translation-model`, default
-  `gemini-4-hydrogen-low`) for bulk first-attempt chapters.
+  `gemini-4-hydrogen-medium`) for bulk first-attempt chapters.
 
 The orchestrator coordinates two distinct translation nodes:
 
@@ -1053,7 +1053,7 @@ Implement a coordinated set of quota, runner, context, and quality-gate upgrades
    - **Layer 2 (Zero-Token `/usage` Probe & Outer-Loop 5h Wait):** `UltraQuotaGuard` probes `agy -p "/usage" --output-format json` (explicitly omitting `--disable-slash-commands`) before `metadata_node`, `profile_repair_node`, and each translation batch, parsing `gemini-5h` and `gemini-weekly` buckets from `Gemini Models` (degrading gracefully to `proceed` if buckets are unavailable). Weekly floor (`quota_floor_weekly`, default `0.10`) pauses cleanly (`exit_code=2`). 5-hour floor (`quota_floor_5h`, default `0.10`) transitions to `status="quota_wait_5h"` when `quota_auto_wait_5h=True` (default): `GraphRunner` saves state with `durability="sync"`, `BookOrchestrator` closes `checkpoint.sqlite` (`PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;`), releases `WorkspaceLock`, sleeps interruptibly outside the graph (up to `18,600s` with `+30s` buffer, capped at `2` consecutive cycles without progress), and re-enters via `_run_once_resume()`. Reactive quota/rate-limit errors release the chapter's attempt slot via `AttemptJournal.release()` before re-probing.
    - **LangGraph `1.2.12` 3-Branch Resume (`GraphRunner.run`):** Handles (1) pending `interrupt()` via `Command(resume=...)`, (2) mid-graph recovery (`state_snapshot.next` non-empty) via `invoke(None, durability="sync")`, and (3) resumption from `END` after `paused` / `quota_wait_5h` via an explicit state-reset dictionary (`{"status": "running", ...}`), plus `recursion_limit = max(2000, total_chapters * 2 + 100)`.
 2. **Gemini 4 Tiered Model Routing (`orchestrator/models.py`, `runners/base.py`, `cli.py`):**
-   - Replace Gemini 3.8 defaults with `global_model = "gemini-4-neon-high"` (`--agy-model` / `DICH_TRUYEN_GLOBAL_MODEL`), `escalation_model = "gemini-4-neon-medium"` (`--agy-escalation-model` / `DICH_TRUYEN_SEED_MODEL`), `translation_model = "gemini-4-hydrogen-low"` (`--agy-translation-model` / `DICH_TRUYEN_TRANSLATION_MODEL`), and `seed_chapters = 3` (`--seed-chapters` / `DICH_TRUYEN_SEED_CHAPTERS`), plus `--quota-floor-5h`, `--quota-floor-weekly`, and `--no-quota-wait`.
+   - Replace Gemini 3.8 defaults with `global_model = "gemini-4-neon-high"` (`--agy-model` / `DICH_TRUYEN_GLOBAL_MODEL`), `escalation_model = "gemini-4-neon-medium"` (`--agy-escalation-model` / `DICH_TRUYEN_SEED_MODEL`), `translation_model = "gemini-4-hydrogen-medium"` (`--agy-translation-model` / `DICH_TRUYEN_TRANSLATION_MODEL`, promoted from `gemini-4-hydrogen-low` after the live 3-chapter benchmark gate in `docs/benchmarks/2026-11-28-gemini-4-hydrogen-low-vs-medium.md`), and `seed_chapters = 3` (`--seed-chapters` / `DICH_TRUYEN_SEED_CHAPTERS`), plus `--quota-floor-5h`, `--quota-floor-weekly`, and `--no-quota-wait`.
    - `resolve_model_for_phase()` routes `profile_repair` to `global_model`, `metadata_translation` to `escalation_model`, and `chapter_translation` to `escalation_model` for chapters `<= seed_chapters` or retries (`attempt >= 2`), using `translation_model` for bulk first-attempt chapters. Preflight validates all three model slugs against `agy models`.
 3. **Warm Stream-JSON Micro-Batches & Embedded Prompts (`runners/agy_stream.py`, `graph.py`):**
    - `AgyRunner.open_translation_session()` launches `AgyStreamSession` (`--input-format stream-json --output-format stream-json`) pinned to `project_root` under `WindowsJobObject` (or POSIX process groups), tracking per-turn token and duration deltas into `RunSummary` (`total_usage`, `cache_hit_ratio`, `quota_snapshots`, `quota_wait_events`).

@@ -11,7 +11,7 @@ def test_resolve_models_defaults(monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 
     g_model, t_model = OrchestratorConfig.resolve_models(env_file=non_existent_env)
     assert g_model == "gemini-4-neon-high"
-    assert t_model == "gemini-4-hydrogen-low"
+    assert t_model == "gemini-4-hydrogen-medium"
 
 
 def test_resolve_models_from_env_file(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
@@ -72,7 +72,7 @@ def test_resolve_models_cli_overrides_all(
 
 def test_resolve_model_for_phase_routing():
     g = "gemini-4-neon-high"
-    t = "gemini-4-hydrogen-low"
+    t = "gemini-4-hydrogen-medium"
 
     assert (
         resolve_model_for_phase(
@@ -153,7 +153,7 @@ def test_resolve_escalation_seed_and_quota_settings(
 def test_resolve_model_for_phase_tiered_routing():
     g = "gemini-4-neon-high"
     e = "gemini-4-neon-medium"
-    t = "gemini-4-hydrogen-low"
+    t = "gemini-4-hydrogen-medium"
 
     assert (
         resolve_model_for_phase(

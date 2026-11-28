@@ -8,7 +8,7 @@ plus optional Calibre derivatives.
 Version `2.8.0` introduces **Agy Ultra Zero-Credit Protection** (`useG1Credits: false`,
 0-token `/usage` quota probing, and outer-loop 5-hour reset waits), **Gemini 4
 tiered routing** (`gemini-4-neon-high`, `gemini-4-neon-medium`,
-`gemini-4-hydrogen-low`), **warm `stream-json` micro-batches**, and a **lean
+`gemini-4-hydrogen-medium`), **warm `stream-json` micro-batches**, and a **lean
 2-turn translator pipeline** with shift-left CJK quality checks.
 
 The project is operated through lightweight Python CLI helpers and generated
@@ -63,7 +63,7 @@ DICH_TRUYEN_TRANSLATION_BATCH_SIZE=5
 DICH_TRUYEN_GLOBAL_MODEL=gemini-4-neon-high
 DICH_TRUYEN_SEED_MODEL=gemini-4-neon-medium
 DICH_TRUYEN_SEED_CHAPTERS=3
-DICH_TRUYEN_TRANSLATION_MODEL=gemini-4-hydrogen-low
+DICH_TRUYEN_TRANSLATION_MODEL=gemini-4-hydrogen-medium
 DICH_TRUYEN_QUOTA_FLOOR_5H=0.10
 DICH_TRUYEN_QUOTA_FLOOR_WEEKLY=0.10
 DICH_TRUYEN_QUOTA_AUTO_WAIT_5H=true
@@ -100,7 +100,7 @@ $env:PYTHONUTF8=1
 uv run python main.py orchestrate --url "<source-url>" --slug <book-slug> --style <style> `
   --agy-model gemini-4-neon-high `
   --agy-escalation-model gemini-4-neon-medium `
-  --agy-translation-model gemini-4-hydrogen-low `
+  --agy-translation-model gemini-4-hydrogen-medium `
   --seed-chapters 3 `
   --quota-floor-5h 0.10 `
   --quota-floor-weekly 0.10 `
@@ -111,7 +111,7 @@ uv run python main.py orchestrate --url "<source-url>" --slug <book-slug> --styl
 - `--limit <N>`: Freezes the workspace to the first `N` chapters of the source novel, recording complete source catalog provenance in `reports/source-scope.yaml`.
 - `--agy-model <slug>`: Global / profile-repair model (default `gemini-4-neon-high`).
 - `--agy-escalation-model <slug>`: Model for metadata translation, seed chapters, and retry escalations (default `gemini-4-neon-medium`).
-- `--agy-translation-model <slug>`: Bulk chapter translation model (default `gemini-4-hydrogen-low`).
+- `--agy-translation-model <slug>`: Bulk chapter translation model (default `gemini-4-hydrogen-medium`).
 - `--seed-chapters <int>`: Leading chapters routed to `--agy-escalation-model` before switching to `--agy-translation-model` (default `3`; `0` disables seed routing).
 - `--quota-floor-5h <float>` / `--quota-floor-weekly <float>`: Minimum remaining Ultra quota fractions (default `0.10`). Reaching the 5-hour floor releases locks and sleeps outside the graph until reset unless `--no-quota-wait` is passed; reaching the weekly floor pauses safely (`exit code 2`). Every `agy` session locks `"useG1Credits": false`.
 - `-y`, `--yes`: Clean-only auto-approval policy (auto-approves gates only if there are zero warnings and zero errors).

@@ -106,7 +106,7 @@ uv run python main.py orchestrate --workspace books/<book-slug> `
   --formats epub,azw3 `
   --agy-model gemini-4-neon-high `
   --agy-escalation-model gemini-4-neon-medium `
-  --agy-translation-model gemini-4-hydrogen-low `
+  --agy-translation-model gemini-4-hydrogen-medium `
   --seed-chapters 3 `
   --quota-floor-5h 0.10 `
   --quota-floor-weekly 0.10 `
@@ -117,7 +117,7 @@ uv run python main.py orchestrate --workspace books/<book-slug> `
 - `--chapter-timeout`: Wall-clock timeout in seconds per chapter translation turn (default `1800`).
 - `--agy-model`: Global / profile-repair model slug (default `gemini-4-neon-high`).
 - `--agy-escalation-model`: Model slug for metadata translation, seed chapters, and retry escalations (default `gemini-4-neon-medium`).
-- `--agy-translation-model`: Bulk chapter translation model slug for `attempt == 1` beyond seed chapters (default `gemini-4-hydrogen-low`).
+- `--agy-translation-model`: Bulk chapter translation model slug for `attempt == 1` beyond seed chapters (default `gemini-4-hydrogen-medium`).
 - `--seed-chapters`: Number of initial chapters translated with `--agy-escalation-model` before switching to `--agy-translation-model` (default `3`; set `0` to disable).
 - `--quota-floor-5h`: Minimum remaining 5-hour quota fraction before pausing or auto-waiting for reset (default `0.10`).
 - `--quota-floor-weekly`: Minimum remaining weekly quota fraction before pausing safely (`exit code 2`) (default `0.10`).
