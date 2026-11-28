@@ -167,7 +167,10 @@ def test_cli_help_lists_translation_settings_command(capsys) -> None:
     assert "show-translation-settings" in output
 
 
-def test_show_translation_settings_returns_batch_size(monkeypatch) -> None:
+def test_show_translation_settings_returns_batch_size(
+    tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setattr("dich_truyen_agent.cli.PROJECT_ROOT", tmp_path)
     monkeypatch.setenv("DICH_TRUYEN_TRANSLATION_BATCH_SIZE", "9")
     monkeypatch.delenv("DICH_TRUYEN_GLOSSARY_SNAPSHOT_INTERVAL", raising=False)
     monkeypatch.delenv(
@@ -184,8 +187,10 @@ def test_show_translation_settings_returns_batch_size(monkeypatch) -> None:
 
 
 def test_show_translation_settings_reads_glossary_snapshot_interval(
+    tmp_path: Path,
     monkeypatch,
 ) -> None:
+    monkeypatch.setattr("dich_truyen_agent.cli.PROJECT_ROOT", tmp_path)
     monkeypatch.setenv("DICH_TRUYEN_GLOSSARY_SNAPSHOT_INTERVAL", "25")
     args = build_parser().parse_args(["show-translation-settings", "--json"])
 
@@ -195,7 +200,10 @@ def test_show_translation_settings_reads_glossary_snapshot_interval(
     assert result.data["glossary_snapshot_interval"] == 25
 
 
-def test_show_translation_settings_reports_invalid_batch_size(monkeypatch) -> None:
+def test_show_translation_settings_reports_invalid_batch_size(
+    tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setattr("dich_truyen_agent.cli.PROJECT_ROOT", tmp_path)
     monkeypatch.setenv("DICH_TRUYEN_TRANSLATION_BATCH_SIZE", "0")
     args = build_parser().parse_args(["show-translation-settings", "--json"])
 
@@ -206,8 +214,10 @@ def test_show_translation_settings_reports_invalid_batch_size(monkeypatch) -> No
 
 
 def test_show_translation_settings_reports_invalid_snapshot_interval(
+    tmp_path: Path,
     monkeypatch,
 ) -> None:
+    monkeypatch.setattr("dich_truyen_agent.cli.PROJECT_ROOT", tmp_path)
     monkeypatch.setenv("DICH_TRUYEN_GLOSSARY_SNAPSHOT_INTERVAL", "-1")
     args = build_parser().parse_args(["show-translation-settings", "--json"])
 
@@ -218,8 +228,10 @@ def test_show_translation_settings_reports_invalid_snapshot_interval(
 
 
 def test_show_translation_settings_reports_adaptive_mode_when_unset(
+    tmp_path: Path,
     monkeypatch,
 ) -> None:
+    monkeypatch.setattr("dich_truyen_agent.cli.PROJECT_ROOT", tmp_path)
     monkeypatch.delenv("DICH_TRUYEN_TRANSLATION_BATCH_SIZE", raising=False)
     args = build_parser().parse_args(["show-translation-settings", "--json"])
 
@@ -228,6 +240,36 @@ def test_show_translation_settings_reports_adaptive_mode_when_unset(
     assert result.status is OperationStatus.OK
     assert result.data["batch_size"] is None
     assert result.data["batch_mode"] == "adaptive"
+
+
+def test_orchestrate_rejects_non_positive_batch_size(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from dich_truyen_agent.cli import run_orchestrate
+
+    monkeypatch.setattr("dich_truyen_agent.cli.PROJECT_ROOT", tmp_path)
+    ws = tmp_path / "books" / "demo-book"
+    ws.mkdir(parents=True)
+    args = build_parser().parse_args(
+        [
+            "orchestrate",
+            "--workspace",
+            str(ws),
+            "--url",
+            "https://example.com/book/",
+            "--style",
+            "general",
+            "--batch-size",
+            "0",
+        ]
+    )
+
+    outcome = run_orchestrate(args)
+
+    assert outcome.status == "blocked"
+    assert outcome.exit_code == 3
+    assert outcome.error_code == "config_validation_error"
+    assert "batch_size must be positive" in (outcome.error_message or "")
 
 
 def test_cli_validate_crawl_profile(tmp_path: Path) -> None:

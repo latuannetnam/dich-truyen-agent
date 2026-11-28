@@ -122,6 +122,12 @@ def test_batch_size_resolution_precedence(
     assert RunPolicy.from_config(default_cfg).batch_size is None
 
 
+@pytest.mark.parametrize("bad_batch_size", [0, -3])
+def test_resolve_batch_size_rejects_non_positive_explicit(bad_batch_size: int) -> None:
+    with pytest.raises(ValueError, match="batch_size must be positive"):
+        OrchestratorConfig.resolve_batch_size(explicit_batch_size=bad_batch_size)
+
+
 def test_state_creation_and_serialization(tmp_path: Path) -> None:
     config = OrchestratorConfig(
         workspace_root=tmp_path,

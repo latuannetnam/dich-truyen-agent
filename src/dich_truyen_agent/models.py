@@ -178,6 +178,13 @@ class TranslationSettings(BaseSettings):
         ),
     )
 
+    @field_validator("batch_size", mode="before")
+    @classmethod
+    def _empty_str_to_none(cls, value: object) -> object:
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
 
 class CrawlIndexProfile(PersistedModel):
     chapter_link_selector: str = Field(min_length=1)

@@ -134,7 +134,9 @@ class OrchestratorConfig(BaseModel):
         cls, explicit_batch_size: int | None = None, env_file: Path | None = None
     ) -> int | None:
         """Resolve optional fixed translation batch size; returns None for Adaptive mode."""
-        if explicit_batch_size is not None and explicit_batch_size > 0:
+        if explicit_batch_size is not None:
+            if explicit_batch_size <= 0:
+                raise ValueError(f"batch_size must be positive: {explicit_batch_size}")
             return explicit_batch_size
 
         env_val = _read_env_value("DICH_TRUYEN_TRANSLATION_BATCH_SIZE", env_file)

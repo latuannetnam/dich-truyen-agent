@@ -100,11 +100,29 @@ def test_translation_settings_reads_dotenv_batch_size(tmp_path) -> None:
     assert settings.batch_size == 8
 
 
-def test_translation_settings_rejects_invalid_batch_size(monkeypatch) -> None:
-    monkeypatch.setenv("DICH_TRUYEN_TRANSLATION_BATCH_SIZE", "0")
+@pytest.mark.parametrize("raw_value", ["0", "-1", "abc"])
+def test_translation_settings_rejects_invalid_batch_size(
+    monkeypatch, raw_value: str
+) -> None:
+    monkeypatch.setenv("DICH_TRUYEN_TRANSLATION_BATCH_SIZE", raw_value)
 
     with pytest.raises(ValidationError):
         TranslationSettings(_env_file=None)
+
+
+@pytest.mark.parametrize("raw_value", ["", "   "])
+def test_translation_settings_treats_empty_batch_size_as_none(
+    tmp_path, monkeypatch, raw_value: str
+) -> None:
+    monkeypatch.setenv("DICH_TRUYEN_TRANSLATION_BATCH_SIZE", raw_value)
+    assert TranslationSettings(_env_file=None).batch_size is None
+
+    monkeypatch.delenv("DICH_TRUYEN_TRANSLATION_BATCH_SIZE", raising=False)
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        f'DICH_TRUYEN_TRANSLATION_BATCH_SIZE="{raw_value}"\n', encoding="utf-8"
+    )
+    assert TranslationSettings(_env_file=env_file).batch_size is None
 
 
 def test_completed_stage_record_requires_hash_and_path() -> None:

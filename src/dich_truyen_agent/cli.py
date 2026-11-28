@@ -1060,10 +1060,6 @@ def run_orchestrate(args: argparse.Namespace) -> Any:
                 exit_code=3,
             )
 
-        effective_batch_size = OrchestratorConfig.resolve_batch_size(
-            explicit_batch_size=batch_size_arg,
-            env_file=PROJECT_ROOT / ".env",
-        )
         effective_global_model, effective_translation_model = (
             OrchestratorConfig.resolve_models(
                 explicit_global=args.agy_model,
@@ -1076,6 +1072,10 @@ def run_orchestrate(args: argparse.Namespace) -> Any:
             env_file=PROJECT_ROOT / ".env",
         )
         try:
+            effective_batch_size = OrchestratorConfig.resolve_batch_size(
+                explicit_batch_size=batch_size_arg,
+                env_file=PROJECT_ROOT / ".env",
+            )
             effective_seed_chapters = OrchestratorConfig.resolve_seed_chapters(
                 explicit_seed_chapters=getattr(args, "seed_chapters", None),
                 env_file=PROJECT_ROOT / ".env",
