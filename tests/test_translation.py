@@ -71,12 +71,12 @@ def test_workspace(
     )
     initialize_workspace(books_root, metadata, catalog, style)
     paths = workspace_paths(books_root, metadata.book_slug)
-    
+
     # Write raw chapter texts
     (paths.raw / "0001-chuong-0001.txt").write_text("仙人指路", encoding="utf-8")
     (paths.raw / "0002-chuong-0002.txt").write_text("炼气入体", encoding="utf-8")
     (paths.raw / "0003-chuong-0003.txt").write_text("宗门大比", encoding="utf-8")
-    
+
     # Set raw statuses to COMPLETED in state
     state = load_yaml_model(paths.state, BookState)
     for c_state in state.chapters:
@@ -88,7 +88,7 @@ def test_workspace(
             updated_at=datetime.now(UTC),
         )
     atomic_write_yaml(paths.state, state)
-    
+
     return paths.root
 
 
@@ -116,7 +116,9 @@ def test_prepare_context_blocks_with_invalid_chapter(test_workspace: Path) -> No
     assert "not found in catalog" in result.reason
 
 
-def test_prepare_context_resolves_fallback_on_first_chapter(test_workspace: Path) -> None:
+def test_prepare_context_resolves_fallback_on_first_chapter(
+    test_workspace: Path,
+) -> None:
     # Approve crawl checkpoint
     paths = workspace_paths(test_workspace.parent, test_workspace.name)
     report = paths.reports / "crawl.yaml"
@@ -130,7 +132,7 @@ def test_prepare_context_resolves_fallback_on_first_chapter(test_workspace: Path
 
     result = prepare_translation_context(test_workspace, 1)
     assert result.status is OperationStatus.OK
-    
+
     payload = json.loads(result.reason)
     assert payload["chapter_id"] == 1
     assert payload["title_cn"] == "第1章 仙人指路"
@@ -219,56 +221,62 @@ def test_promote_chapter_validation_and_success(test_workspace: Path) -> None:
     paths = workspace_paths(test_workspace.parent, test_workspace.name)
     staged_txt = paths.staging / "chuong-0001-staged.txt"
     staged_yaml = paths.staging / "chuong-0001-proposals.yaml"
-    
+
     # 1. Blocks if staged file not found
     result = promote_chapter_translation(test_workspace, 1)
     assert result.status is OperationStatus.ERROR
     assert "staged translation file not found" in result.reason
-    
+
     # Write staged translation
-    staged_txt.write_text("Chương 1: Tiên Nhân Chỉ Lộ\nHắn nhẹ nhàng bước lên...", encoding="utf-8")
-    
+    staged_txt.write_text(
+        "Chương 1: Tiên Nhân Chỉ Lộ\nHắn nhẹ nhàng bước lên...", encoding="utf-8"
+    )
+
     # Write staged proposals (invalid YAML)
     staged_yaml.write_text("invalid: - proposals: : yaml", encoding="utf-8")
     result = promote_chapter_translation(test_workspace, 1)
     assert result.status is OperationStatus.ERROR
     assert "invalid staged proposals YAML syntax" in result.reason
-    
+
     # Write valid proposals
     proposals = {
         "修炼": {"translation": "tu luyện", "category": "other", "note": "cultivate"}
     }
     staged_yaml.write_text(yaml.safe_dump(proposals), encoding="utf-8")
-    
+
     # Promote successfully
     result = promote_chapter_translation(test_workspace, 1)
     assert result.status is OperationStatus.OK
     assert "promoted successfully" in result.reason
-    
+
     # Check outputs exist and are promoted
     promoted_file = paths.translations / "0001-chuong-0001.txt"
     assert promoted_file.is_file()
-    assert promoted_file.read_text(encoding="utf-8").startswith("Chương 1: Tiên Nhân Chỉ Lộ")
-    
+    assert promoted_file.read_text(encoding="utf-8").startswith(
+        "Chương 1: Tiên Nhân Chỉ Lộ"
+    )
+
     # State is updated
     state = load_yaml_model(paths.state, BookState)
     ch1_state = next(c for c in state.chapters if c.chapter_id == 1)
     assert ch1_state.translation.status is StageStatus.COMPLETED
     assert ch1_state.translation.canonical_path == "translations/0001-chuong-0001.txt"
     assert ch1_state.translation.sha256 == sha256_file(promoted_file)
-    
+
     # Glossary proposals merged
     glossary = load_yaml_model(paths.glossary, BookGlossary)
     assert "修炼" in glossary.terms
     assert glossary.terms["修炼"].translation == "tu luyện"
     assert glossary.terms["修炼"].source == "chapter_1_proposal"
-    
+
     # Staging cleaned
     assert not staged_txt.exists()
     assert not staged_yaml.exists()
 
 
-def test_promote_chapter_blocks_conflicting_glossary_proposal(test_workspace: Path) -> None:
+def test_promote_chapter_blocks_conflicting_glossary_proposal(
+    test_workspace: Path,
+) -> None:
     paths = workspace_paths(test_workspace.parent, test_workspace.name)
     staged_txt = paths.staging / "chuong-0001-staged.txt"
     staged_yaml = paths.staging / "chuong-0001-proposals.yaml"
@@ -311,7 +319,9 @@ def test_promote_chapter_blocks_conflicting_glossary_proposal(test_workspace: Pa
     assert conflict_report.conflicts[0].proposed_translation == "tu hành"
 
 
-def test_promote_chapter_blocks_rejected_alias_in_staged_text(test_workspace: Path) -> None:
+def test_promote_chapter_blocks_rejected_alias_in_staged_text(
+    test_workspace: Path,
+) -> None:
     paths = workspace_paths(test_workspace.parent, test_workspace.name)
     staged_txt = paths.staging / "chuong-0001-staged.txt"
 
@@ -358,7 +368,7 @@ def test_promote_chapter_blocks_rejected_alias_in_staged_text(test_workspace: Pa
 
 def test_get_next_pending_translation(test_workspace: Path) -> None:
     paths = workspace_paths(test_workspace.parent, test_workspace.name)
-    
+
     # Approve crawl checkpoint
     report = paths.reports / "crawl.yaml"
     report.write_text("review", encoding="utf-8")
@@ -366,25 +376,31 @@ def test_get_next_pending_translation(test_workspace: Path) -> None:
         test_workspace,
         CheckpointType.CRAWL_APPROVED,
         "reports/crawl.yaml",
-        ["raw/0001-chuong-0001.txt", "raw/0002-chuong-0002.txt", "raw/0003-chuong-0003.txt"],
+        [
+            "raw/0001-chuong-0001.txt",
+            "raw/0002-chuong-0002.txt",
+            "raw/0003-chuong-0003.txt",
+        ],
     )
-    
+
     # Initially next pending is Chapter 1
     result = get_next_pending_translation(test_workspace)
     assert result.status is OperationStatus.OK
     payload = json.loads(result.reason)
     assert payload["chapter_id"] == 1
-    
+
     # Staging and promoting Chapter 1
-    (paths.staging / "chuong-0001-staged.txt").write_text("Chương 1: Tiên Nhân Chỉ Lộ\nNội dung chương 1...", encoding="utf-8")
+    (paths.staging / "chuong-0001-staged.txt").write_text(
+        "Chương 1: Tiên Nhân Chỉ Lộ\nNội dung chương 1...", encoding="utf-8"
+    )
     promote_chapter_translation(test_workspace, 1)
-    
+
     # Next pending is Chapter 2
     result = get_next_pending_translation(test_workspace)
     assert result.status is OperationStatus.OK
     payload = json.loads(result.reason)
     assert payload["chapter_id"] == 2
-    
+
     # Simulating gap (Chapter 3 is completed but Chapter 2 is pending)
     # This shouldn't happen under normal sequential orchestration, but we verify gap detection blocks
     state = load_yaml_model(paths.state, BookState)
@@ -392,14 +408,18 @@ def test_get_next_pending_translation(test_workspace: Path) -> None:
     ch3_state.translation = StageRecord(
         status=StageStatus.COMPLETED,
         canonical_path="translations/0003-chuong-0003.txt",
-        sha256="0"*64,
+        sha256="0" * 64,
         updated_at=datetime.now(UTC),
     )
     # Write a dummy file to satisfy validation if inspect runs
-    (paths.translations / "0003-chuong-0003.txt").write_text("Chương 3: Tông Môn Đại Tỷ\n...", encoding="utf-8")
-    ch3_state.translation.sha256 = sha256_file(paths.translations / "0003-chuong-0003.txt")
+    (paths.translations / "0003-chuong-0003.txt").write_text(
+        "Chương 3: Tông Môn Đại Tỷ\n...", encoding="utf-8"
+    )
+    ch3_state.translation.sha256 = sha256_file(
+        paths.translations / "0003-chuong-0003.txt"
+    )
     atomic_write_yaml(paths.state, state)
-    
+
     # Next pending is Chapter 2, but progress check fails on Chapter 2 due to ordering constraint block
     result = get_next_pending_translation(test_workspace)
     # Since Chapter 2 is pending but Chapter 3 is completed, wait, does that block?
@@ -417,7 +437,9 @@ def test_get_next_pending_translation(test_workspace: Path) -> None:
     assert "preceding chapter 2 translation is not completed" in result.reason
 
 
-def test_next_translation_work_item_returns_compact_pending_payload(test_workspace: Path) -> None:
+def test_next_translation_work_item_returns_compact_pending_payload(
+    test_workspace: Path,
+) -> None:
     paths = workspace_paths(test_workspace.parent, test_workspace.name)
     report = paths.reports / "crawl.yaml"
     report.write_text("review", encoding="utf-8")
@@ -452,16 +474,25 @@ def test_next_translation_work_item_returns_compact_pending_payload(test_workspa
     assert "chapter_body" not in payload
 
 
-def test_next_translation_work_item_reports_completed_state(test_workspace: Path) -> None:
+def test_next_translation_work_item_reports_completed_state(
+    test_workspace: Path,
+) -> None:
     paths = workspace_paths(test_workspace.parent, test_workspace.name)
     report = paths.reports / "crawl.yaml"
     report.write_text("review", encoding="utf-8")
-    approve_checkpoint(test_workspace, CheckpointType.CRAWL_APPROVED, "reports/crawl.yaml", [])
+    approve_checkpoint(
+        test_workspace, CheckpointType.CRAWL_APPROVED, "reports/crawl.yaml", []
+    )
 
     for chapter_id in (1, 2, 3):
         staged_txt = paths.staging / f"chuong-{chapter_id:04d}-staged.txt"
-        staged_txt.write_text(f"# Chương {chapter_id}\n\nNội dung chương {chapter_id}.", encoding="utf-8")
-        assert promote_chapter_translation(test_workspace, chapter_id).status is OperationStatus.OK
+        staged_txt.write_text(
+            f"# Chương {chapter_id}\n\nNội dung chương {chapter_id}.", encoding="utf-8"
+        )
+        assert (
+            promote_chapter_translation(test_workspace, chapter_id).status
+            is OperationStatus.OK
+        )
 
     result = next_translation_work_item(test_workspace)
 
@@ -475,11 +506,15 @@ def test_next_translation_work_item_reports_completed_state(test_workspace: Path
     }
 
 
-def test_next_translation_work_item_blocks_completed_future_gap(test_workspace: Path) -> None:
+def test_next_translation_work_item_blocks_completed_future_gap(
+    test_workspace: Path,
+) -> None:
     paths = workspace_paths(test_workspace.parent, test_workspace.name)
     report = paths.reports / "crawl.yaml"
     report.write_text("review", encoding="utf-8")
-    approve_checkpoint(test_workspace, CheckpointType.CRAWL_APPROVED, "reports/crawl.yaml", [])
+    approve_checkpoint(
+        test_workspace, CheckpointType.CRAWL_APPROVED, "reports/crawl.yaml", []
+    )
 
     state = load_yaml_model(paths.state, BookState)
     ch3_state = next(c for c in state.chapters if c.chapter_id == 3)
@@ -504,7 +539,9 @@ def test_next_translation_work_item_blocks_completed_future_gap(test_workspace: 
 def test_verify_staged_chapter_is_structural_only(test_workspace: Path) -> None:
     paths = workspace_paths(test_workspace.parent, test_workspace.name)
     staged_txt = paths.staging / "chuong-0001-staged.txt"
-    staged_txt.write_text("# Chương 1 Tiên Nhân Chỉ Lộ\n\nTiên Ông chỉ đường.", encoding="utf-8")
+    staged_txt.write_text(
+        "# Chương 1 Tiên Nhân Chỉ Lộ\n\nTiên Ông chỉ đường.", encoding="utf-8"
+    )
 
     result = verify_staged_chapter(test_workspace, 1)
 
@@ -570,7 +607,9 @@ def test_next_translation_work_item_large_catalog_stays_compact(
     )
     atomic_write_yaml(paths.state, state)
     (paths.reports / "crawl.yaml").write_text("review", encoding="utf-8")
-    approve_checkpoint(paths.root, CheckpointType.CRAWL_APPROVED, "reports/crawl.yaml", [])
+    approve_checkpoint(
+        paths.root, CheckpointType.CRAWL_APPROVED, "reports/crawl.yaml", []
+    )
 
     result = next_translation_work_item(paths.root)
     serialized = json.dumps(result.data, ensure_ascii=False)
@@ -581,3 +620,153 @@ def test_next_translation_work_item_large_catalog_stays_compact(
     assert "chapters" not in result.data
     assert "第一章正文" not in serialized
     assert len(serialized) < 2500
+
+
+def test_prepare_context_writes_bounded_prev_tail_for_chapter_two(
+    test_workspace: Path,
+) -> None:
+    paths = workspace_paths(test_workspace.parent, test_workspace.name)
+    report = paths.reports / "crawl.yaml"
+    report.write_text("review", encoding="utf-8")
+    approve_checkpoint(
+        test_workspace,
+        CheckpointType.CRAWL_APPROVED,
+        "reports/crawl.yaml",
+        ["raw/0001-chuong-0001.txt", "raw/0002-chuong-0002.txt"],
+    )
+
+    body_lines = [f"Dòng nội dung thứ {i:03d}: " + ("a" * 80) for i in range(55)]
+    ch1_text = "# Chương 1 Tiên Nhân Chỉ Lộ\n\n" + "\n".join(body_lines) + "\n"
+    assert len(ch1_text) > 5000
+
+    staged_ch1 = paths.staging / "chuong-0001-staged.txt"
+    staged_ch1.write_text(ch1_text, encoding="utf-8")
+    assert promote_chapter_translation(test_workspace, 1).status is OperationStatus.OK
+
+    result = prepare_translation_context(test_workspace, 2)
+    assert result.status is OperationStatus.OK
+    payload = json.loads(result.reason)
+    assert "prev_tail_path" in payload
+    assert payload["prev_tail_path"] is not None
+    tail_path = Path(payload["prev_tail_path"])
+    assert tail_path.is_file()
+    assert tail_path.name == "chuong-0002-prev-tail.txt"
+
+    tail_text = tail_path.read_text(encoding="utf-8")
+    tail_lines = tail_text.splitlines()
+    assert tail_lines[0].startswith("# Chương 1")
+    assert tail_lines[1] == ""
+    trailing_body = "\n".join(tail_lines[2:])
+    assert len(trailing_body) <= 1800
+    assert trailing_body.endswith(body_lines[-1])
+    for line in tail_lines[2:]:
+        assert line in body_lines
+
+
+def test_verify_staged_chapter_rejects_chinese_ideograph_and_abnormal_cjk_ratio(
+    test_workspace: Path,
+) -> None:
+    paths = workspace_paths(test_workspace.parent, test_workspace.name)
+    raw_path = paths.raw / "0001-chuong-0001.txt"
+    raw_text = "仙人指路炼气入体" * 38  # 304 CJK chars (>= 200)
+    raw_path.write_text(raw_text, encoding="utf-8")
+
+    run_staging = paths.root / "reports" / "runs" / "r1" / "staging"
+    run_staging.mkdir(parents=True, exist_ok=True)
+    staged_txt = run_staging / "chuong-0001-attempt-01-staged.txt"
+
+    # 1. Contains Chinese ideograph '仙'
+    staged_txt.write_text(
+        "# Chương 1 Tiên Nhân Chỉ Lộ\n\n"
+        + ("Đây là đoạn văn bản tiếng Việt chứa chữ 仙. " * 25),
+        encoding="utf-8",
+    )
+    res_cjk = verify_staged_chapter(test_workspace, 1, run_id="r1", attempt=1)
+    assert res_cjk.status is OperationStatus.ERROR
+    assert "Chinese ideograph" in res_cjk.reason
+
+    # 2. Abnormal length ratio (< 1.5x of ~304 raw chars)
+    staged_txt.write_text(
+        "# Chương 1 Tiên Nhân Chỉ Lộ\n\nĐoạn dịch quá ngắn so với bản gốc.",
+        encoding="utf-8",
+    )
+    res_ratio = verify_staged_chapter(test_workspace, 1, run_id="r1", attempt=1)
+    assert res_ratio.status is OperationStatus.ERROR
+    assert "length ratio" in res_ratio.reason
+
+
+def test_promote_normalizes_cjk_punctuation_and_respects_snapshot_interval(
+    test_workspace: Path,
+) -> None:
+    from dich_truyen_agent.text_norm import normalize_cjk_punctuation
+
+    assert callable(normalize_cjk_punctuation)
+
+    paths = workspace_paths(test_workspace.parent, test_workspace.name)
+    report = paths.reports / "crawl.yaml"
+    report.write_text("review", encoding="utf-8")
+    approve_checkpoint(
+        test_workspace,
+        CheckpointType.CRAWL_APPROVED,
+        "reports/crawl.yaml",
+        ["raw/0001-chuong-0001.txt", "raw/0002-chuong-0002.txt"],
+    )
+
+    # Promote chapter 1 first
+    staged_ch1 = paths.staging / "chuong-0001-staged.txt"
+    staged_ch1.write_text(
+        "# Chương 1 Tiên Nhân\n\nNội dung chương một.", encoding="utf-8"
+    )
+    assert promote_chapter_translation(test_workspace, 1).status is OperationStatus.OK
+
+    # Prepare context for chapter 2 so glossary-context and prev-tail exist in staging
+    ctx_res = prepare_translation_context(test_workspace, 2)
+    assert ctx_res.status is OperationStatus.OK
+    glossary_ctx_file = paths.staging / "chuong-0002-glossary-context.yaml"
+    prev_tail_file = paths.staging / "chuong-0002-prev-tail.txt"
+    assert glossary_ctx_file.is_file()
+    assert prev_tail_file.is_file()
+
+    run_staging = paths.root / "reports" / "runs" / "r1" / "staging"
+    run_staging.mkdir(parents=True, exist_ok=True)
+    staged_txt = run_staging / "chuong-0002-attempt-01-staged.txt"
+    staged_yaml = run_staging / "chuong-0002-attempt-01-proposals.yaml"
+    prior_attempt_txt = run_staging / "chuong-0002-attempt-01-extra.txt"
+
+    staged_txt.write_text(
+        "# Chương 2 Luyện Khí\n\n「Xin chào，sư huynh！」『Thật sao？』",
+        encoding="utf-8",
+    )
+    staged_yaml.write_text(
+        yaml.safe_dump(
+            {"炼气": {"translation": "Luyện Khí", "category": "cultivation"}}
+        ),
+        encoding="utf-8",
+    )
+    prior_attempt_txt.write_text("stale attempt artifact", encoding="utf-8")
+
+    prom_res = promote_chapter_translation(
+        test_workspace,
+        2,
+        run_id="r1",
+        attempt=1,
+        snapshot_interval=50,
+    )
+    assert prom_res.status is OperationStatus.OK
+
+    promoted_file = paths.translations / "0002-chuong-0002.txt"
+    promoted_text = promoted_file.read_text(encoding="utf-8")
+    assert "“Xin chào, sư huynh!”‘Thật sao?’" in promoted_text
+    assert "「" not in promoted_text
+    assert "，" not in promoted_text
+
+    state = load_yaml_model(paths.state, BookState)
+    ch2_state = next(c for c in state.chapters if c.chapter_id == 2)
+    assert ch2_state.translation.sha256 == sha256_file(promoted_file)
+
+    assert not (paths.glossary_snapshots / "chapter-0002.yaml").exists()
+    assert not glossary_ctx_file.exists()
+    assert not prev_tail_file.exists()
+    assert not staged_txt.exists()
+    assert not staged_yaml.exists()
+    assert not prior_attempt_txt.exists()

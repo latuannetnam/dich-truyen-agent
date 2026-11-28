@@ -45,6 +45,7 @@ from dich_truyen_agent.storage import (
     sha256_file,
     atomic_write_text,
 )
+from dich_truyen_agent.text_norm import CJK_IDEOGRAPH_RE, normalize_cjk_punctuation
 
 
 class PromotionFailpoint:
@@ -68,7 +69,6 @@ def _serialize_model(model: BaseModel) -> str:
         allow_unicode=True,
         sort_keys=False,
     )
-
 
 
 def _compact_paths(paths: list[Path]) -> list[str]:
@@ -109,7 +109,9 @@ def initialize_workspace(
     for directory in paths.stage_directories:
         directory.mkdir(parents=True, exist_ok=True)
     state = BookState(
-        chapters=[ChapterState(chapter_id=chapter.chapter_id) for chapter in catalog.chapters]
+        chapters=[
+            ChapterState(chapter_id=chapter.chapter_id) for chapter in catalog.chapters
+        ]
     )
     atomic_write_yaml(paths.book, metadata)
     atomic_write_yaml(paths.chapters, catalog)
@@ -126,13 +128,13 @@ def update_book_metadata(
     try:
         workspace_root = workspace_root.resolve()
         paths = workspace_paths(workspace_root.parent, workspace_root.name)
-        
+
         metadata = load_yaml_model(paths.book, BookMetadata)
         metadata.translated_title = translated_title
         metadata.translated_author = translated_author
-        
+
         atomic_write_yaml(paths.book, metadata)
-        
+
         state = load_yaml_model(paths.state, BookState)
         return _ok("book metadata updated successfully", paths, state)
     except Exception as error:
@@ -147,7 +149,9 @@ def validate_catalog_state(catalog: ChapterCatalog, state: BookState) -> None:
     state_ids = {chapter.chapter_id for chapter in state.chapters}
     for chapter in state.chapters:
         if chapter.chapter_id not in catalog_ids:
-            raise ValueError(f"state chapter {chapter.chapter_id} is absent from catalog")
+            raise ValueError(
+                f"state chapter {chapter.chapter_id} is absent from catalog"
+            )
     missing_state_ids = catalog_ids - state_ids
     if missing_state_ids:
         missing = ", ".join(str(chapter_id) for chapter_id in sorted(missing_state_ids))
@@ -159,7 +163,10 @@ def _validate_completed_artifacts(
 ) -> None:
     catalog_by_id = {chapter.chapter_id: chapter for chapter in catalog.chapters}
     for chapter in state.chapters:
-        for stage_name, stage in (("raw", chapter.raw), ("translation", chapter.translation)):
+        for stage_name, stage in (
+            ("raw", chapter.raw),
+            ("translation", chapter.translation),
+        ):
             if stage.status is not StageStatus.COMPLETED:
                 continue
             catalog_entry = catalog_by_id[chapter.chapter_id]
@@ -168,13 +175,17 @@ def _validate_completed_artifacts(
                 if stage_name == "raw"
                 else catalog_entry.translation_filename
             )
-            expected_path = f"{stage_name if stage_name == 'raw' else 'translations'}/{filename}"
+            expected_path = (
+                f"{stage_name if stage_name == 'raw' else 'translations'}/{filename}"
+            )
             if stage.canonical_path != expected_path:
                 raise ValueError(
                     f"completed {stage_name} artifact path for chapter {chapter.chapter_id} "
                     f"must match catalog: {expected_path}"
                 )
-            artifact = validate_workspace_relative_path(paths.root, stage.canonical_path or "")
+            artifact = validate_workspace_relative_path(
+                paths.root, stage.canonical_path or ""
+            )
             if not artifact.is_file():
                 raise ValueError(
                     f"missing completed {stage_name} artifact for chapter {chapter.chapter_id}: "
@@ -235,7 +246,10 @@ def install_discovered_catalog(
         atomic_write_yaml(paths.chapters, catalog)
     if not paths.state.exists():
         state = BookState(
-            chapters=[ChapterState(chapter_id=chapter.chapter_id) for chapter in catalog.chapters]
+            chapters=[
+                ChapterState(chapter_id=chapter.chapter_id)
+                for chapter in catalog.chapters
+            ]
         )
         atomic_write_yaml(paths.state, state)
 
@@ -251,8 +265,13 @@ def get_staging_paths(
         if attempt is None or attempt < 1:
             raise ValueError(f"attempt must be a positive integer, got: {attempt}")
         run_staging = paths.root / "reports" / "runs" / run_id / "staging"
-        staged_txt = run_staging / f"chuong-{chapter_id:04d}-attempt-{attempt:02d}-staged.txt"
-        staged_yaml = run_staging / f"chuong-{chapter_id:04d}-attempt-{attempt:02d}-proposals.yaml"
+        staged_txt = (
+            run_staging / f"chuong-{chapter_id:04d}-attempt-{attempt:02d}-staged.txt"
+        )
+        staged_yaml = (
+            run_staging
+            / f"chuong-{chapter_id:04d}-attempt-{attempt:02d}-proposals.yaml"
+        )
         return staged_txt, staged_yaml
     return (
         paths.staging / f"chuong-{chapter_id:04d}-staged.txt",
@@ -260,21 +279,48 @@ def get_staging_paths(
     )
 
 
-def prepare_translation_context(workspace_root: Path, chapter_id: int) -> OperationResult:
+def _write_prev_tail_excerpt(
+    paths: WorkspacePaths, chapter_id: int, prev_path: Path, max_chars: int = 1800
+) -> Path:
+    raw = prev_path.read_text(encoding="utf-8")
+    lines = raw.splitlines()
+    heading = lines[0] if lines else ""
+    body_lines = lines[2:] if len(lines) > 2 else lines[1:]
+    selected: list[str] = []
+    total = 0
+    for line in reversed(body_lines):
+        if selected and total + len(line) + 1 > max_chars:
+            break
+        selected.append(line)
+        total += len(line) + 1
+        if total >= max_chars:
+            break
+    selected.reverse()
+    excerpt_parts = [heading, ""] if heading else []
+    excerpt_parts.extend(selected)
+    tail_path = paths.staging / f"chuong-{chapter_id:04d}-prev-tail.txt"
+    atomic_write_text(tail_path, "\n".join(excerpt_parts).rstrip() + "\n")
+    return tail_path
+
+
+def prepare_translation_context(
+    workspace_root: Path, chapter_id: int
+) -> OperationResult:
     """Validate gates and return absolute context paths for the translation worker."""
     import json
+
     try:
         workspace_root = Path(workspace_root).resolve()
         paths = workspace_paths(workspace_root.parent, workspace_root.name)
-        
+
         # 1. Enforce crawl-approved checkpoint
         gate_res = check_gate(workspace_root, CheckpointType.CRAWL_APPROVED)
         if gate_res.status is not OperationStatus.OK:
             return gate_res
-            
+
         catalog = load_yaml_model(paths.chapters, ChapterCatalog)
         state = load_yaml_model(paths.state, BookState)
-        
+
         # 2. Check chapter exists in catalog
         catalog_by_id = {ch.chapter_id: ch for ch in catalog.chapters}
         if chapter_id not in catalog_by_id:
@@ -282,20 +328,23 @@ def prepare_translation_context(workspace_root: Path, chapter_id: int) -> Operat
                 status=OperationStatus.ERROR,
                 reason=f"chapter {chapter_id} not found in catalog",
             )
-            
+
         entry = catalog_by_id[chapter_id]
-        
+
         # 3. Enforce sequential ordering (TRAN-05)
         state_by_id = {ch.chapter_id: ch for ch in state.chapters}
         for ch in catalog.chapters:
             if ch.chapter_id < chapter_id:
                 ch_state = state_by_id.get(ch.chapter_id)
-                if not ch_state or ch_state.translation.status is not StageStatus.COMPLETED:
+                if (
+                    not ch_state
+                    or ch_state.translation.status is not StageStatus.COMPLETED
+                ):
                     return OperationResult(
                         status=OperationStatus.BLOCKED,
                         reason=f"preceding chapter {ch.chapter_id} translation is not completed; sequential translation constraint violated",
                     )
-                    
+
         # 4. Resolve raw path and other paths
         raw_path = paths.root / "raw" / entry.raw_filename
         if not raw_path.is_file():
@@ -309,12 +358,13 @@ def prepare_translation_context(workspace_root: Path, chapter_id: int) -> Operat
             chapter_id,
             raw_path,
         )
-            
+
         # 5. Resolve predecessor translation context strictly (no null fallback for chapter > 1)
         prev_translation_path = None
+        prev_tail_path = None
         is_fallback = False
         fallback_reason = None
-        
+
         if chapter_id == 1:
             is_fallback = True
             fallback_reason = "Chapter 1 has no predecessor context"
@@ -326,12 +376,17 @@ def prepare_translation_context(workspace_root: Path, chapter_id: int) -> Operat
                     reason=f"predecessor chapter {chapter_id - 1} not found in catalog",
                 )
             prev_state = state_by_id.get(chapter_id - 1)
-            if not prev_state or prev_state.translation.status is not StageStatus.COMPLETED:
+            if (
+                not prev_state
+                or prev_state.translation.status is not StageStatus.COMPLETED
+            ):
                 return OperationResult(
                     status=OperationStatus.BLOCKED,
                     reason=f"preceding chapter {chapter_id - 1} translation is not completed; sequential translation constraint violated",
                 )
-            candidate_path = paths.root / "translations" / prev_entry.translation_filename
+            candidate_path = (
+                paths.root / "translations" / prev_entry.translation_filename
+            )
             if not candidate_path.is_file():
                 return OperationResult(
                     status=OperationStatus.BLOCKED,
@@ -344,7 +399,10 @@ def prepare_translation_context(workspace_root: Path, chapter_id: int) -> Operat
                     reason=f"hash mismatch for predecessor chapter {chapter_id - 1} translation file",
                 )
             prev_translation_path = str(candidate_path.resolve())
-                    
+            prev_tail_path = str(
+                _write_prev_tail_excerpt(paths, chapter_id, candidate_path).resolve()
+            )
+
         context_payload = {
             "chapter_id": chapter_id,
             "title_cn": entry.original_title,
@@ -353,10 +411,11 @@ def prepare_translation_context(workspace_root: Path, chapter_id: int) -> Operat
             "glossary_path": str(paths.glossary.resolve()),
             "glossary_context_path": str(glossary_context_path.resolve()),
             "prev_translation_path": prev_translation_path,
+            "prev_tail_path": prev_tail_path,
             "is_fallback": is_fallback,
             "fallback_reason": fallback_reason,
         }
-        
+
         return OperationResult(
             status=OperationStatus.OK,
             reason=json.dumps(context_payload, ensure_ascii=False),
@@ -377,26 +436,27 @@ def promote_chapter_translation(
     attempt: int | None = None,
     staged_txt_path: Path | None = None,
     staged_yaml_path: Path | None = None,
+    snapshot_interval: int = 50,
 ) -> OperationResult:
     """Validate staged translation outputs and atomically promote them, merging proposals and updating state."""
     try:
         workspace_root = Path(workspace_root).resolve()
         paths = workspace_paths(workspace_root.parent, workspace_root.name)
-        
+
         catalog = load_yaml_model(paths.chapters, ChapterCatalog)
         state = load_yaml_model(paths.state, BookState)
-        
+
         catalog_by_id = {ch.chapter_id: ch for ch in catalog.chapters}
         state_by_id = {ch.chapter_id: ch for ch in state.chapters}
-        
+
         if chapter_id not in catalog_by_id or chapter_id not in state_by_id:
             return OperationResult(
                 status=OperationStatus.ERROR,
                 reason=f"chapter {chapter_id} not found in catalog or state",
             )
-            
+
         entry = catalog_by_id[chapter_id]
-        
+
         if staged_txt_path is not None:
             staged_txt = Path(staged_txt_path)
             if not staged_txt.is_absolute():
@@ -409,7 +469,9 @@ def promote_chapter_translation(
                         reason=f"staged translation path is outside canonical run staging: {staged_txt}",
                     )
             if run_id is not None:
-                expected_dir = (paths.root / "reports" / "runs" / run_id / "staging").resolve()
+                expected_dir = (
+                    paths.root / "reports" / "runs" / run_id / "staging"
+                ).resolve()
                 if staged_txt.parent.resolve() != expected_dir:
                     return OperationResult(
                         status=OperationStatus.ERROR,
@@ -422,10 +484,14 @@ def promote_chapter_translation(
                 else:
                     staged_yaml = staged_yaml.resolve()
             else:
-                staged_yaml = staged_txt.with_name(staged_txt.name.replace("-staged.txt", "-proposals.yaml"))
+                staged_yaml = staged_txt.with_name(
+                    staged_txt.name.replace("-staged.txt", "-proposals.yaml")
+                )
         else:
-            staged_txt, staged_yaml = get_staging_paths(paths, chapter_id, run_id=run_id, attempt=attempt)
-        
+            staged_txt, staged_yaml = get_staging_paths(
+                paths, chapter_id, run_id=run_id, attempt=attempt
+            )
+
         # 1. Validate staged translation existence and size
         if not staged_txt.is_file():
             return OperationResult(
@@ -444,14 +510,15 @@ def promote_chapter_translation(
             )
             if verification.status is not OperationStatus.OK:
                 return verification
-            
+
         text = staged_txt.read_text(encoding="utf-8")
         if not text.strip() or len(text.strip()) < 10:
             return OperationResult(
                 status=OperationStatus.ERROR,
                 reason=f"staged translation file is empty or too short: {len(text)} characters",
             )
-            
+        text = normalize_cjk_punctuation(text)
+
         # 2. Validate glossary proposals YAML if present
         proposals = {}
         if staged_yaml.is_file():
@@ -485,7 +552,7 @@ def promote_chapter_translation(
         )
         if glossary_validation.status is not OperationStatus.OK:
             return glossary_validation
-                
+
         # 3. Prepare all replacement payloads and hashes before the first write
         rel_dest_path = f"translations/{entry.translation_filename}"
         dest_path = validate_workspace_relative_path(workspace_root, rel_dest_path)
@@ -503,31 +570,42 @@ def promote_chapter_translation(
 
         merge_report_paths: list[str] = []
         if proposals:
-            snapshot_filename = f"chapter-{chapter_id:04d}.yaml"
-            snapshot_path = paths.glossary_snapshots / snapshot_filename
-            existing_glossary = (
-                load_yaml_model(paths.glossary, BookGlossary)
-                if paths.glossary.is_file()
-                else BookGlossary(terms={})
-            )
-            snapshot_content = _serialize_model(existing_glossary)
-            snapshot_before = sha256_file(snapshot_path) if snapshot_path.is_file() else None
-            snapshot_after = hashlib.sha256(snapshot_content.encode("utf-8")).hexdigest()
-            targets.append(
-                PromotionTargetWrite(
-                    path=f"checkpoints/glossary-snapshots/{snapshot_filename}",
-                    before_sha256=snapshot_before,
-                    after_sha256=snapshot_after,
-                    content=snapshot_content,
+            if snapshot_interval > 0 and (
+                chapter_id == 1 or chapter_id % snapshot_interval == 0
+            ):
+                snapshot_filename = f"chapter-{chapter_id:04d}.yaml"
+                snapshot_path = paths.glossary_snapshots / snapshot_filename
+                existing_glossary = (
+                    load_yaml_model(paths.glossary, BookGlossary)
+                    if paths.glossary.is_file()
+                    else BookGlossary(terms={})
                 )
-            )
+                snapshot_content = _serialize_model(existing_glossary)
+                snapshot_before = (
+                    sha256_file(snapshot_path) if snapshot_path.is_file() else None
+                )
+                snapshot_after = hashlib.sha256(
+                    snapshot_content.encode("utf-8")
+                ).hexdigest()
+                targets.append(
+                    PromotionTargetWrite(
+                        path=f"checkpoints/glossary-snapshots/{snapshot_filename}",
+                        before_sha256=snapshot_before,
+                        after_sha256=snapshot_after,
+                        content=snapshot_content,
+                    )
+                )
 
             merged_glossary, conflict_report = prepare_glossary_merge(
                 workspace_root, chapter_id, proposals
             )
             glossary_content = _serialize_model(merged_glossary)
-            glossary_before = sha256_file(paths.glossary) if paths.glossary.is_file() else None
-            glossary_after = hashlib.sha256(glossary_content.encode("utf-8")).hexdigest()
+            glossary_before = (
+                sha256_file(paths.glossary) if paths.glossary.is_file() else None
+            )
+            glossary_after = hashlib.sha256(
+                glossary_content.encode("utf-8")
+            ).hexdigest()
             targets.append(
                 PromotionTargetWrite(
                     path="glossary.yaml",
@@ -544,7 +622,9 @@ def promote_chapter_translation(
                     if paths.glossary_conflicts.is_file()
                     else None
                 )
-                conflicts_after = hashlib.sha256(conflicts_content.encode("utf-8")).hexdigest()
+                conflicts_after = hashlib.sha256(
+                    conflicts_content.encode("utf-8")
+                ).hexdigest()
                 targets.append(
                     PromotionTargetWrite(
                         path="reports/glossary-conflicts.yaml",
@@ -585,7 +665,9 @@ def promote_chapter_translation(
             attempt=attempt,
             targets=targets,
             staged_txt_path=str(staged_txt.resolve()) if staged_txt.is_file() else None,
-            staged_yaml_path=str(staged_yaml.resolve()) if staged_yaml.is_file() else None,
+            staged_yaml_path=str(staged_yaml.resolve())
+            if staged_yaml.is_file()
+            else None,
         )
         journal_path = paths.reports / f"promotion-journal-{chapter_id}.yaml"
         atomic_write_yaml(journal_path, journal)
@@ -628,6 +710,26 @@ def promote_chapter_translation(
             except OSError:
                 pass
 
+        for extra_staging in (
+            paths.staging / f"chuong-{chapter_id:04d}-glossary-context.yaml",
+            paths.staging / f"chuong-{chapter_id:04d}-prev-tail.txt",
+        ):
+            if extra_staging.is_file():
+                try:
+                    extra_staging.unlink()
+                except OSError:
+                    pass
+
+        if run_id is not None and staged_txt.parent.is_dir():
+            for attempt_file in staged_txt.parent.glob(
+                f"chuong-{chapter_id:04d}-attempt-*"
+            ):
+                if attempt_file.is_file():
+                    try:
+                        attempt_file.unlink()
+                    except OSError:
+                        pass
+
         return OperationResult(
             status=OperationStatus.OK,
             reason=f"chapter {chapter_id} translation promoted successfully",
@@ -650,7 +752,10 @@ def recover_chapter_promotion(workspace_root: Path, chapter_id: int) -> Operatio
             if paths.state.is_file():
                 state = load_yaml_model(paths.state, BookState)
                 for ch in state.chapters:
-                    if ch.chapter_id == chapter_id and ch.translation.status is StageStatus.COMPLETED:
+                    if (
+                        ch.chapter_id == chapter_id
+                        and ch.translation.status is StageStatus.COMPLETED
+                    ):
                         return OperationResult(
                             status=OperationStatus.OK,
                             reason=f"chapter {chapter_id} promotion already completed (no active journal)",
@@ -666,7 +771,10 @@ def recover_chapter_promotion(workspace_root: Path, chapter_id: int) -> Operatio
         for target in journal.targets:
             target_path = validate_workspace_relative_path(workspace_root, target.path)
             current_sha = sha256_file(target_path) if target_path.is_file() else None
-            if current_sha != target.after_sha256 and current_sha != target.before_sha256:
+            if (
+                current_sha != target.after_sha256
+                and current_sha != target.before_sha256
+            ):
                 return OperationResult(
                     status=OperationStatus.BLOCKED,
                     reason=(
@@ -726,19 +834,19 @@ def recover_chapter_promotion(workspace_root: Path, chapter_id: int) -> Operatio
         )
 
 
-
 def get_next_pending_translation(workspace_root: Path) -> OperationResult:
     """Identify the next sequential pending translation chapter, validating queue integrity."""
     import json
+
     try:
         workspace_root = workspace_root.resolve()
         paths = workspace_paths(workspace_root.parent, workspace_root.name)
-        
+
         catalog = load_yaml_model(paths.chapters, ChapterCatalog)
         state = load_yaml_model(paths.state, BookState)
-        
+
         state_by_id = {ch.chapter_id: ch for ch in state.chapters}
-        
+
         # Find first non-completed translation chapter
         target_ch = None
         for ch in catalog.chapters:
@@ -746,36 +854,49 @@ def get_next_pending_translation(workspace_root: Path) -> OperationResult:
             if not ch_state or ch_state.translation.status is not StageStatus.COMPLETED:
                 target_ch = ch
                 break
-                
+
         if not target_ch:
-            comp = sum(1 for ch in state.chapters if ch.translation.status is StageStatus.COMPLETED)
+            comp = sum(
+                1
+                for ch in state.chapters
+                if ch.translation.status is StageStatus.COMPLETED
+            )
             return OperationResult(
                 status=OperationStatus.OK,
                 reason="all chapter translations completed",
                 progress=ProgressSummary(completed=comp, total=len(catalog.chapters)),
             )
-            
+
         # Verify that all prior chapters are completed
         for ch in catalog.chapters:
             if ch.chapter_id < target_ch.chapter_id:
                 ch_state = state_by_id.get(ch.chapter_id)
-                if not ch_state or ch_state.translation.status is not StageStatus.COMPLETED:
+                if (
+                    not ch_state
+                    or ch_state.translation.status is not StageStatus.COMPLETED
+                ):
                     return OperationResult(
                         status=OperationStatus.BLOCKED,
                         reason=f"preceding chapter {ch.chapter_id} translation is not completed; sequential translation constraint violated",
                         progress=ProgressSummary(
-                            completed=sum(1 for x in state.chapters if x.translation.status is StageStatus.COMPLETED),
+                            completed=sum(
+                                1
+                                for x in state.chapters
+                                if x.translation.status is StageStatus.COMPLETED
+                            ),
                             total=len(catalog.chapters),
                         ),
                     )
-                    
+
         payload = {
             "chapter_id": target_ch.chapter_id,
             "slug": target_ch.slug,
             "original_title": target_ch.original_title,
         }
-        
-        comp = sum(1 for ch in state.chapters if ch.translation.status is StageStatus.COMPLETED)
+
+        comp = sum(
+            1 for ch in state.chapters if ch.translation.status is StageStatus.COMPLETED
+        )
         return OperationResult(
             status=OperationStatus.OK,
             reason=json.dumps(payload, ensure_ascii=False),
@@ -883,9 +1004,7 @@ def next_translation_work_item(
         context = prepare_translation_context(workspace_root, target.chapter_id)
         if context.status is not OperationStatus.OK:
             state_name = (
-                "blocked"
-                if context.status is OperationStatus.BLOCKED
-                else "error"
+                "blocked" if context.status is OperationStatus.BLOCKED else "error"
             )
             return OperationResult(
                 status=context.status,
@@ -922,6 +1041,7 @@ def next_translation_work_item(
             "glossary_path": context_payload["glossary_path"],
             "glossary_context_path": context_payload["glossary_context_path"],
             "prev_translation_path": context_payload["prev_translation_path"],
+            "prev_tail_path": context_payload["prev_tail_path"],
             "staged_txt": str(staged_txt.resolve()),
             "staged_yaml": str(staged_yaml.resolve()),
             "is_fallback": context_payload["is_fallback"],
@@ -978,30 +1098,54 @@ def verify_staged_chapter(
                     return OperationResult(
                         status=OperationStatus.ERROR,
                         reason=reason,
-                        data={"ok": False, "chapter_id": chapter_id, "first_line": None, "reason": reason},
+                        data={
+                            "ok": False,
+                            "chapter_id": chapter_id,
+                            "first_line": None,
+                            "reason": reason,
+                        },
                     )
             if run_id is not None:
-                expected_dir = (paths.root / "reports" / "runs" / run_id / "staging").resolve()
+                expected_dir = (
+                    paths.root / "reports" / "runs" / run_id / "staging"
+                ).resolve()
                 if staged_txt.parent.resolve() != expected_dir:
                     reason = f"staged translation path {staged_txt} is outside canonical run staging {expected_dir}"
                     return OperationResult(
                         status=OperationStatus.ERROR,
                         reason=reason,
-                        data={"ok": False, "chapter_id": chapter_id, "first_line": None, "reason": reason},
+                        data={
+                            "ok": False,
+                            "chapter_id": chapter_id,
+                            "first_line": None,
+                            "reason": reason,
+                        },
                     )
                 if attempt is not None:
-                    expected_name = f"chuong-{chapter_id:04d}-attempt-{attempt:02d}-staged.txt"
+                    expected_name = (
+                        f"chuong-{chapter_id:04d}-attempt-{attempt:02d}-staged.txt"
+                    )
                     if staged_txt.name != expected_name:
                         reason = f"staged translation filename {staged_txt.name} does not match expected {expected_name}"
                         return OperationResult(
                             status=OperationStatus.ERROR,
                             reason=reason,
-                            data={"ok": False, "chapter_id": chapter_id, "first_line": None, "reason": reason},
+                            data={
+                                "ok": False,
+                                "chapter_id": chapter_id,
+                                "first_line": None,
+                                "reason": reason,
+                            },
                         )
         else:
-            staged_txt, _ = get_staging_paths(paths, chapter_id, run_id=run_id, attempt=attempt)
+            staged_txt, _ = get_staging_paths(
+                paths, chapter_id, run_id=run_id, attempt=attempt
+            )
 
-        if not staged_txt.is_file() or not staged_txt.read_text(encoding="utf-8").strip():
+        if (
+            not staged_txt.is_file()
+            or not staged_txt.read_text(encoding="utf-8").strip()
+        ):
             reason = f"staged translation missing or empty: {staged_txt}"
             return OperationResult(
                 status=OperationStatus.ERROR,
@@ -1042,6 +1186,58 @@ def verify_staged_chapter(
                     "reason": reason,
                 },
             )
+
+        cjk_match = CJK_IDEOGRAPH_RE.search(text)
+        if cjk_match is not None:
+            line_no = text[: cjk_match.start()].count("\n") + 1
+            line_text = lines[line_no - 1] if 0 <= line_no - 1 < len(lines) else ""
+            char_pos = line_text.find(cjk_match.group())
+            snippet_start = max(0, char_pos - 15)
+            snippet_end = min(len(line_text), char_pos + 16)
+            snippet = line_text[snippet_start:snippet_end]
+            reason = (
+                f"Chinese ideograph '{cjk_match.group()}' detected at line {line_no}: "
+                f"...{snippet}..."
+            )
+            return OperationResult(
+                status=OperationStatus.ERROR,
+                reason=reason,
+                data={
+                    "ok": False,
+                    "chapter_id": chapter_id,
+                    "first_line": first_line,
+                    "reason": reason,
+                },
+            )
+
+        if run_id is not None and paths.chapters.is_file():
+            catalog = load_yaml_model(paths.chapters, ChapterCatalog)
+            entry = next(
+                (ch for ch in catalog.chapters if ch.chapter_id == chapter_id), None
+            )
+            if entry is not None:
+                raw_path = paths.raw / entry.raw_filename
+                if raw_path.is_file():
+                    raw_text = raw_path.read_text(encoding="utf-8")
+                    raw_cjk_count = len(CJK_IDEOGRAPH_RE.findall(raw_text))
+                    raw_stripped_len = len(raw_text.strip())
+                    if raw_cjk_count >= 200 and raw_stripped_len > 0:
+                        ratio = len(text.strip()) / raw_stripped_len
+                        if ratio < 1.5 or ratio > 6.0:
+                            reason = (
+                                f"abnormal length ratio {ratio:.2f} "
+                                f"(expected 1.50..6.00 for {raw_cjk_count} CJK chars)"
+                            )
+                            return OperationResult(
+                                status=OperationStatus.ERROR,
+                                reason=reason,
+                                data={
+                                    "ok": False,
+                                    "chapter_id": chapter_id,
+                                    "first_line": first_line,
+                                    "reason": reason,
+                                },
+                            )
 
         return OperationResult(
             status=OperationStatus.OK,

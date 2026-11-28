@@ -77,8 +77,7 @@ def run_qa_check(workspace_root: Path) -> QAReport:
         # A. Structural check: translation state
         state_record = state_map.get(cid)
         is_completed = (
-            state_record
-            and state_record.translation.status == StageStatus.COMPLETED
+            state_record and state_record.translation.status == StageStatus.COMPLETED
         )
 
         if not is_completed:
@@ -144,7 +143,7 @@ def run_qa_check(workspace_root: Path) -> QAReport:
                     chapter_id=cid,
                     finding_type=QAFindingType.STRUCTURAL,
                     severity="warning",
-                    message="Unbalanced standard double quotes (\") detected.",
+                    message='Unbalanced standard double quotes (") detected.',
                     details={"count": double_quotes},
                 )
             )
@@ -282,7 +281,14 @@ def run_qa_check(workspace_root: Path) -> QAReport:
 
                 if raw_chars > 0:
                     ratio = vi_chars / raw_chars
-                    if ratio < 0.6 or ratio > 2.0:
+                    cjk_chars = len(re.findall(r"[\u4e00-\u9fff]", raw_text))
+                    if cjk_chars >= 100:
+                        is_abnormal = ratio < 1.8 or ratio > 5.5
+                    elif cjk_chars == 0:
+                        is_abnormal = ratio < 0.6 or ratio > 5.5
+                    else:
+                        is_abnormal = False
+                    if is_abnormal:
                         findings.append(
                             QAFinding(
                                 chapter_id=cid,

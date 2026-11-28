@@ -19,6 +19,11 @@ from dich_truyen_agent.storage import atomic_write_yaml, load_yaml_model
 logger = logging.getLogger(__name__)
 
 
+def normalize_glossary_translation(value: str) -> str:
+    """Normalize glossary translation text for case- and whitespace-insensitive comparison."""
+    return " ".join(value.split()).casefold()
+
+
 def _load_glossary(paths) -> BookGlossary:
     if paths.glossary.is_file():
         return load_yaml_model(paths.glossary, BookGlossary)
@@ -149,7 +154,10 @@ def find_proposal_conflicts(
     conflicts = []
     for term, proposed_term in proposals.items():
         existing_term = glossary.terms.get(term)
-        if existing_term is None or existing_term.translation == proposed_term.translation:
+        if existing_term is None or (
+            normalize_glossary_translation(existing_term.translation)
+            == normalize_glossary_translation(proposed_term.translation)
+        ):
             continue
         conflicts.append(
             GlossaryConflict(
@@ -235,11 +243,13 @@ def validate_staged_glossary_consistency(
     )
 
 
-def initialize_glossary_file(workspace_root: Path, terms: dict[str, dict]) -> OperationResult:
+def initialize_glossary_file(
+    workspace_root: Path, terms: dict[str, dict]
+) -> OperationResult:
     """Validate and write the BookGlossary to glossary.yaml atomically."""
     try:
         paths = workspace_paths(workspace_root.parent, workspace_root.name)
-        
+
         glossary_terms = {}
         for term, data in terms.items():
             glossary_term = GlossaryTerm(
@@ -250,10 +260,10 @@ def initialize_glossary_file(workspace_root: Path, terms: dict[str, dict]) -> Op
                 note=data.get("note"),
             )
             glossary_terms[term] = glossary_term
-            
+
         glossary = BookGlossary(terms=glossary_terms)
         atomic_write_yaml(paths.glossary, glossary)
-        
+
         return OperationResult(
             status=OperationStatus.OK,
             reason="Glossary initialized successfully",
@@ -280,7 +290,9 @@ def prepare_glossary_merge(
         glossary = BookGlossary(terms={})
 
     if paths.glossary_conflicts.is_file():
-        conflict_report = load_yaml_model(paths.glossary_conflicts, GlossaryConflictReport)
+        conflict_report = load_yaml_model(
+            paths.glossary_conflicts, GlossaryConflictReport
+        )
     else:
         conflict_report = GlossaryConflictReport(conflicts=[])
 
@@ -292,7 +304,9 @@ def prepare_glossary_merge(
             glossary.terms[term] = proposed_term
         else:
             existing_term = glossary.terms[term]
-            if existing_term.translation == proposed_term.translation:
+            if normalize_glossary_translation(
+                existing_term.translation
+            ) == normalize_glossary_translation(proposed_term.translation):
                 if proposed_term.note and not existing_term.note:
                     existing_term.note = proposed_term.note
             else:
@@ -307,7 +321,11 @@ def prepare_glossary_merge(
                 conflict_report.conflicts.append(conflict)
                 conflicts_changed = True
 
-    return glossary, (conflict_report if (conflicts_changed or paths.glossary_conflicts.is_file()) else None)
+    return glossary, (
+        conflict_report
+        if (conflicts_changed or paths.glossary_conflicts.is_file())
+        else None
+    )
 
 
 def merge_glossary_proposals(
@@ -318,28 +336,30 @@ def merge_glossary_proposals(
     """Merge chapter proposals into glossary.yaml, creating snapshots and logging conflicts."""
     try:
         paths = workspace_paths(workspace_root.parent, workspace_root.name)
-        
+
         # 1. Load existing BookGlossary or initialize a new one
         if paths.glossary.is_file():
             glossary = load_yaml_model(paths.glossary, BookGlossary)
         else:
             glossary = BookGlossary(terms={})
-            
+
         # 2. Automatically create snapshot backup prior to merge
         snapshot_filename = f"chapter-{chapter_id:04d}.yaml"
         snapshot_path = paths.glossary_snapshots / snapshot_filename
         atomic_write_yaml(snapshot_path, glossary)
-        
+
         # 3. Load or initialize GlossaryConflictReport
         if paths.glossary_conflicts.is_file():
-            conflict_report = load_yaml_model(paths.glossary_conflicts, GlossaryConflictReport)
+            conflict_report = load_yaml_model(
+                paths.glossary_conflicts, GlossaryConflictReport
+            )
         else:
             conflict_report = GlossaryConflictReport(conflicts=[])
-            
+
         # 4. Process proposals
         new_terms_count = 0
         conflicts_count = 0
-        
+
         for term, proposed_term in proposals.items():
             if term not in glossary.terms:
                 # Brand new term
@@ -349,7 +369,9 @@ def merge_glossary_proposals(
                 new_terms_count += 1
             else:
                 existing_term = glossary.terms[term]
-                if existing_term.translation == proposed_term.translation:
+                if normalize_glossary_translation(
+                    existing_term.translation
+                ) == normalize_glossary_translation(proposed_term.translation):
                     # Duplicate identical term - skip, but can update note if present
                     if proposed_term.note and not existing_term.note:
                         existing_term.note = proposed_term.note
@@ -366,25 +388,27 @@ def merge_glossary_proposals(
                     )
                     conflict_report.conflicts.append(conflict)
                     conflicts_count += 1
-                    
+
                     # Print warning to console
                     logger.warning(
                         f"Glossary conflict for '{term}': existing '{existing_term.translation}' ({existing_term.source}) "
                         f"mismatches proposed '{proposed_term.translation}' (chapter_{chapter_id}_proposal). "
                         f"Preserving existing translation."
                     )
-                    
+
         # 5. Write updated glossary and conflict report atomically
         atomic_write_yaml(paths.glossary, glossary)
         if conflict_report.conflicts:
             atomic_write_yaml(paths.glossary_conflicts, conflict_report)
-            
+
         reason = f"Merged glossary proposals for chapter {chapter_id}: added {new_terms_count} terms, recorded {conflicts_count} conflicts."
-        
+
         return OperationResult(
             status=OperationStatus.OK,
             reason=reason,
-            report_paths=[str(paths.glossary_conflicts)] if conflict_report.conflicts else [],
+            report_paths=[str(paths.glossary_conflicts)]
+            if conflict_report.conflicts
+            else [],
         )
     except Exception as error:
         logger.exception("Failed to merge glossary proposals")
@@ -403,18 +427,18 @@ def lock_glossary_term(workspace_root: Path, term: str) -> OperationResult:
                 status=OperationStatus.ERROR,
                 reason="Glossary file does not exist. Initialize glossary first.",
             )
-            
+
         glossary = load_yaml_model(paths.glossary, BookGlossary)
         if term not in glossary.terms:
             return OperationResult(
                 status=OperationStatus.ERROR,
                 reason=f"Term '{term}' does not exist in glossary.",
             )
-            
+
         glossary.terms[term].is_canonical = True
         glossary.terms[term].source = "manual"
         atomic_write_yaml(paths.glossary, glossary)
-        
+
         return OperationResult(
             status=OperationStatus.OK,
             reason=f"Term '{term}' successfully locked as canonical.",
