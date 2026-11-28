@@ -1,15 +1,19 @@
-# Dich Truyen Agent (v2.8.0)
+# Dich Truyen Agent (v2.9.0)
 
 Dich Truyen Agent is a coding-agent native workflow for crawling Chinese web
 novels, translating them sequentially into literary Vietnamese, checking
 translation quality through deterministic gates, and exporting EPUB 3.3 ebooks
 plus optional Calibre derivatives.
 
-Version `2.8.0` introduces **Agy Ultra Zero-Credit Protection** (`useG1Credits: false`,
-0-token `/usage` quota probing, and outer-loop 5-hour reset waits), **Gemini 4
-tiered routing** (`gemini-4-neon-high`, `gemini-4-neon-medium`,
-`gemini-4-hydrogen-medium`), **warm `stream-json` micro-batches**, and a **lean
-2-turn translator pipeline** with shift-left CJK quality checks.
+Version `2.9.0` introduces the **Zero-Config Adaptive Session Engine**
+(`AdaptiveSessionController`, dynamically scaling warm `AgyStreamSession` windows
+to a `120,000`-token context budget with per-turn telemetry calibration and
+mid-session quota probes), **Zero-Redundancy Warm Context** (tiered `120`-term
+lookahead session glossaries, Turn `2..K` delta glossaries, and `prev_tail_path:
+null` on warm turns), **Kindle/EPUB Typography Polish** (`“...”`, `‘...’`, `…`,
+and trailing orphan divider cleanup), and **Unattended `-y` Gate Refinements**
+(`CrawlReport.catalog_notes` and source-aware terminal punctuation QA), building
+on `v2.8.0`'s **Agy Ultra Zero-Credit Protection** and **Gemini 4 tiered routing**.
 
 The project is operated through lightweight Python CLI helpers and generated
 agent harness adapters. It avoids a long-running UI or centralized server, so
@@ -56,10 +60,11 @@ $env:DICH_TRUYEN_CALIBRE_PATH = "C:\Program Files\Calibre2\ebook-convert.exe"
 ```
 
 Optional translation orchestration, Gemini 4 model tiering, and Ultra quota
-settings can be placed in project `.env` (see `.env.example`):
+settings can be placed in project `.env` (see `.env.example`). Adaptive session
+sizing is enabled by default (`batch_size` unset); no batch-size variable is
+needed in `.env` unless you want a fixed chapter count override (`--batch-size`):
 
 ```env
-DICH_TRUYEN_TRANSLATION_BATCH_SIZE=5
 DICH_TRUYEN_GLOBAL_MODEL=gemini-4-neon-high
 DICH_TRUYEN_SEED_MODEL=gemini-4-neon-medium
 DICH_TRUYEN_SEED_CHAPTERS=3
@@ -67,6 +72,7 @@ DICH_TRUYEN_TRANSLATION_MODEL=gemini-4-hydrogen-medium
 DICH_TRUYEN_QUOTA_FLOOR_5H=0.10
 DICH_TRUYEN_QUOTA_FLOOR_WEEKLY=0.10
 DICH_TRUYEN_QUOTA_AUTO_WAIT_5H=true
+DICH_TRUYEN_GLOSSARY_SNAPSHOT_INTERVAL=50
 ```
 
 Explicit CLI flags override `.env` / OS environment variables, which override
@@ -77,7 +83,7 @@ Run tests:
 ```powershell
 $env:UV_CACHE_DIR="$PWD\.uv-cache"
 $env:PYTHONUTF8=1
-uv run pytest
+uv run python -m pytest -q
 ```
 
 ---
@@ -109,12 +115,13 @@ uv run python main.py orchestrate --url "<source-url>" --slug <book-slug> --styl
 
 - `--style`: Genre style profile (`tien_hiep`, `mat_the`, `do_thi`, `general`).
 - `--limit <N>`: Freezes the workspace to the first `N` chapters of the source novel, recording complete source catalog provenance in `reports/source-scope.yaml`.
+- `--batch-size <int>`: Optional fixed chapter count override per warm session checkpoint (default unset: Zero-Config Adaptive mode auto-scales each warm session up to a `120,000`-token budget).
 - `--agy-model <slug>`: Global / profile-repair model (default `gemini-4-neon-high`).
 - `--agy-escalation-model <slug>`: Model for metadata translation, seed chapters, and retry escalations (default `gemini-4-neon-medium`).
 - `--agy-translation-model <slug>`: Bulk chapter translation model (default `gemini-4-hydrogen-medium`).
 - `--seed-chapters <int>`: Leading chapters routed to `--agy-escalation-model` before switching to `--agy-translation-model` (default `3`; `0` disables seed routing).
 - `--quota-floor-5h <float>` / `--quota-floor-weekly <float>`: Minimum remaining Ultra quota fractions (default `0.10`). Reaching the 5-hour floor releases locks and sleeps outside the graph until reset unless `--no-quota-wait` is passed; reaching the weekly floor pauses safely (`exit code 2`). Every `agy` session locks `"useG1Credits": false`.
-- `-y`, `--yes`: Clean-only auto-approval policy (auto-approves gates only if there are zero warnings and zero errors).
+- `-y`, `--yes`: Clean-only auto-approval policy (auto-approves gates only when there are zero warnings and zero errors; non-blocking catalog ordinal quirks and clean short chapters are recorded under `catalog_notes`, and terminal punctuation QA checks the Chinese source ending).
 
 ### 2. Existing Workspace Execution
 
@@ -212,8 +219,9 @@ uv run python main.py lock-term --workspace books/<book-slug> --term "<Chinese t
 ```powershell
 $env:UV_CACHE_DIR="$PWD\.uv-cache"
 $env:PYTHONUTF8=1
-uv run pytest -q
+uv lock --check
+uv run ruff format --check src tests main.py tools/sync_harness_adapters.py .agents/hooks/check_external_llm.py .claude/hooks/check_external_llm.py
 uv run ruff check src tests main.py tools/sync_harness_adapters.py .agents/hooks/check_external_llm.py .claude/hooks/check_external_llm.py
-uv run ruff format --check src tests main.py tools/sync_harness_adapters.py
 uv run python tools/sync_harness_adapters.py --check
+uv run python -m pytest -q
 ```

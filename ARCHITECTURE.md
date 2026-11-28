@@ -10,7 +10,7 @@ For setup and everyday usage, see [README.md](README.md).
 
 ## Architecture Versioning
 
-This document describes **Translation Orchestration Architecture v2.8**.
+This document describes **Translation Orchestration Architecture v2.9**.
 
 Architecture changes are versioned when they alter durable workspace contracts,
 CLI orchestration contracts, generated harness behavior, or recovery semantics.
@@ -71,6 +71,21 @@ Current versions:
   chars) + 2-turn execution, adds shift-left CJK residue/length/punctuation
   gates, deduplicates glossary casing conflicts, and reduces snapshot bloat
   forward-only. See ADR-0009.
+- **v2.9 - Zero-config adaptive session engine, zero-redundancy warm context, Kindle typography & unattended `-y` gates:**
+  Replaces the fixed 5-chapter batch default (`DICH_TRUYEN_TRANSLATION_BATCH_SIZE`
+  removed from `.env.example`) with `AdaptiveSessionController`
+  (`src/dich_truyen_agent/orchestrator/session_budget.py`), dynamically scaling
+  warm `AgyStreamSession` windows to a `120,000`-token budget with non-sticky
+  per-turn telemetry calibration and mid-session 0-token `/usage` quota probes
+  (`--batch-size` remains an optional fixed override). Adds tiered Turn-1
+  lookahead session glossaries (`MAX_SESSION_GLOSSARY_TERMS = 120`) plus Turn
+  `2..K` `delta-glossary-context.yaml` (or `null` when unchanged) and warm
+  `prev_tail_path = null`, applies deterministic Kindle/EPUB typography polish
+  in `text_norm.py` (`…`, per-line paired `“...”` and `‘...’` preserving
+  intra-word apostrophes, trailing orphan divider cleanup) with curly-quote QA,
+  and routes non-blocking catalog ordinal quirks and clean short chapters to
+  `CrawlReport.catalog_notes` alongside source-aware terminal punctuation in
+  `qa.py` for smooth unattended `-y` runs. See ADR-0010.
 
 
 Versioned changes must update:
@@ -162,7 +177,9 @@ Important outputs:
 The crawler discovers chapter URLs, downloads raw Chinese text, writes files under `raw/`,
 updates `chapters.yaml` and `state.yaml`, and creates verification reports:
 
-- `reports/crawl.yaml`: crawler verification statistics, HTTP status codes, and encoding checks.
+- `reports/crawl.yaml`: crawler verification statistics, HTTP status codes, encoding
+  checks, `blockers`, `warnings`, and non-blocking `catalog_notes` (author-side
+  ordinal quirks and clean short chapters meeting `min_chapter_characters`).
 - `reports/catalog_intro.txt`: bounded introductory text (< 3,000 characters) extracted from
   the novel's index page. It strips bulky chapter link elements (`<a>`) while preserving
   `<meta>` tags, intro paragraphs, and inline JavaScript metadata (such as `var bookinfo = {...}`).
@@ -227,11 +244,16 @@ The chapter translator receives these paths:
 
 - `raw_path`: the raw Chinese chapter file.
 - `style_path`: the workspace style guide (passed on Turn 1 of a warm session).
-- `glossary_context_path`: a chapter-specific glossary context file (`< 2 KB`).
+- `glossary_context_path`: in standalone `next-translation-work-item`, a
+  chapter-specific glossary context file (`< 2 KB`); inside warm orchestrator
+  sessions, Turn 1 receives `staging/chuong-NNNN-session-glossary-context.yaml`
+  (tiered lookahead capped at `120` terms), and warm Turn `2..K` receives
+  `staging/chuong-NNNN-delta-glossary-context.yaml` or `null` when unchanged.
 - `prev_tail_path`: a bounded excerpt (`staging/chuong-NNNN-prev-tail.txt`) containing
-  line 1 plus trailing lines of promoted Vietnamese chapter `N-1` up to `1,800`
-  characters on warm batch turns (expanded to `3,000` characters on cold-start /
-  batch-opening turns), or `null` for chapter 1.
+  line 1 plus trailing lines of promoted Vietnamese chapter `N-1` up to `3,000`
+  characters on Turn 1 / cold-start (or `1,800` characters in standalone
+  `prepare-translation-context`), `null` on warm Turn `2..K` inside an active
+  `AgyStreamSession`, and `null` for chapter 1.
 
 While `next-translation-work-item` retains `glossary_path` and `prev_translation_path`
 for CLI/test backward compatibility, the orchestrator omits global `glossary.yaml` and
@@ -282,42 +304,52 @@ is missing or the author is unresolved (`None`, `""`, or `"Unknown"`):
 #### 4.2. Chapter Translation Loop (`chapter_translation_node`)
 
 Chapters are translated strictly in order: Chapter `N` requires Chapter `N-1`'s promoted
-Vietnamese output (`prev_tail_path` + SHA-256 verification) as narrative context to preserve
-pronoun and stylistic continuity.
+Vietnamese output (`prev_tail_path` on Turn 1 or warm session history on Turn `2..K`,
+verified via SHA-256) as narrative context to preserve pronoun and stylistic continuity.
 
-The orchestrator operates in bounded batches. The default is **5 chapters per batch**,
-and project `.env` can override it via `DICH_TRUYEN_TRANSLATION_BATCH_SIZE`:
+By default (`batch_size: None`), the orchestrator runs in **Zero-Config Adaptive** mode via
+`AdaptiveSessionController` (`src/dich_truyen_agent/orchestrator/session_budget.py`),
+automatically sizing each warm `AgyStreamSession` to a `TARGET_SESSION_CONTEXT_TOKENS =
+120,000` token budget using raw Hanzi counts (`BASE_SESSION_FIXED_TOKENS = 14,000` +
+session glossary overhead, `FIXED_TURN_FRAMING_TOKENS = 2,200` + `2.8` tokens/CJK char)
+and non-sticky per-turn `agy` usage calibration (always translating at least `1` chapter
+per session). Operators can still pass `--batch-size <N>` (or set legacy
+`DICH_TRUYEN_TRANSLATION_BATCH_SIZE`) as an explicit fixed chapter-count override.
 
-```env
-DICH_TRUYEN_TRANSLATION_BATCH_SIZE=10
-```
+For each chapter in the session window:
 
-Runtime arguments (`--batch-size`) take precedence over `.env`; `.env` takes precedence
-over the built-in default of 5.
-
-For each chapter in the batch:
-
-1. Prepares the work item, bounded glossary context (`staging/chuong-NNNN-glossary-context.yaml`),
-   and bounded tail excerpt (`staging/chuong-NNNN-prev-tail.txt`) via `next-translation-work-item`.
-2. Runs a pre-batch `UltraQuotaGuard` check (once per batch). If weekly or 5-hour quota
-   hits its floor, the node exits cleanly (`paused` or `quota_wait_5h`), SQLite closes,
-   and `BookOrchestrator` releases `WorkspaceLock` before any outer-loop 5-hour wait.
+1. Verifies predecessor state and prepares the work item via `next-translation-work-item`.
+   On Turn 1 (or non-streaming runners), `plan_session_window()` projects consecutive
+   same-model chapters fitting the `120,000`-token budget and
+   `write_session_glossary_context()` writes `staging/chuong-NNNN-session-glossary-context.yaml`
+   (capped at `MAX_SESSION_GLOSSARY_TERMS = 120`) alongside a `3,000`-character
+   `prev_tail_path`. On warm Turn `2..K`, `prev_tail_path` is `null` and
+   `write_delta_glossary_context()` emits `staging/chuong-NNNN-delta-glossary-context.yaml`
+   only for new/updated/unloaded terms (or `null` when unchanged).
+2. Runs a pre-batch `UltraQuotaGuard` check, plus mid-session 0-token `/usage` probes
+   when remaining headroom drops below `TIGHT_QUOTA_HEADROOM = 0.08` or elapsed unprobed
+   wall time reaches `MAX_UNPROBED_WALL_SECONDS = 420.0`. Healthy probes keep the warm
+   session open; reaching a floor closes the session cleanly (`paused` or
+   `quota_wait_5h`), closes SQLite, and releases `WorkspaceLock` before any outer-loop
+   5-hour wait.
 3. Opens or reuses a warm `AgyStreamSession` (`agy --input-format stream-json --output-format
    stream-json`, fallback to `run_phase(...)` for non-streaming runners such as `MockRunner`).
    Turn 1 embeds `.harness/source/agents/translator.md` and `style_path`; subsequent
-   same-model turns in the batch reuse the warm session context. Model transitions
-   (e.g., seed Chapter 3 `Neon` -> Chapter 4 `Hydrogen`), batch boundaries, errors,
-   timeouts, or retries (`attempt >= 2`, which inject `last_err` feedback) start a fresh session.
-4. The translator executes in 2 turns: parallel `view_file` reads in Turn 1, followed by
-   translation, internal self-check, parallel `write_to_file` to `reports/runs/<run_id>/staging/`,
-   and JSON status output in Turn 2.
+   same-model turns reuse the warm session context. Budget rotation (`effective_context_tokens
+   + next_cost > 120,000` or explicit `--batch-size`), model transitions (e.g., seed
+   Chapter 3 `Neon` -> Chapter 4 `Hydrogen`), errors, timeouts, or retries (`attempt >= 2`,
+   which inject `last_err` feedback) call `_close_session()` and reset `session_glossary_baseline`.
+4. The translator executes in 2 turns: parallel `view_file` reads in Turn 1 (skipping any
+   `null` field), followed by translation, internal self-check, parallel `write_to_file`
+   to `reports/runs/<run_id>/staging/`, and JSON status output in Turn 2.
 5. The orchestrator runs structural and shift-left verification (`verify-staged-chapter`),
    blocking missing headers, missing blank line 2, any CJK ideographs, and abnormal early
    length ratios (`< 1.5` or `> 6.0` when `raw_cjk_count >= 200`).
 6. The orchestrator executes atomic promotion (`promote-chapter`), applying
-   `normalize_cjk_punctuation()`, checking case-insensitive glossary consistency, merging
-   proposals into `glossary.yaml`, writing periodic snapshots, updating `state.yaml`,
-   moving the draft into `translations/`, and cleaning up per-chapter staging files.
+   `normalize_cjk_punctuation()` (including Kindle typography normalization), checking
+   case-insensitive glossary consistency against full chapter context, merging proposals
+   into `glossary.yaml`, writing periodic snapshots, updating `state.yaml`, moving the
+   draft into `translations/`, and cleaning up per-chapter/session/delta staging files.
 7. Saves state checkpoint in SQLite (`reports/runs/<run_id>/checkpoint.sqlite`) using
    `durability="sync"`, `PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;`, and
    `recursion_limit = max(2000, total_chapters * 2 + 100)`.
@@ -384,10 +416,12 @@ uv run python main.py check-translation --workspace books/<book-slug>
 ```
 
 QA writes `reports/qa-report.yaml` and checks structural completeness, missing
-or empty translations, Chinese residue, punctuation anomalies, abnormal raw to
-Vietnamese length ratios (`[1.8, 5.5]` when `cjk_chars >= 100`, `[0.6, 5.5]` when
-`cjk_chars == 0`, skipped below `100` CJK characters), unresolved glossary conflicts,
-and rejected glossary alias usage.
+or empty translations, unbalanced straight/curly quotes (`""`, `“”`, `‘’` excluding
+intra-word apostrophes) and brackets, source-aware terminal punctuation (comparing
+against `raw_text` endings and short-ratio before warning), Chinese residue,
+abnormal raw to Vietnamese length ratios (`[1.8, 5.5]` when `cjk_chars >= 100`,
+`[0.6, 5.5]` when `cjk_chars == 0`, skipped below `100` CJK characters), archaic
+modern-pronoun leaks, unresolved glossary conflicts, and rejected glossary alias usage.
 
 The user approves QA only after reviewing the report:
 
@@ -510,24 +544,30 @@ translation proceeds. Users can edit names or terms directly in the glossary or
 ask the agent to lock canonical translations for important terms.
 
 During translation, `prepare-translation-context` writes a bounded
-`staging/chuong-NNNN-glossary-context.yaml` file for the next chapter. It lists
-glossary terms found in that raw chapter—including optional character pronoun anchors
-(`narrator_pronoun` and `dialogue_pronouns`)—and any rejected aliases from unresolved
-conflict records.
+`staging/chuong-NNNN-glossary-context.yaml` file for standalone work items, while
+the warm orchestrator uses `write_session_glossary_context()` (a tiered Turn-1
+lookahead capped at `MAX_SESSION_GLOSSARY_TERMS = 120` in
+`src/dich_truyen_agent/glossary.py`) and `write_delta_glossary_context()` on warm
+Turn `2..K` (`null` when unchanged). Both expose relevant glossary terms—including
+optional character pronoun anchors (`narrator_pronoun` and `dialogue_pronouns`)—and
+any rejected aliases from unresolved conflict records.
 
-`promote-chapter` normalizes fullwidth CJK punctuation (`normalize_cjk_punctuation`)
-before computing hashes, blocks before writing to `translations/` if the staged draft
-proposes a conflicting mapping or uses a rejected alias, compares existing vs
-proposed translations using `normalize_glossary_translation()` (case- and
-whitespace-insensitive) so minor capitalization differences reuse the existing
-canonical entry without raising false conflicts, and backfills missing `note`,
-`narrator_pronoun`, or `dialogue_pronouns` metadata when a character later speaks or
-acts directly. Periodic glossary snapshots
+`promote-chapter` normalizes fullwidth CJK punctuation and Kindle typography
+(`normalize_cjk_punctuation()` in `src/dich_truyen_agent/text_norm.py`: Unicode
+`…`, per-line paired `“...”` and `‘...’` preserving intra-word apostrophes, and
+trailing orphan divider cleanup) before computing hashes, blocks before writing to
+`translations/` if the staged draft proposes a conflicting mapping or uses a rejected
+alias (checked deterministically via `validate_staged_glossary_consistency()`),
+compares existing vs proposed translations using `normalize_glossary_translation()`
+(case- and whitespace-insensitive) so minor capitalization differences reuse the
+existing canonical entry without raising false conflicts, and backfills missing
+`note`, `narrator_pronoun`, or `dialogue_pronouns` metadata when a character later
+speaks or acts directly. Periodic glossary snapshots
 (`checkpoints/glossary-snapshots/chapter-NNNN.yaml`) are written forward-only at
 Chapter 1 and every `glossary_snapshot_interval` chapters (default `50` via
-`TranslationSettings`), and per-chapter staging/attempt artifacts are cleaned up
-immediately after verified promotion. QA treats genuine unresolved glossary conflicts
-as blocking findings.
+`TranslationSettings`), and per-chapter, session, delta, and `attempt-*` staging
+artifacts are cleaned up immediately after verified promotion. QA treats genuine
+unresolved glossary conflicts as blocking findings.
 
 ---
 
@@ -1083,4 +1123,55 @@ Implement a coordinated set of quota, runner, context, and quality-gate upgrades
 
 - Unit and integration tests cover `UltraQuotaGuard` parsing/routing, `AgyStreamSession` NDJSON deltas/timeouts/cleanup, LangGraph `durability="sync"` 3-branch resume and outer-loop 5-hour waits, Gemini 4 tiered routing and CLI overrides, `prev_tail_path`, `normalize_cjk_punctuation()`, shift-left `verify_staged_chapter()`, CJK-aware `qa.py` thresholds, case-insensitive `glossary.py` merging, `.agents/` adapter sync, and `check_external_llm.py` hooks.
 - Full offline quality gate passes via `pytest`, `ruff check`, `ruff format --check` on changed Python files, `tools/sync_harness_adapters.py --check`, and `uv lock --check`.
+
+---
+
+### ADR-0010: Zero-Config Adaptive Session Engine, Zero-Redundancy Warm Context, Kindle Typography & Unattended `-y` Gates
+
+- **Status:** Accepted
+- **Date:** 2026-11-28
+- **Architecture version:** v2.9
+- **Supersedes:** Fixed 5-chapter batch default (`DICH_TRUYEN_TRANSLATION_BATCH_SIZE` in `.env` template), redundant warm-turn `prev_tail_path` and full-glossary reads, straight-quote / ASCII-ellipsis output drift, and false-warning `-y` gate pauses on clean catalogs and chapters
+
+#### Context
+
+Empirical measurements across 15 novel workspaces in `books/` and `v2.8.0` `run_summary.json` telemetry exposed four bottlenecks in fixed `batch_size=5` execution and `-y` gating:
+
+1. **Extreme chapter length variance:** Raw chapter lengths span **`26` to `13,667` CJK characters** (`quan-zhi-fa-shi` `~2,221` CJK chars vs `gou-zai-chu-sheng-mo-men-dang-ren-cai` `26–8,309` CJK chars vs `shu-shi-shou-ce` up to `13,667` CJK chars / `61.9 KB` Vietnamese). Fixed 5-chapter batches underfill short-chapter novels (leaving Gemini 4 warm context at `~85k–95k` tokens, under 10% of the 1M+ window) while risking bloat on mega-chapters.
+2. **Cold-start vs. warm-turn cost & non-sticky outliers:** Turn 1 cold starts consume `48k–53k` uncached input and `5,400–9,750` thinking tokens (`50s–64s`), whereas warm Turn `2..5` drops to `13.8k–17.3k` input and `531–1,274` thinking tokens (`32s–42s`). However, occasional multi-step turns (e.g., `13` tool steps pushing `cache_read` to `268k` before dropping back to `190k`) show that session depth calibration must be **per-turn (non-sticky)** so one outlier turn does not permanently shrink remaining turns.
+3. **Warm-turn read redundancy & punctuation drift:** On Turn `2..K`, workers still executed `view_file(prev_tail_path)` (re-reading `1,800` chars already written in the active KV-cache) and re-read chapter glossary terms already loaded at Turn 1, while 1,000–2,000+ chapter books risk bloated Turn-1 glossaries. Meanwhile, across `70` real chapters (`2,332` dialogue lines), `0 / 2,332` lines had odd quotes, yet `gemini-4-hydrogen-medium` emitted straight `"..."` and ASCII `...` plus trailing orphan dividers after Turn `6+`.
+4. **False-positive `-y` gate stops:** Production `-y` runs paused at `crawl_approval` on clean books due to author-side ordinal quirks (duplicate ordinals or out-of-scope extras), valid short author notes meeting `min_chapter_characters`, and chapters ending in dates/lists without terminal punctuation in the Chinese source.
+
+#### Decision
+
+Implement a zero-config adaptive engine, lean warm-context delta protocol, deterministic typography polish, and clean `-y` gate separation in `v2.9`:
+
+1. **Zero-Config `AdaptiveSessionController` (`src/dich_truyen_agent/orchestrator/session_budget.py`, `models.py`, `orchestrator/models.py`, `cli.py`, `.env.example`):**
+   - Set `TranslationSettings.batch_size`, `OrchestratorConfig.batch_size`, and `RunPolicy.batch_size` default to `None` (`"batch_mode": "adaptive"` in `show-translation-settings`), removing `DICH_TRUYEN_TRANSLATION_BATCH_SIZE` from `.env.example`. Explicit `--batch-size <N>` (and legacy env vars) remain supported as optional fixed overrides.
+   - Size warm sessions around `TARGET_SESSION_CONTEXT_TOKENS = 120_000` using `compute_base_session_overhead(glossary_chars)` (`BASE_SESSION_FIXED_TOKENS = 14_000 + glossary_chars // 3`) and `estimate_chapter_cost(raw_cjk_chars)` (`FIXED_TURN_FRAMING_TOKENS = 2_200 + int(raw_cjk_chars * 2.8)`).
+   - Calibrate per-turn with `current_turn_depth = (input_tokens + cache_read_tokens) // max(2, round((step_count or 9) / 3))` (`effective_context_tokens = max(est_cumulative_tokens, current_turn_depth)`), always allowing at least `1` chapter per session (`session_turns <= 0` never rotates early).
+   - Keep `seed_chapters = 3` (`gemini-4-neon-medium`) by default to anchor character pronouns and voice at book start, and add mid-session 0-token `/usage` probes (`should_probe_quota_mid_session()` when remaining headroom `< TIGHT_QUOTA_HEADROOM = 0.08` or unprobed wall time `>= MAX_UNPROBED_WALL_SECONDS = 420.0`) that keep healthy warm sessions open.
+2. **Zero-Redundancy Warm Context (`src/dich_truyen_agent/glossary.py`, `workspace.py`, `orchestrator/graph.py`, `.harness/source/agents/translator.md`):**
+   - At Turn 1 (or cold start), `_plan_session_window_raw_paths()` projects consecutive same-model chapters fitting the budget and `write_session_glossary_context()` writes `staging/chuong-NNNN-session-glossary-context.yaml` capped at `MAX_SESSION_GLOSSARY_TERMS = 120` (100% of opening chapter terms, then `is_canonical`, `category == "character"`, and multi-chapter frequency in upcoming window chapters), paired with a `3,000`-character `prev_tail_path`.
+   - On warm Turn `2..K`, `prev_tail_path` is set to `null` and `write_delta_glossary_context()` emits `staging/chuong-NNNN-delta-glossary-context.yaml` only for terms absent from or mutated relative to `session_glossary_baseline` (otherwise passing `glossary_context_path: null`).
+   - `_close_session()` resets `session_glossary_baseline` and cleans leftover session files on any rotation, model switch, error, or retry; `promote_chapter_translation()` cleans `*-session-glossary-context.yaml` and `*-delta-glossary-context.yaml` while `validate_staged_glossary_consistency()` continues validating full per-chapter `rejected_aliases`.
+3. **Deterministic Kindle/EPUB Typography Polish (`src/dich_truyen_agent/text_norm.py`, `src/dich_truyen_agent/qa.py`):**
+   - Extend `normalize_cjk_punctuation()` (executed deterministically before `dest_after_sha`) to collapse `...` / `……` runs into Unicode `…` with spacing normalization, convert per-line even-count straight `"..."` to `“...”` and `'...'` to `‘...’` (while stashing URLs and protecting intra-word apostrophes `(?<=\w)'(?=\w)`), and strip orphan divider lines only at the trailing end of the chapter body.
+   - Extend `run_qa_check()` in `qa.py` to check balanced curly double quotes (`“ vs ”`) and curly single quotes (`‘ vs ’`, ignoring intra-word `(?<=\w)’(?=\w)`).
+4. **Unattended `-y` Gate Refinements (`src/dich_truyen_agent/models.py`, `crawl_reports.py`, `qa.py`):**
+   - Add `CrawlReport.catalog_notes: list[str]` (backward-compatible default `[]`). Keep `validate_discovered_catalog()` blocker contracts unchanged, while `build_crawl_report()` routes non-blocking ordinal quirks (`duplicate chapter ordinal:`, `clear numeric chapter gaps:`, `chapter ordinals are not strictly increasing`, `* chapters do not have parsed ordinals`) and clean short chapters (`char_len >= min_chapter_characters` with no residue) into `catalog_notes` instead of `warnings`.
+   - Make `qa.py` terminal punctuation warnings source-aware: check `_strip_terminal_wrappers(raw_text)` against `_RAW_TERMINAL_PUNCT` and short-length ratio (`cjk_n >= 100` and ratio `< 1.8`) so unpunctuated source endings (e.g., dates/author sign-offs) do not emit false warnings when length is preserved.
+5. **YAGNI Rejection of LLM Post-Audit:**
+   - Do not add a secondary LLM arc-audit pass; deterministic shift-left CJK/length checks, pronoun-anchored glossary validation, and curly-quote/punctuation QA prevent reader-impacting defects at zero extra LLM cost.
+
+#### Consequences
+
+- **Zero-config throughput scaling:** Short-chapter novels naturally pack more turns per warm prefix-cached session while mega-chapters rotate safely within `120,000` tokens, with no manual batch-size tuning in `.env`.
+- **Leaner warm turns & consistent typography:** Eliminating redundant Turn `2..K` `view_file` reads and unifying `“...”` / `‘...’` / `…` across `Neon` and `Hydrogen` tiers produces clean Kindle/EPUB formatting deterministically.
+- **Reliable unattended `-y` runs:** Real blockers (missing chapters, residue, low-length chapters, CJK leaks, glossary conflicts, missing source-backed punctuation) still pause or block, while clean catalog quirks no longer stall automation.
+
+#### Verification
+
+- Dedicated offline unit and integration tests cover `AdaptiveSessionController` / `session_budget.py`, tiered `write_session_glossary_context()` & `write_delta_glossary_context()`, `normalize_cjk_punctuation()` typography & trailing-divider stripping, `CrawlReport.catalog_notes` routing, curly-quote & source-aware terminal punctuation QA, and `translate_node` warm-turn integration in `tests/test_session_budget.py`, `tests/test_glossary.py`, `tests/test_translation.py`, `tests/test_crawl_reports.py`, `tests/test_qa.py`, and `tests/test_orchestrator_translation_graph.py`.
+- Full offline quality gate passes via `uv lock --check`, `ruff format --check`, `ruff check`, `tools/sync_harness_adapters.py --check`, and `uv run python -m pytest -q`.
 
