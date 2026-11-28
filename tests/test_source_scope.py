@@ -246,3 +246,32 @@ def test_save_and_load_source_scope(tmp_path) -> None:
 
     loaded = load_source_scope(scope_path)
     assert loaded == record
+
+
+def test_build_and_validate_source_scope_allows_out_of_scope_gaps_only_in_prefix_mode() -> (
+    None
+):
+    discovered = make_five_discovered()
+    gap_outside = [
+        DiscoveredChapter(
+            position=c.position,
+            source_id=c.source_id,
+            source_url=c.source_url,
+            original_title=f"第{c.position if c.position <= 3 else c.position + 1}章 章节",
+            parsed_ordinal=c.position if c.position <= 3 else c.position + 1,
+        )
+        for c in discovered
+    ]
+    source_url = "https://example.com/novel/index.html"
+
+    # Full mode still rejects upstream gaps
+    with pytest.raises(ValueError, match="blockers"):
+        build_source_scope(discovered=gap_outside, source_url=source_url, limit=None)
+
+    # Prefix mode within clean 1..3 succeeds and validates cleanly
+    record = build_source_scope(discovered=gap_outside, source_url=source_url, limit=3)
+    assert record.mode == "prefix"
+    assert record.selected_count == 3
+    catalog = make_catalog_for_scope(record)
+    val = validate_scope_catalog(record, catalog)
+    assert val.is_valid, val.reason

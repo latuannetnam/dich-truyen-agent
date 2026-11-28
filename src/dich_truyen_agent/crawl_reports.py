@@ -22,7 +22,7 @@ def _is_catalog_ordinal_note(message: str) -> bool:
     """Return True for non-blocking catalog ordinal quirks."""
     return (
         message.startswith("duplicate chapter ordinal:")
-        or message.startswith("clear numeric chapter gaps:")
+        or message.startswith("clear numeric chapter gaps")
         or message == "chapter ordinals are not strictly increasing"
         or message.endswith("chapters do not have parsed ordinals")
     )
@@ -78,7 +78,14 @@ def build_crawl_report(
                 if not scope_val.is_valid:
                     blockers.append(f"scope validation failed: {scope_val.reason}")
 
-                full_source_val = validate_discovered_catalog(scope_record.entries)
+                full_source_val = validate_discovered_catalog(
+                    scope_record.entries,
+                    selected_limit=(
+                        scope_record.selected_count
+                        if scope_record.mode == "prefix"
+                        else None
+                    ),
+                )
                 for b in full_source_val.get("blockers", []):
                     if b not in blockers:
                         blockers.append(f"source catalog blocker: {b}")

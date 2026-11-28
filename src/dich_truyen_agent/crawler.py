@@ -142,6 +142,11 @@ def parse_chapter_ordinal(title: str) -> int | None:
         if parsed is not None:
             return parsed
 
+    # Leading "第<digits>" without explicit 章/回 when followed by whitespace, EOS, or delimiter
+    match = re.match(r"^\s*第\s*(\d+)(?:\s|$|[、.:：\-—])", title)
+    if match:
+        return int(match.group(1))
+
     # Simple start-of-title Arabic numeral match: e.g. "123. Chapter Title"
     match = re.match(r"^\s*(\d+)\b", title)
     if match:
@@ -183,6 +188,8 @@ def discover_catalog(
 
 def validate_discovered_catalog(
     chapters: list[DiscoveredChapter],
+    *,
+    selected_limit: int | None = None,
 ) -> dict[str, list[str]]:
     """Validate discovered catalog and return blockers and warnings."""
     blockers = []
@@ -216,12 +223,43 @@ def validate_discovered_catalog(
         min_ord, max_ord = min(ordinals), max(ordinals)
         expected = set(range(min_ord, max_ord + 1))
         actual = set(ordinals)
-        gaps = expected - actual
-        if gaps:
-            if duplicate_ords:
-                warnings.append(f"clear numeric chapter gaps: {sorted(list(gaps))}")
+        full_gaps = expected - actual
+        if full_gaps:
+            if selected_limit is not None and 1 <= selected_limit < len(chapters):
+                selected_ords = [
+                    c.parsed_ordinal
+                    for c in chapters[:selected_limit]
+                    if c.parsed_ordinal is not None
+                ]
+                selected_dup_ords = {
+                    o for o in selected_ords if selected_ords.count(o) > 1
+                }
+                selected_gaps = (
+                    set(range(min(selected_ords), max(selected_ords) + 1))
+                    - set(selected_ords)
+                    if selected_ords
+                    else set()
+                )
+                out_of_scope_gaps = full_gaps - selected_gaps
+                if selected_gaps:
+                    gap_msg = f"clear numeric chapter gaps: {sorted(selected_gaps)}"
+                    if selected_dup_ords:
+                        warnings.append(gap_msg)
+                    else:
+                        blockers.append(gap_msg)
+                if out_of_scope_gaps:
+                    warnings.append(
+                        f"clear numeric chapter gaps (outside selected scope): {sorted(out_of_scope_gaps)}"
+                    )
             else:
-                blockers.append(f"clear numeric chapter gaps: {sorted(list(gaps))}")
+                if duplicate_ords:
+                    warnings.append(
+                        f"clear numeric chapter gaps: {sorted(list(full_gaps))}"
+                    )
+                else:
+                    blockers.append(
+                        f"clear numeric chapter gaps: {sorted(list(full_gaps))}"
+                    )
 
         # Check ordering
         is_sorted = all(

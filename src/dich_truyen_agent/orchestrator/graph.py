@@ -572,7 +572,11 @@ def build_orchestrator_graph(
 
         # Failure: check if repairable
         reason_lower = crawl_res.reason.lower()
-        if (
+        unrepairable = (
+            "clear numeric chapter gaps" in reason_lower
+            or "catalog-changed" in reason_lower
+        )
+        if not unrepairable and (
             "profile" in reason_lower
             or "selector" in reason_lower
             or "zero chapters" in reason_lower

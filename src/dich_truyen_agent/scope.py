@@ -47,11 +47,6 @@ def build_source_scope(
     if not discovered:
         raise ValueError("discovered chapters must not be empty")
 
-    validation = validate_discovered_catalog(discovered)
-    if validation.get("blockers"):
-        blockers = validation["blockers"]
-        raise ValueError(f"discovered catalog has validation blockers: {blockers}")
-
     source_count = len(discovered)
     if limit is not None:
         if limit <= 0:
@@ -67,6 +62,11 @@ def build_source_scope(
         mode = "full"
         selected = discovered
         requested_limit = None
+
+    validation = validate_discovered_catalog(discovered, selected_limit=requested_limit)
+    if validation.get("blockers"):
+        blockers = validation["blockers"]
+        raise ValueError(f"discovered catalog has validation blockers: {blockers}")
 
     source_digest = compute_source_digest(discovered)
     selected_chapter_ids = [c.position for c in selected]
@@ -104,7 +104,10 @@ def validate_scope_catalog(
             reason=f"source digest mismatch: expected {expected_digest}, got {record.source_digest}",
         )
 
-    validation = validate_discovered_catalog(record.entries)
+    validation = validate_discovered_catalog(
+        record.entries,
+        selected_limit=(record.selected_count if record.mode == "prefix" else None),
+    )
     if validation.get("blockers"):
         return ScopeValidationResult(
             is_valid=False,

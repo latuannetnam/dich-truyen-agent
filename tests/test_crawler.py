@@ -83,6 +83,10 @@ def test_decode_html_precedence() -> None:
         ("第一百二十三章 开启", 123),
         ("第两百章 开启", 200),
         ("123. 开启", 123),
+        ("第1517 无终之钟现，镇压成仙门，仙域激奋（三更）", 1517),
+        ("第123、序章", 123),
+        ("开局第1天", None),
+        ("第十序列", None),
         ("No ordinal title", None),
     ],
 )
@@ -213,6 +217,67 @@ def test_validate_discovered_catalog() -> None:
     res = validate_discovered_catalog(unordered)
     assert not res["blockers"]
     assert any("increasing" in w for w in res["warnings"])
+
+    # 5. Selected scope ignores out-of-scope gaps (downgraded to warning) while blocking in-scope gaps and duplicates
+    scoped_chapters = [
+        DiscoveredChapter(
+            position=i,
+            source_id=f"c{i}",
+            source_url=f"http://a/{i}",
+            original_title=f"第{i if i <= 3 else i + 1}章",
+            parsed_ordinal=i if i <= 3 else i + 1,
+        )
+        for i in range(1, 6)
+    ]
+    res_scoped_ok = validate_discovered_catalog(scoped_chapters, selected_limit=3)
+    assert not res_scoped_ok["blockers"]
+    assert any(
+        "outside selected scope" in w and "4" in w for w in res_scoped_ok["warnings"]
+    )
+
+    in_scope_gap = [
+        DiscoveredChapter(
+            position=1,
+            source_id="c1",
+            source_url="http://a/1",
+            original_title="第1章",
+            parsed_ordinal=1,
+        ),
+        DiscoveredChapter(
+            position=2,
+            source_id="c2",
+            source_url="http://a/2",
+            original_title="第3章",
+            parsed_ordinal=3,
+        ),
+        DiscoveredChapter(
+            position=3,
+            source_id="c3",
+            source_url="http://a/3",
+            original_title="第4章",
+            parsed_ordinal=4,
+        ),
+        DiscoveredChapter(
+            position=4,
+            source_id="c4",
+            source_url="http://a/4",
+            original_title="第5章",
+            parsed_ordinal=5,
+        ),
+    ]
+    res_in_scope_gap = validate_discovered_catalog(in_scope_gap, selected_limit=3)
+    assert any("gaps" in b for b in res_in_scope_gap["blockers"])
+
+    dup_outside = list(scoped_chapters)
+    dup_outside[4] = DiscoveredChapter(
+        position=5,
+        source_id="c4",
+        source_url="http://a/4",
+        original_title="第6章",
+        parsed_ordinal=6,
+    )
+    res_dup_outside = validate_discovered_catalog(dup_outside, selected_limit=3)
+    assert any("duplicate" in b for b in res_dup_outside["blockers"])
 
 
 def test_to_chapter_catalog() -> None:

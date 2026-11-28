@@ -79,6 +79,23 @@ class FiveChapterCrawler:
                   </body>
                 </html>
                 """
+            elif self.catalog_source == "gap_inside":
+                html = """
+                <html>
+                  <head><title>My Novel Title - 飘天文学</title></head>
+                  <body>
+                    <div class="centent">
+                      <ul>
+                        <li><a href="c1.html">第一章 Title 1</a></li>
+                        <li><a href="c2.html">第三章 Title 3</a></li>
+                        <li><a href="c3.html">第四章 Title 4</a></li>
+                        <li><a href="c4.html">第五章 Title 5</a></li>
+                        <li><a href="c5.html">第六章 Title 6</a></li>
+                      </ul>
+                    </div>
+                  </body>
+                </html>
+                """
             elif self.catalog_source == "duplicate_url":
                 html = """
                 <html>
@@ -307,7 +324,7 @@ async def test_scoped_crawl_changed_source_blocks_without_overwriting(
 
 
 @pytest.mark.asyncio
-async def test_scoped_crawl_source_gap_outside_selected_prefix_blocks(
+async def test_scoped_crawl_source_gap_outside_selected_prefix_routes_to_catalog_notes(
     tmp_path: Path, clean_project: Path
 ) -> None:
     books_root = tmp_path / "books"
@@ -316,6 +333,45 @@ async def test_scoped_crawl_source_gap_outside_selected_prefix_blocks(
 
     crawler = FiveChapterCrawler(CrawlSettings())
     crawler.catalog_source = "gap_outside"
+
+    res = await crawl_book(
+        books_root=books_root,
+        book_slug=slug,
+        source_url=source_url,
+        project_root=clean_project,
+        style_name="general",
+        scope_limit=3,
+        chapter_delay_seconds=0.01,
+        static_crawler_class=lambda settings: crawler,
+        renderer_instance=DummyRenderer(),
+    )
+    assert res.status == OperationStatus.OK
+
+    paths = workspace_paths(books_root, slug)
+    scope_record = load_source_scope(paths.source_scope)
+    assert scope_record.selected_count == 3
+    assert scope_record.source_count == 5
+
+    active_profile = load_active_crawl_profile(clean_project, paths.root, source_url)
+    report = build_crawl_report(paths.root, active_profile.profile, CrawlSettings())
+    assert report.blockers == []
+    assert report.warnings == []
+    assert any(
+        "outside selected scope" in note and "4" in note
+        for note in report.catalog_notes
+    )
+
+
+@pytest.mark.asyncio
+async def test_scoped_crawl_source_gap_inside_selected_prefix_blocks(
+    tmp_path: Path, clean_project: Path
+) -> None:
+    books_root = tmp_path / "books"
+    slug = "gap-inside-book"
+    source_url = "https://www.piaotia.com/book/index.html"
+
+    crawler = FiveChapterCrawler(CrawlSettings())
+    crawler.catalog_source = "gap_inside"
 
     res = await crawl_book(
         books_root=books_root,

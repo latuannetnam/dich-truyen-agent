@@ -425,7 +425,30 @@ async def crawl_book(
                             )
 
             if not rebuilt_from_scope:
-                findings = validate_discovered_catalog(discovered)
+                is_scoped = (scope_limit is not None) or (
+                    book_metadata is not None and book_metadata.scope_managed
+                )
+                effective_limit = scope_limit
+                if (
+                    is_scoped
+                    and effective_limit is None
+                    and paths.source_scope.is_file()
+                ):
+                    existing_scope = load_source_scope(paths.source_scope)
+                    effective_limit = existing_scope.requested_limit
+
+                validation_limit = (
+                    effective_limit
+                    if (
+                        is_scoped
+                        and effective_limit is not None
+                        and 1 <= effective_limit <= len(discovered)
+                    )
+                    else None
+                )
+                findings = validate_discovered_catalog(
+                    discovered, selected_limit=validation_limit
+                )
                 if findings["blockers"]:
                     await crawler.close()
                     return OperationResult(
@@ -450,15 +473,8 @@ async def crawl_book(
                         if "catalog-changed" in str(e):
                             raise
 
-                is_scoped = (scope_limit is not None) or (
-                    book_metadata is not None and book_metadata.scope_managed
-                )
                 if is_scoped:
                     try:
-                        effective_limit = scope_limit
-                        if effective_limit is None and paths.source_scope.is_file():
-                            existing_scope = load_source_scope(paths.source_scope)
-                            effective_limit = existing_scope.requested_limit
                         scope_record = build_source_scope(
                             discovered, source_url, limit=effective_limit
                         )

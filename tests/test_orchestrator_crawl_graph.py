@@ -296,3 +296,35 @@ def test_profile_repair_detects_quota_exhaustion_in_data_error_despite_stderr_de
     assert outcome.exit_code == 2
     assert outcome.error_code == "quota_5h_floor"
     assert gr.journal.get_attempts(config.run_id, "profile_repair") == 0
+
+
+@pytest.mark.parametrize(
+    "reason",
+    [
+        "catalog discovery blocked: ['clear numeric chapter gaps: [1458, 1779]']",
+        "catalog-changed: source catalog digest differs from frozen scope record",
+    ],
+)
+def test_crawl_node_skips_profile_repair_for_unrepairable_catalog_blockers(
+    tmp_path: Path, mock_runner: MockRunner, reason: str
+) -> None:
+    wf = build_initialized_workspace(tmp_path / "ws_unrepairable", chapter_count=1)
+    ops = WorkspaceOps()
+    ops.run_crawl = lambda *args, **kwargs: OperationResult(
+        status=OperationStatus.BLOCKED,
+        reason=reason,
+    )
+
+    config = OrchestratorConfig(
+        workspace_root=wf.root,
+        start_at="crawl",
+        stop_after="crawl",
+        auto_approve=True,
+    )
+    gr = GraphRunner(ops, mock_runner, config)
+    outcome = gr.run()
+
+    assert outcome.status == "blocked"
+    assert reason in (outcome.error_message or "")
+    assert len(mock_runner.calls) == 0
+    assert gr.journal.get_attempts(config.run_id, "profile_repair") == 0
