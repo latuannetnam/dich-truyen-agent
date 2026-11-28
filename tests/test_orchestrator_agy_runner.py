@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+import json
 from pathlib import Path
 
 import pytest
@@ -26,20 +27,28 @@ def agy_runner() -> AgyRunner:
 
 
 def test_model_is_a_distinct_argv_item(agy_runner: AgyRunner) -> None:
-    command = agy_runner.build_command("ag_translator", "Translate chapter 1", "literary", 1800)
+    command = agy_runner.build_command(
+        "ag_translator", "Translate chapter 1", "literary", 1800
+    )
     assert command.count("--model") == 1
     assert command[command.index("--model") + 1] == "literary"
 
 
-def test_agent_selection_and_no_default_permission_bypass(agy_runner: AgyRunner) -> None:
+def test_agent_selection_and_no_default_permission_bypass(
+    agy_runner: AgyRunner,
+) -> None:
     # 1. Default: no permission bypass
-    cmd = agy_runner.build_command("ag_translator", "Translate chapter 1", "claude-sonnet-4-6", 1800)
+    cmd = agy_runner.build_command(
+        "ag_translator", "Translate chapter 1", "claude-sonnet-4-6", 1800
+    )
     assert "--agent" in cmd
     assert cmd[cmd.index("--agent") + 1] == "ag_translator"
     assert "--dangerously-skip-permissions" not in cmd
 
     # 2. Metadata agent
-    meta_cmd = agy_runner.build_command("ag_metadata_translator", "Translate metadata", "gemini-3.8-flash-high", 1800)
+    meta_cmd = agy_runner.build_command(
+        "ag_metadata_translator", "Translate metadata", "gemini-3.8-flash-high", 1800
+    )
     assert "--agent" in meta_cmd
     assert meta_cmd[meta_cmd.index("--agent") + 1] == "ag_metadata_translator"
 
@@ -57,19 +66,55 @@ def test_omitted_model_passes_no_model_flag(agy_runner: AgyRunner) -> None:
 
 def test_model_resolution_routing() -> None:
     # 1. Global model applies everywhere when no override
-    assert resolve_model_for_phase("metadata", global_model="gemini-3.8-flash-high", translation_model=None) == "gemini-3.8-flash-high"
-    assert resolve_model_for_phase("profile_repair", global_model="gemini-3.8-flash-high", translation_model=None) == "gemini-3.8-flash-high"
-    assert resolve_model_for_phase("translate", global_model="gemini-3.8-flash-high", translation_model=None) == "gemini-3.8-flash-high"
+    assert (
+        resolve_model_for_phase(
+            "metadata", global_model="gemini-3.8-flash-high", translation_model=None
+        )
+        == "gemini-3.8-flash-high"
+    )
+    assert (
+        resolve_model_for_phase(
+            "profile_repair",
+            global_model="gemini-3.8-flash-high",
+            translation_model=None,
+        )
+        == "gemini-3.8-flash-high"
+    )
+    assert (
+        resolve_model_for_phase(
+            "translate", global_model="gemini-3.8-flash-high", translation_model=None
+        )
+        == "gemini-3.8-flash-high"
+    )
 
     # 2. Translation override changes translation only
-    assert resolve_model_for_phase("metadata", global_model="gemini-3.8-flash-high", translation_model="claude-sonnet-4-6") == "gemini-3.8-flash-high"
-    assert resolve_model_for_phase("translate", global_model="gemini-3.8-flash-high", translation_model="claude-sonnet-4-6") == "claude-sonnet-4-6"
+    assert (
+        resolve_model_for_phase(
+            "metadata",
+            global_model="gemini-3.8-flash-high",
+            translation_model="claude-sonnet-4-6",
+        )
+        == "gemini-3.8-flash-high"
+    )
+    assert (
+        resolve_model_for_phase(
+            "translate",
+            global_model="gemini-3.8-flash-high",
+            translation_model="claude-sonnet-4-6",
+        )
+        == "claude-sonnet-4-6"
+    )
 
     # 3. Both None
-    assert resolve_model_for_phase("translate", global_model=None, translation_model=None) is None
+    assert (
+        resolve_model_for_phase("translate", global_model=None, translation_model=None)
+        is None
+    )
 
 
-def test_unavailable_model_returns_typed_blocker_before_launch(tmp_path: Path, agy_runner: AgyRunner) -> None:
+def test_unavailable_model_returns_typed_blocker_before_launch(
+    tmp_path: Path, agy_runner: AgyRunner
+) -> None:
     res = agy_runner.validate_model("nonexistent-model-slug")
     assert res.status is OperationStatus.BLOCKED
     assert "nonexistent-model-slug" in res.reason
@@ -123,10 +168,14 @@ def test_prompt_contains_file_paths_and_no_raw_chapter_text(tmp_path: Path) -> N
     assert "这是小说的原始中文内容" not in prompt
 
 
-def test_run_phase_supervised_execution_and_stdout_parsing(tmp_path: Path, agy_runner: AgyRunner) -> None:
+def test_run_phase_supervised_execution_and_stdout_parsing(
+    tmp_path: Path, agy_runner: AgyRunner
+) -> None:
     now = datetime.now(UTC)
 
-    def fake_proc_runner(argv, cwd, timeout_seconds, stdout_path, stderr_path, on_event=None):
+    def fake_proc_runner(
+        argv, cwd, timeout_seconds, stdout_path, stderr_path, on_event=None
+    ):
         stdout_file = Path(stdout_path)
         stderr_file = Path(stderr_path)
         stdout_file.write_text(
@@ -158,4 +207,16 @@ def test_run_phase_supervised_execution_and_stdout_parsing(tmp_path: Path, agy_r
     assert result.exit_code == 0
     assert result.timed_out is False
     assert result.data.get("conversation_id") == "test-123"
-    assert result.data.get("usage", {}).get("total_tokens", 150) == 150 or result.data.get("usage", {}).get("input_tokens") == 100
+    assert (
+        result.data.get("usage", {}).get("total_tokens", 150) == 150
+        or result.data.get("usage", {}).get("input_tokens") == 100
+    )
+    assert "--mode" in result.argv
+    assert result.argv[result.argv.index("--mode") + 1] == "accept-edits"
+    assert "--disable-slash-commands" in result.argv
+    assert "--settings" in result.argv
+    assert "--dangerously-skip-permissions" not in result.argv
+    settings_payload = json.loads(result.argv[result.argv.index("--settings") + 1])
+    assert settings_payload["useG1Credits"] is False
+    assert settings_payload["agentMode"] == "accept-edits"
+    assert "command(*)" in settings_payload["permissions"]["deny"]

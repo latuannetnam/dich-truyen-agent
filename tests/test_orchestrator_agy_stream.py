@@ -1,0 +1,382 @@
+from __future__ import annotations
+
+import io
+import json
+from pathlib import Path
+import sys
+from unittest.mock import MagicMock
+
+import pytest
+
+from dich_truyen_agent.orchestrator.runners import AgyStreamSession
+from dich_truyen_agent.orchestrator.runners.agy import (
+    AgyRunner,
+    build_phase_settings_json,
+)
+
+
+def test_build_phase_settings_json_locks_credits_and_commands(tmp_path: Path) -> None:
+    proj = tmp_path
+    ws = proj / "books" / "my-novel"
+    ws.mkdir(parents=True)
+
+    raw_json = build_phase_settings_json(
+        phase="chapter_translation",
+        project_root=proj,
+        workspace=ws,
+        run_id="run-123",
+    )
+    cfg = json.loads(raw_json)
+    assert cfg["useG1Credits"] is False
+    assert cfg["agentMode"] == "accept-edits"
+    assert cfg["toolPermission"] == "request-review"
+    assert cfg["allowNonWorkspaceAccess"] is False
+    assert "command(*)" in cfg["permissions"]["deny"]
+    assert "mcp(*)" in cfg["permissions"]["deny"]
+    assert "read_url(*)" in cfg["permissions"]["deny"]
+    assert "execute_url(*)" in cfg["permissions"]["deny"]
+    assert "read_file(books/my-novel/)" in cfg["permissions"]["allow"]
+    assert (
+        "write_file(books/my-novel/reports/runs/run-123/staging/)"
+        in cfg["permissions"]["allow"]
+    )
+    assert "write_file(books/my-novel/translations/)" in cfg["permissions"]["deny"]
+    assert "write_file(books/my-novel/book.yaml)" in cfg["permissions"]["deny"]
+    assert "write_file(books/my-novel/chapters.yaml)" in cfg["permissions"]["deny"]
+    assert "write_file(books/my-novel/state.yaml)" in cfg["permissions"]["deny"]
+    assert "write_file(books/my-novel/glossary.yaml)" in cfg["permissions"]["deny"]
+
+    meta_cfg = json.loads(
+        build_phase_settings_json(
+            phase="metadata_translation",
+            project_root=proj,
+            workspace=ws,
+            run_id="run-123",
+        )
+    )
+    assert meta_cfg["useG1Credits"] is False
+    assert "read_file(books/my-novel/)" in meta_cfg["permissions"]["allow"]
+    assert "write_file(books/my-novel/book.yaml)" in meta_cfg["permissions"]["allow"]
+    assert "command(*)" in meta_cfg["permissions"]["deny"]
+    assert "write_file(books/my-novel/chapters.yaml)" in meta_cfg["permissions"]["deny"]
+    assert "write_file(books/my-novel/state.yaml)" in meta_cfg["permissions"]["deny"]
+
+    repair_cfg = json.loads(
+        build_phase_settings_json(
+            phase="profile_repair",
+            project_root=proj,
+            workspace=ws,
+            run_id="run-123",
+        )
+    )
+    assert repair_cfg["useG1Credits"] is False
+    assert "read_file(books/my-novel/)" in repair_cfg["permissions"]["allow"]
+    assert "read_file(templates/crawl_profiles/)" in repair_cfg["permissions"]["allow"]
+    assert "read_url(*)" in repair_cfg["permissions"]["allow"]
+    assert (
+        "write_file(books/my-novel/reports/runs/run-123/)"
+        in repair_cfg["permissions"]["allow"]
+    )
+    assert "command(*)" in repair_cfg["permissions"]["deny"]
+    assert "mcp(*)" in repair_cfg["permissions"]["deny"]
+    assert "execute_url(*)" in repair_cfg["permissions"]["deny"]
+
+
+def test_stream_session_computes_delta_usage_across_turns(tmp_path: Path) -> None:
+    turn_lines = [
+        json.dumps(
+            {
+                "event": "init",
+                "conversation_id": "conv-1",
+                "init": {"cwd": str(tmp_path)},
+            }
+        )
+        + "\n",
+        json.dumps(
+            {
+                "event": "step_update",
+                "step_update": {
+                    "step_index": 0,
+                    "state": "DONE",
+                    "step_type": "user_input",
+                },
+            }
+        )
+        + "\n",
+        json.dumps(
+            {
+                "event": "step_update",
+                "step_update": {
+                    "step_index": 1,
+                    "state": "DONE",
+                    "step_type": "tool",
+                    "tool_name": "view_file",
+                },
+            }
+        )
+        + "\n",
+        json.dumps(
+            {
+                "event": "result",
+                "result": {
+                    "conversation_id": "conv-1",
+                    "status": "SUCCESS",
+                    "response": '{"status":"success"}',
+                    "duration_seconds": 12.5,
+                    "num_turns": 1,
+                    "usage": {
+                        "input_tokens": 5000,
+                        "output_tokens": 3000,
+                        "thinking_tokens": 800,
+                        "cache_read_tokens": 0,
+                        "total_tokens": 8000,
+                    },
+                },
+            }
+        )
+        + "\n",
+        json.dumps(
+            {
+                "event": "step_update",
+                "step_update": {
+                    "step_index": 2,
+                    "state": "DONE",
+                    "step_type": "user_input",
+                },
+            }
+        )
+        + "\n",
+        json.dumps(
+            {
+                "event": "result",
+                "result": {
+                    "conversation_id": "conv-1",
+                    "status": "SUCCESS",
+                    "response": '{"status":"success"}',
+                    "duration_seconds": 22.0,
+                    "num_turns": 2,
+                    "usage": {
+                        "input_tokens": 7500,
+                        "output_tokens": 6200,
+                        "thinking_tokens": 1500,
+                        "cache_read_tokens": 4500,
+                        "total_tokens": 13700,
+                    },
+                },
+            }
+        )
+        + "\n",
+    ]
+
+    fake_proc = MagicMock()
+    fake_proc.stdin = io.StringIO()
+    fake_proc.stdout = io.StringIO("".join(turn_lines))
+    fake_proc.stderr = io.BytesIO(b"")
+    fake_proc.poll.return_value = None
+    fake_proc.wait.return_value = 0
+
+    events_seen: list[dict] = []
+    session = AgyStreamSession(
+        argv=["agy", "--input-format", "stream-json", "--output-format", "stream-json"],
+        cwd=tmp_path,
+        log_dir=tmp_path / "logs",
+        model="gemini-4-hydrogen-low",
+        on_event=events_seen.append,
+        proc_factory=lambda *a, **kw: fake_proc,
+    )
+    res1 = session.send_turn("Translate ch 1", timeout_seconds=60)
+    assert res1.exit_code == 0
+    assert res1.data["conversation_id"] == "conv-1"
+    assert res1.data["usage"]["input_tokens"] == 5000
+    assert res1.data["usage"]["output_tokens"] == 3000
+    assert res1.data["delta_duration_seconds"] == 12.5
+    assert res1.data["step_count"] == 2
+
+    res2 = session.send_turn("Translate ch 2", timeout_seconds=60)
+    assert res2.exit_code == 0
+    assert res2.data["usage"]["input_tokens"] == 2500
+    assert res2.data["usage"]["output_tokens"] == 3200
+    assert res2.data["usage"]["thinking_tokens"] == 700
+    assert res2.data["usage"]["cache_read_tokens"] == 4500
+    assert res2.data["usage"]["total_tokens"] == 5700
+    assert res2.data["delta_duration_seconds"] == 9.5
+    assert res2.data["step_count"] == 1
+    assert len(events_seen) >= 3
+    session.close()
+
+
+def test_agy_runner_builds_hardened_command(tmp_path: Path) -> None:
+    runner = AgyRunner(executable="agy", available_models=["gemini-4-hydrogen-low"])
+    cmd = runner.build_command(
+        "ag_translator",
+        "Translate chapter 1",
+        "gemini-4-hydrogen-low",
+        1800,
+        settings_json='{"useG1Credits":false}',
+    )
+    assert "--mode" in cmd and cmd[cmd.index("--mode") + 1] == "accept-edits"
+    assert "--disable-slash-commands" in cmd
+    assert (
+        "--settings" in cmd
+        and cmd[cmd.index("--settings") + 1] == '{"useG1Credits":false}'
+    )
+    assert "--dangerously-skip-permissions" not in cmd
+
+
+def test_agy_runner_open_translation_session_uses_project_root_and_stream_json(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\nname = "test"\n', encoding="utf-8"
+    )
+    ws = tmp_path / "books" / "my-novel"
+    ws.mkdir(parents=True)
+
+    captured: dict[str, object] = {}
+    fake_proc = MagicMock()
+    fake_proc.stdin = io.StringIO()
+    fake_proc.stdout = io.StringIO("")
+    fake_proc.stderr = io.BytesIO(b"")
+    fake_proc.poll.return_value = 0
+    fake_proc.wait.return_value = 0
+
+    def fake_factory(argv, **kwargs):
+        captured["argv"] = list(argv)
+        captured["cwd"] = kwargs.get("cwd")
+        return fake_proc
+
+    runner = AgyRunner(executable="agy", available_models=["gemini-4-hydrogen-low"])
+    session = runner.open_translation_session(
+        workspace=ws,
+        model="gemini-4-hydrogen-low",
+        run_id="run-xyz",
+        proc_factory=fake_factory,
+    )
+    try:
+        argv = captured["argv"]
+        assert isinstance(argv, list)
+        assert Path(str(captured["cwd"])).resolve() == tmp_path.resolve()
+        assert argv[0] == "agy"
+        assert argv[argv.index("--model") + 1] == "gemini-4-hydrogen-low"
+        assert argv[argv.index("--mode") + 1] == "accept-edits"
+        assert "--disable-slash-commands" in argv
+        assert argv[argv.index("--input-format") + 1] == "stream-json"
+        assert argv[argv.index("--output-format") + 1] == "stream-json"
+        assert "--json-schema" not in argv
+        assert "--agent" not in argv
+        assert "--dangerously-skip-permissions" not in argv
+        settings = json.loads(argv[argv.index("--settings") + 1])
+        assert settings["useG1Credits"] is False
+        assert (
+            "write_file(books/my-novel/reports/runs/run-xyz/staging/)"
+            in settings["permissions"]["allow"]
+        )
+    finally:
+        session.close()
+
+
+def test_stream_session_real_subprocess_multiturn_and_close(tmp_path: Path) -> None:
+    script = (
+        "import json, sys\n"
+        "print(json.dumps({'event': 'init', 'conversation_id': 'real-conv'}), flush=True)\n"
+        "for idx, line in enumerate(sys.stdin, start=1):\n"
+        "    if not line.strip():\n"
+        "        continue\n"
+        "    print(json.dumps({'event': 'step_update', 'step_update': {'step_index': idx, 'state': 'DONE'}}), flush=True)\n"
+        "    print(json.dumps({'event': 'result', 'result': {'conversation_id': 'real-conv', 'status': 'SUCCESS', 'duration_seconds': idx * 2.0, 'usage': {'input_tokens': idx * 100, 'output_tokens': idx * 50, 'thinking_tokens': idx * 10, 'cache_read_tokens': (idx - 1) * 80, 'total_tokens': idx * 150}}}), flush=True)\n"
+    )
+    session = AgyStreamSession(
+        argv=[sys.executable, "-c", script],
+        cwd=tmp_path,
+        log_dir=tmp_path / "logs",
+        model="gemini-4-hydrogen-low",
+    )
+    try:
+        r1 = session.send_turn("Turn 1", timeout_seconds=10)
+        assert r1.exit_code == 0
+        assert r1.data["usage"]["input_tokens"] == 100
+        assert r1.data["delta_duration_seconds"] == 2.0
+
+        r2 = session.send_turn("Turn 2", timeout_seconds=10)
+        assert r2.exit_code == 0
+        assert r2.data["usage"]["input_tokens"] == 100
+        assert r2.data["usage"]["cache_read_tokens"] == 80
+        assert r2.data["delta_duration_seconds"] == 2.0
+        assert session.stdout_path.is_file()
+    finally:
+        session.close()
+
+    with pytest.raises(RuntimeError, match="already closed"):
+        session.send_turn("Turn 3", timeout_seconds=1)
+
+
+def test_stream_session_real_subprocess_timeout_terminates_cleanly(
+    tmp_path: Path,
+) -> None:
+    script = "import sys, time\nsys.stdin.readline()\ntime.sleep(10)\n"
+    session = AgyStreamSession(
+        argv=[sys.executable, "-c", script],
+        cwd=tmp_path,
+        log_dir=tmp_path / "logs",
+        model="gemini-4-hydrogen-low",
+    )
+    res = session.send_turn("Hang forever", timeout_seconds=0.3)
+    assert res.timed_out is True
+    assert res.exit_code == 1
+    assert "timed out" in (res.failure_detail or "")
+    with pytest.raises(RuntimeError, match="already closed"):
+        session.send_turn("After timeout", timeout_seconds=1)
+
+
+def test_stream_session_eof_and_error_scrub_secrets(tmp_path: Path) -> None:
+    eof_script = (
+        "import sys\n"
+        "sys.stdin.readline()\n"
+        "sys.stderr.write('Bearer sk-secret1234567890123456 fatal\\n')\n"
+        "sys.stderr.flush()\n"
+        "sys.exit(2)\n"
+    )
+    s_eof = AgyStreamSession(
+        argv=[sys.executable, "-c", eof_script],
+        cwd=tmp_path,
+        log_dir=tmp_path / "logs_eof",
+    )
+    eof_res = s_eof.send_turn("Fail early", timeout_seconds=5)
+    assert eof_res.exit_code == 2
+    assert eof_res.failure_detail is not None
+    assert "sk-secret1234567890123456" not in eof_res.failure_detail
+    assert "[REDACTED]" in eof_res.failure_detail
+
+    fake_proc = MagicMock()
+    fake_proc.stdin = io.StringIO()
+    fake_proc.stdout = io.StringIO(
+        json.dumps(
+            {
+                "event": "result",
+                "result": {
+                    "status": "ERROR",
+                    "error": "HTTP 429 RESOURCE_EXHAUSTED with Bearer sk-secret9876543210987654",
+                    "duration_seconds": 1.0,
+                    "usage": {},
+                },
+            }
+        )
+        + "\n"
+    )
+    fake_proc.stderr = io.BytesIO(b"")
+    fake_proc.poll.return_value = None
+    fake_proc.wait.return_value = 0
+
+    s_err = AgyStreamSession(
+        argv=["agy"],
+        cwd=tmp_path,
+        log_dir=tmp_path / "logs_err",
+        proc_factory=lambda *a, **kw: fake_proc,
+    )
+    err_res = s_err.send_turn("Quota hit", timeout_seconds=5)
+    assert err_res.exit_code == 1
+    assert err_res.failure_detail is not None
+    assert "sk-secret9876543210987654" not in err_res.failure_detail
+    assert "[REDACTED]" in err_res.failure_detail
+    assert err_res.data["status"] == "ERROR"
+    s_err.close()
