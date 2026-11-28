@@ -47,8 +47,11 @@ if os.name == "nt":
 
 def pytest_configure(config: pytest.Config) -> None:
     if os.name == "nt":
-        # Pytest's cache staging directory has the same owner-only ACL issue.
-        config.cache._cachedir.mkdir(parents=True, exist_ok=True)
+        cache = getattr(config, "cache", None)
+        cachedir = getattr(cache, "_cachedir", None)
+        if cachedir is not None:
+            # Pytest's cache staging directory has the same owner-only ACL issue.
+            cachedir.mkdir(parents=True, exist_ok=True)
 
 
 @pytest.fixture

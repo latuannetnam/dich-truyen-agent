@@ -514,7 +514,10 @@ def run_command(args: argparse.Namespace) -> OperationResult:
             result = OperationResult(
                 status=OperationStatus.OK,
                 reason="translation settings loaded",
-                data={"batch_size": settings.batch_size},
+                data={
+                    "batch_size": settings.batch_size,
+                    "glossary_snapshot_interval": settings.glossary_snapshot_interval,
+                },
             )
         except Exception as e:
             result = OperationResult(

@@ -169,12 +169,29 @@ def test_cli_help_lists_translation_settings_command(capsys) -> None:
 
 def test_show_translation_settings_returns_batch_size(monkeypatch) -> None:
     monkeypatch.setenv("DICH_TRUYEN_TRANSLATION_BATCH_SIZE", "9")
+    monkeypatch.delenv("DICH_TRUYEN_GLOSSARY_SNAPSHOT_INTERVAL", raising=False)
+    monkeypatch.delenv(
+        "DICH_TRUYEN_TRANSLATION_GLOSSARY_SNAPSHOT_INTERVAL", raising=False
+    )
     args = build_parser().parse_args(["show-translation-settings", "--json"])
 
     result = run_command(args)
 
     assert result.status is OperationStatus.OK
     assert result.data["batch_size"] == 9
+    assert result.data["glossary_snapshot_interval"] == 50
+
+
+def test_show_translation_settings_reads_glossary_snapshot_interval(
+    monkeypatch,
+) -> None:
+    monkeypatch.setenv("DICH_TRUYEN_GLOSSARY_SNAPSHOT_INTERVAL", "25")
+    args = build_parser().parse_args(["show-translation-settings", "--json"])
+
+    result = run_command(args)
+
+    assert result.status is OperationStatus.OK
+    assert result.data["glossary_snapshot_interval"] == 25
 
 
 def test_show_translation_settings_reports_invalid_batch_size(monkeypatch) -> None:
@@ -185,6 +202,18 @@ def test_show_translation_settings_reports_invalid_batch_size(monkeypatch) -> No
 
     assert result.status is OperationStatus.ERROR
     assert "batch_size" in result.reason
+
+
+def test_show_translation_settings_reports_invalid_snapshot_interval(
+    monkeypatch,
+) -> None:
+    monkeypatch.setenv("DICH_TRUYEN_GLOSSARY_SNAPSHOT_INTERVAL", "-1")
+    args = build_parser().parse_args(["show-translation-settings", "--json"])
+
+    result = run_command(args)
+
+    assert result.status is OperationStatus.ERROR
+    assert "glossary_snapshot_interval" in result.reason
 
 
 def test_cli_validate_crawl_profile(tmp_path: Path) -> None:
