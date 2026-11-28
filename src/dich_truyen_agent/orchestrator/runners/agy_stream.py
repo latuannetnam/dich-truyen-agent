@@ -27,6 +27,14 @@ _USAGE_KEYS = (
 )
 
 
+def _close_pipe(pipe: Any) -> None:
+    if pipe is not None:
+        try:
+            pipe.close()
+        except Exception:
+            pass
+
+
 class AgyStreamSession:
     """Manages a warm `agy --input-format stream-json --output-format stream-json` worker process."""
 
@@ -89,7 +97,20 @@ class AgyStreamSession:
                 self._job_object.terminate(1)
                 self._job_object.close()
                 self._job_object = None
-                self._proc.kill()
+                try:
+                    self._proc.kill()
+                except Exception:
+                    pass
+                try:
+                    self._proc.wait(timeout=1.0)
+                except Exception:
+                    pass
+                for pipe in (
+                    getattr(self._proc, "stdin", None),
+                    getattr(self._proc, "stdout", None),
+                    getattr(self._proc, "stderr", None),
+                ):
+                    _close_pipe(pipe)
                 raise OSError("AssignProcessToJobObject failed")
 
         self._line_queue: queue.Queue[str | None] = queue.Queue()
@@ -129,10 +150,17 @@ class AgyStreamSession:
         stream = self._proc.stderr
         if stream is None:
             return
+        raw_stream = getattr(stream, "buffer", stream)
+        use_read1 = hasattr(raw_stream, "read1")
         try:
             with self.stderr_path.open("ab") as err_f:
                 while True:
-                    chunk = stream.read(4096) if hasattr(stream, "read") else b""
+                    if use_read1:
+                        chunk = raw_stream.read1(4096)
+                    elif hasattr(stream, "read"):
+                        chunk = stream.read(4096)
+                    else:
+                        chunk = b""
                     if not chunk:
                         break
                     chunk_b = (
@@ -154,6 +182,13 @@ class AgyStreamSession:
             raw = bytes(self._stderr_tail).decode("utf-8", errors="replace").strip()
         return scrub_sensitive_text(raw)
 
+    def _close_finished_pipes(self) -> None:
+        _close_pipe(getattr(self._proc, "stdin", None))
+        if not self._stdout_thread.is_alive():
+            _close_pipe(getattr(self._proc, "stdout", None))
+        if not self._stderr_thread.is_alive():
+            _close_pipe(getattr(self._proc, "stderr", None))
+
     def _emit_event(self, event: dict[str, Any]) -> None:
         if self.on_event is None:
             return
@@ -165,7 +200,8 @@ class AgyStreamSession:
     def _compute_turn_deltas(
         self, res: dict[str, Any]
     ) -> tuple[dict[str, int], dict[str, Any], float]:
-        cum_usage = res.get("usage") or {}
+        raw_usage = res.get("usage")
+        cum_usage = raw_usage if isinstance(raw_usage, dict) else {}
         delta_usage: dict[str, int] = {}
         for key in _USAGE_KEYS:
             curr_v = int(cum_usage.get(key, 0) or 0)
@@ -206,7 +242,9 @@ class AgyStreamSession:
                 ended_at=datetime.now(UTC),
                 stdout_path=self.stdout_path,
                 stderr_path=self.stderr_path,
-                failure_detail=f"failed writing turn to stream stdin: {exc}",
+                failure_detail=scrub_sensitive_text(
+                    f"failed writing turn to stream stdin: {exc}"
+                ),
                 argv=self.argv,
             )
 
@@ -255,13 +293,16 @@ class AgyStreamSession:
                 evt = json.loads(line_str)
             except json.JSONDecodeError:
                 continue
+            if not isinstance(evt, dict):
+                continue
 
             etype = evt.get("event")
             if etype == "init":
                 self.conversation_id = evt.get("conversation_id")
                 self._emit_event(evt)
             elif etype == "step_update":
-                su = evt.get("step_update") or {}
+                raw_su = evt.get("step_update")
+                su = raw_su if isinstance(raw_su, dict) else {}
                 if su.get("state") == "DONE":
                     step_idx = su.get("step_index")
                     if isinstance(step_idx, int):
@@ -272,7 +313,8 @@ class AgyStreamSession:
                         step_count += 1
                 self._emit_event(evt)
             elif etype == "result":
-                res = evt.get("result") or {}
+                raw_res = evt.get("result")
+                res = raw_res if isinstance(raw_res, dict) else {}
                 ended_at = datetime.now(UTC)
                 self.conversation_id = (
                     res.get("conversation_id") or self.conversation_id
@@ -280,12 +322,21 @@ class AgyStreamSession:
                 status = str(res.get("status", "ERROR"))
                 delta_usage, cum_usage, delta_dur = self._compute_turn_deltas(res)
 
-                err_msg = res.get("error")
+                raw_err_msg = res.get("error")
+                scrubbed_err_msg = (
+                    scrub_sensitive_text(str(raw_err_msg))
+                    if raw_err_msg is not None
+                    else None
+                )
                 exit_code = 0 if status == "SUCCESS" else 1
-                detail_src = err_msg
+                detail_src: Any = scrubbed_err_msg
                 if exit_code != 0 and not detail_src:
+                    tail = self._read_stderr_tail()
+                    if not tail:
+                        time.sleep(0.02)
+                        tail = self._read_stderr_tail()
                     detail_src = (
-                        self._read_stderr_tail()
+                        tail
                         or res.get("response")
                         or f"stream turn ended with status {status}"
                     )
@@ -309,48 +360,72 @@ class AgyStreamSession:
                         "duration_seconds": delta_dur,
                         "step_count": step_count,
                         "model": self.model,
-                        "error": err_msg,
+                        "error": scrubbed_err_msg,
                     },
                 )
 
     def close(self) -> None:
-        """Close stdin gracefully, wait for process exit, and join stream pump threads."""
+        """Close stdin gracefully, wait for process exit, and reap stream pipes."""
         if self._closed:
             return
         self._closed = True
-        try:
-            if self._proc.stdin:
-                self._proc.stdin.close()
-        except Exception:
-            pass
+        _close_pipe(getattr(self._proc, "stdin", None))
         try:
             self._proc.wait(timeout=5.0)
         except Exception:
             self.terminate()
+            return
         if self._job_object:
             self._job_object.close()
             self._job_object = None
         self._stdout_thread.join(timeout=2.0)
         self._stderr_thread.join(timeout=2.0)
+        self._close_finished_pipes()
 
     def terminate(self) -> None:
         """Forcefully terminate the child process tree and reap stream pump threads."""
         self._closed = True
+        _close_pipe(getattr(self._proc, "stdin", None))
         if self._job_object:
             self._job_object.terminate(1)
             self._job_object.close()
             self._job_object = None
-        else:
             try:
-                if os.name != "nt" and hasattr(self._proc, "pid"):
-                    os.killpg(os.getpgid(self._proc.pid), signal.SIGTERM)
-                else:
-                    self._proc.kill()
+                self._proc.wait(timeout=2.0)
             except Exception:
                 pass
-        try:
-            self._proc.wait(timeout=2.0)
-        except Exception:
-            pass
+        elif os.name != "nt" and hasattr(self._proc, "pid"):
+            pgid: int | None = None
+            try:
+                pgid = os.getpgid(self._proc.pid)
+                os.killpg(pgid, signal.SIGTERM)
+            except Exception:
+                pgid = None
+            try:
+                self._proc.wait(timeout=2.0)
+            except Exception:
+                if pgid is not None:
+                    try:
+                        os.killpg(pgid, signal.SIGKILL)
+                    except Exception:
+                        pass
+                try:
+                    self._proc.kill()
+                except Exception:
+                    pass
+                try:
+                    self._proc.wait(timeout=1.0)
+                except Exception:
+                    pass
+        else:
+            try:
+                self._proc.kill()
+            except Exception:
+                pass
+            try:
+                self._proc.wait(timeout=2.0)
+            except Exception:
+                pass
         self._stdout_thread.join(timeout=2.0)
         self._stderr_thread.join(timeout=2.0)
+        self._close_finished_pipes()

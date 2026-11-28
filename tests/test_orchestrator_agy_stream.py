@@ -378,5 +378,198 @@ def test_stream_session_eof_and_error_scrub_secrets(tmp_path: Path) -> None:
     assert err_res.failure_detail is not None
     assert "sk-secret9876543210987654" not in err_res.failure_detail
     assert "[REDACTED]" in err_res.failure_detail
+    assert "sk-secret9876543210987654" not in (err_res.data.get("error") or "")
+    assert "[REDACTED]" in (err_res.data.get("error") or "")
     assert err_res.data["status"] == "ERROR"
     s_err.close()
+
+
+def test_stream_session_warm_error_captures_small_stderr_without_eof(
+    tmp_path: Path,
+) -> None:
+    warm_script = (
+        "import json, sys\n"
+        "for idx, line in enumerate(sys.stdin, start=1):\n"
+        "    if not line.strip():\n"
+        "        continue\n"
+        "    if idx == 1:\n"
+        "        sys.stderr.write('HTTP 429 RESOURCE_EXHAUSTED Bearer sk-warmstderr1234567890\\n')\n"
+        "        sys.stderr.flush()\n"
+        "        print(json.dumps({'event': 'result', 'result': {'status': 'ERROR', 'duration_seconds': 0.5, 'usage': {}}}), flush=True)\n"
+        "    else:\n"
+        "        print(json.dumps({'event': 'result', 'result': {'status': 'SUCCESS', 'duration_seconds': 1.0, 'usage': {'input_tokens': 10, 'output_tokens': 5, 'total_tokens': 15}}}), flush=True)\n"
+    )
+    session = AgyStreamSession(
+        argv=[sys.executable, "-c", warm_script],
+        cwd=tmp_path,
+        log_dir=tmp_path / "logs_warm_err",
+        model="gemini-4-hydrogen-low",
+    )
+    try:
+        r1 = session.send_turn("Turn 1 fails with stderr", timeout_seconds=5)
+        assert r1.exit_code == 1
+        assert r1.failure_detail is not None
+        assert "429 RESOURCE_EXHAUSTED" in r1.failure_detail
+        assert "sk-warmstderr1234567890" not in r1.failure_detail
+        assert "[REDACTED]" in r1.failure_detail
+
+        stderr_text = session.stderr_path.read_text(encoding="utf-8")
+        assert "429 RESOURCE_EXHAUSTED" in stderr_text
+
+        r2 = session.send_turn("Turn 2 still warm", timeout_seconds=5)
+        assert r2.exit_code == 0
+        assert r2.data["usage"]["input_tokens"] == 10
+    finally:
+        session.close()
+
+
+def test_stream_session_ignores_non_dict_json_stdout_lines(tmp_path: Path) -> None:
+    lines = [
+        "123\n",
+        "[]\n",
+        '"just a string"\n',
+        "null\n",
+        json.dumps(
+            {
+                "event": "result",
+                "result": {
+                    "status": "SUCCESS",
+                    "duration_seconds": 1.2,
+                    "usage": {
+                        "input_tokens": 42,
+                        "output_tokens": 8,
+                        "total_tokens": 50,
+                    },
+                },
+            }
+        )
+        + "\n",
+    ]
+    fake_proc = MagicMock()
+    fake_proc.stdin = io.StringIO()
+    fake_proc.stdout = io.StringIO("".join(lines))
+    fake_proc.stderr = io.BytesIO(b"")
+    fake_proc.poll.return_value = None
+    fake_proc.wait.return_value = 0
+
+    session = AgyStreamSession(
+        argv=["agy"],
+        cwd=tmp_path,
+        log_dir=tmp_path / "logs_nondict",
+        proc_factory=lambda *a, **kw: fake_proc,
+    )
+    try:
+        res = session.send_turn("Ignore non-dict json", timeout_seconds=5)
+        assert res.exit_code == 0
+        assert res.data["usage"]["input_tokens"] == 42
+    finally:
+        session.close()
+
+
+def test_stream_session_stdin_write_failure_scrubs_secrets(tmp_path: Path) -> None:
+    broken_stdin = MagicMock()
+    broken_stdin.write.side_effect = OSError("Bearer sk-stdinsecret1234567890")
+    fake_proc = MagicMock()
+    fake_proc.stdin = broken_stdin
+    fake_proc.stdout = io.StringIO("")
+    fake_proc.stderr = io.BytesIO(b"")
+    fake_proc.poll.return_value = 1
+    fake_proc.wait.return_value = 1
+
+    session = AgyStreamSession(
+        argv=["agy"],
+        cwd=tmp_path,
+        log_dir=tmp_path / "logs_stdin_err",
+        proc_factory=lambda *a, **kw: fake_proc,
+    )
+    res = session.send_turn("Write fails", timeout_seconds=5)
+    assert res.exit_code == 1
+    assert res.failure_detail is not None
+    assert "sk-stdinsecret1234567890" not in res.failure_detail
+    assert "[REDACTED]" in res.failure_detail
+    assert fake_proc.stdin.close.called
+    assert fake_proc.stdout.closed
+    assert fake_proc.stderr.closed
+
+
+def test_stream_session_assign_job_object_failure_cleans_proc_and_pipes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import dich_truyen_agent.orchestrator.runners.agy_stream as agy_stream_mod
+
+    fake_job = MagicMock()
+    fake_job.assign_process.return_value = False
+
+    fake_proc = MagicMock()
+    fake_proc._handle = 12345
+    fake_proc.poll.return_value = None
+    fake_proc.stdin = MagicMock()
+    fake_proc.stdout = MagicMock()
+    fake_proc.stderr = MagicMock()
+
+    monkeypatch.setattr(agy_stream_mod.os, "name", "nt")
+    monkeypatch.setattr(agy_stream_mod, "WindowsJobObject", lambda: fake_job)
+    monkeypatch.setattr(agy_stream_mod.subprocess, "Popen", lambda *a, **kw: fake_proc)
+
+    with pytest.raises(OSError, match="AssignProcessToJobObject failed"):
+        AgyStreamSession(
+            argv=["agy"],
+            cwd=tmp_path,
+            log_dir=tmp_path / "logs_job_fail",
+        )
+
+    fake_job.terminate.assert_called_once_with(1)
+    fake_job.close.assert_called_once()
+    fake_proc.kill.assert_called_once()
+    fake_proc.wait.assert_called_once()
+    fake_proc.stdin.close.assert_called_once()
+    fake_proc.stdout.close.assert_called_once()
+    fake_proc.stderr.close.assert_called_once()
+
+
+def test_stream_session_posix_terminate_escalates_to_sigkill(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import signal
+    import subprocess
+    import dich_truyen_agent.orchestrator.runners.agy_stream as agy_stream_mod
+
+    fake_proc = MagicMock()
+    fake_proc.pid = 4242
+    fake_proc.stdin = io.StringIO()
+    fake_proc.stdout = io.StringIO("")
+    fake_proc.stderr = io.BytesIO(b"")
+    fake_proc.wait.side_effect = [
+        subprocess.TimeoutExpired(cmd="agy", timeout=2.0),
+        0,
+    ]
+
+    session = AgyStreamSession(
+        argv=["agy"],
+        cwd=tmp_path,
+        log_dir=tmp_path / "logs_posix_term",
+        proc_factory=lambda *a, **kw: fake_proc,
+    )
+
+    signals_sent: list[tuple[int, int]] = []
+    monkeypatch.setattr(agy_stream_mod.os, "name", "posix")
+    monkeypatch.setattr(
+        agy_stream_mod.os, "getpgid", lambda pid: 9000 + pid, raising=False
+    )
+    monkeypatch.setattr(
+        agy_stream_mod.os,
+        "killpg",
+        lambda pgid, sig: signals_sent.append((pgid, sig)),
+        raising=False,
+    )
+    monkeypatch.setattr(agy_stream_mod.signal, "SIGKILL", 9, raising=False)
+
+    session.terminate()
+
+    assert signals_sent == [
+        (13242, signal.SIGTERM),
+        (13242, 9),
+    ]
+    assert fake_proc.stdin.closed
+    assert fake_proc.stdout.closed
+    assert fake_proc.stderr.closed
