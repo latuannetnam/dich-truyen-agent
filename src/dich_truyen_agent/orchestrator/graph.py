@@ -1777,6 +1777,36 @@ class GraphRunner:
                 data={"interrupt": interrupt_val},
             )
 
+        if (
+            not is_paused
+            and resume_decision is None
+            and not state_snapshot.next
+            and state_snapshot.values
+            and state_snapshot.values.get("status") not in ("paused", "quota_wait_5h")
+        ):
+            raw_output = dict(state_snapshot.values)
+            final_status = raw_output.get("status", "completed")
+            if final_status == "completed":
+                exit_code = 0
+            elif final_status == "blocked":
+                exit_code = 3
+            else:
+                exit_code = 1
+            return RunOutcome(
+                status=final_status,
+                run_id=self.config.run_id,
+                selected_span=(self.config.start_at, self.config.stop_after),
+                current_phase=raw_output.get("phase", self.config.stop_after),
+                error_message=raw_output.get("error_message"),
+                error_code=raw_output.get("error_code"),
+                exit_code=exit_code,
+                data={
+                    k: raw_output[k]
+                    for k in ("quota_reset_at", "quota_pause_reason")
+                    if raw_output.get(k) is not None
+                },
+            )
+
         self.tracer.update_status("running", clear_transient=True)
 
         if resume_decision is not None:
@@ -1793,7 +1823,10 @@ class GraphRunner:
                 config=thread_config,
                 durability="sync",
             )
-        elif state_snapshot.values:
+        elif state_snapshot.values and state_snapshot.values.get("status") in (
+            "paused",
+            "quota_wait_5h",
+        ):
             raw_output = self.graph.invoke(
                 {
                     "status": "running",

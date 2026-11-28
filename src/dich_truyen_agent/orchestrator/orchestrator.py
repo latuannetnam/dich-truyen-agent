@@ -624,6 +624,22 @@ class BookOrchestrator:
                     exit_code=3,
                 )
 
+            if summary.get("status") in ("blocked", "error"):
+                return RunOutcome(
+                    status="blocked",
+                    run_id=run_id,
+                    selected_span=tuple(
+                        summary.get("selected_span", ["auto", "export"])
+                    ),
+                    current_phase="resume",
+                    error_code=f"run_{summary.get('status')}",
+                    error_message=(
+                        f"Run {run_id} ended with terminal status '{summary.get('status')}' "
+                        "and cannot be resumed; start a new run instead."
+                    ),
+                    exit_code=3,
+                )
+
             expected_digest = summary.get("source_scope_digest")
             if expected_digest:
                 paths = workspace_paths(workspace_root.parent, workspace_root.name)

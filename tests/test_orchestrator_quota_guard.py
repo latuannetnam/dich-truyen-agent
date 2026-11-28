@@ -519,3 +519,60 @@ def test_profile_repair_prompt_embeds_crawl_profile_schema_and_honors_quota_guar
         "browser:",
     ):
         assert section in repair_prompt
+
+
+def test_resume_and_graph_runner_do_not_resurrect_terminal_blocked_run(
+    tmp_path: Path,
+) -> None:
+    from dich_truyen_agent.orchestrator.graph import GraphRunner
+    from dich_truyen_agent.orchestrator.models import OrchestratorConfig
+    from dich_truyen_agent.orchestrator.orchestrator import BookOrchestrator
+    from dich_truyen_agent.orchestrator.runners.mock import MockRunner
+    from dich_truyen_agent.orchestrator.workspace_ops import WorkspaceOps
+    from orchestrator_support import build_full_crawl_workspace
+
+    # 1. BookOrchestrator.resume(decision=None) must reject terminal blocked runs (e.g. rejected gate)
+    wf = build_full_crawl_workspace(tmp_path / "ws_orch", chapter_count=1)
+    orch = BookOrchestrator(runner=MockRunner(), ops=WorkspaceOps())
+
+    paused = orch.start(
+        wf.root, start_at="crawl", stop_after="crawl", auto_approve=False
+    )
+    assert paused.status == "paused"
+
+    rejected = orch.resume(wf.root, decision="reject")
+    assert rejected.status == "blocked"
+    assert rejected.exit_code == 3
+
+    summary_file = wf.root / "reports" / "runs" / paused.run_id / "run_summary.json"
+    summary_before = summary_file.read_text(encoding="utf-8")
+
+    replay = orch.resume(wf.root)
+    assert replay.status == "blocked"
+    assert replay.exit_code == 3
+    assert replay.error_code == "run_blocked"
+    assert summary_file.read_text(encoding="utf-8") == summary_before
+
+    # 2. GraphRunner.run() directly on a terminal blocked state (next == ()) must NOT re-invoke or clear summary
+    wf2 = build_full_crawl_workspace(tmp_path / "ws_graph", chapter_count=1)
+    config = OrchestratorConfig(
+        workspace_root=wf2.root,
+        start_at="crawl",
+        stop_after="crawl",
+        auto_approve=False,
+    )
+    gr = GraphRunner(WorkspaceOps(), MockRunner(), config)
+    first = gr.run()
+    assert first.status == "paused"
+
+    blocked = gr.run(resume_decision="reject")
+    assert blocked.status == "blocked"
+    assert blocked.exit_code == 3
+
+    gr_summary_file = wf2.root / "reports" / "runs" / config.run_id / "run_summary.json"
+    gr_summary_before = gr_summary_file.read_text(encoding="utf-8")
+
+    replay_gr = gr.run()
+    assert replay_gr.status == "blocked"
+    assert replay_gr.exit_code == 3
+    assert gr_summary_file.read_text(encoding="utf-8") == gr_summary_before

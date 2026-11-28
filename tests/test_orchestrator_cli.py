@@ -267,3 +267,44 @@ def test_cli_ultra_flags_parse_and_rejected_on_resume(tmp_path: Path) -> None:
         assert cfg.quota_floor_5h == 0.15
         assert cfg.quota_floor_weekly == 0.05
         assert cfg.quota_auto_wait_5h is False
+
+
+def test_cli_tty_quota_pause_without_pending_approval_does_not_prompt(
+    tmp_path: Path,
+) -> None:
+    from unittest.mock import MagicMock, patch
+    from dich_truyen_agent.cli import build_parser, run_orchestrate
+    from dich_truyen_agent.orchestrator.models import RunOutcome
+
+    wf = build_initialized_workspace(tmp_path / "ws")
+    parser = build_parser()
+    args = parser.parse_args(["orchestrate", "--workspace", str(wf.root)])
+
+    quota_paused = RunOutcome(
+        status="paused",
+        run_id="run-quota-pause-1",
+        selected_span=("auto", "export"),
+        current_phase="translate",
+        pending_approval=None,
+        error_code="quota_weekly_floor",
+        error_message="Ultra weekly quota at 9.0% (<= floor 10%)",
+        exit_code=2,
+        next_command=f"orchestrate --workspace {wf.root} --resume",
+    )
+
+    with (
+        patch("dich_truyen_agent.cli.BookOrchestrator") as mock_orch_cls,
+        patch("sys.stdin.isatty", return_value=True),
+        patch("sys.stdout.isatty", return_value=True),
+        patch("builtins.input") as mock_input,
+    ):
+        mock_orch = MagicMock()
+        mock_orch.start.return_value = quota_paused
+        mock_orch_cls.return_value = mock_orch
+
+        outcome = run_orchestrate(args)
+        assert outcome.status == "paused"
+        assert outcome.exit_code == 2
+        assert outcome.error_code == "quota_weekly_floor"
+        assert mock_input.call_count == 0
+        assert mock_orch.resume.call_count == 0

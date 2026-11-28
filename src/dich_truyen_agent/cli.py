@@ -1154,7 +1154,9 @@ def run_orchestrate(args: argparse.Namespace) -> Any:
         and not getattr(args, "auto_approve", False)
     )
 
-    while outcome.status == "paused" and is_interactive:
+    while (
+        outcome.status == "paused" and bool(outcome.pending_approval) and is_interactive
+    ):
         gate_key = (
             outcome.run_id,
             outcome.pending_approval,
