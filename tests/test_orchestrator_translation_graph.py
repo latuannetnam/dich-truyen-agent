@@ -622,7 +622,7 @@ def test_translate_node_adaptive_prev_tail_cold_vs_warm_turns(tmp_path: Path) ->
 
     fix = TranslationGraphFixture(tmp_path, chapter_count=3)
     now = datetime.now(UTC)
-    seen_tail_lengths: list[tuple[int, int]] = []
+    seen_tails: list[tuple[int, str, int | None]] = []
 
     class FakeSession:
         def __init__(self) -> None:
@@ -651,11 +651,13 @@ def test_translate_node_adaptive_prev_tail_cold_vs_warm_turns(tmp_path: Path) ->
                     if line.startswith("staged_txt:")
                 )
             )
-            if tail_str != "null":
-                seen_tail_lengths.append(
-                    (ch_id, len(Path(tail_str).read_text(encoding="utf-8")))
-                )
-            # Write long prose (~2,700 chars across multiple lines) so 1800 vs 3000 differs clearly
+            tail_len = (
+                len(Path(tail_str).read_text(encoding="utf-8"))
+                if tail_str != "null"
+                else None
+            )
+            seen_tails.append((ch_id, tail_str, tail_len))
+            # Write long prose (~2,700 chars across multiple lines) so 3000-char cold start checks cleanly
             lines = [f"# Chương {ch_id}: Tiêu đề {ch_id}", ""] + [
                 f"Đoạn văn thứ {i} dài đủ để kiểm tra độ dài prev-tail khi chuyển batch."
                 for i in range(40)
@@ -690,8 +692,8 @@ def test_translate_node_adaptive_prev_tail_cold_vs_warm_turns(tmp_path: Path) ->
             del kwargs
             return FakeSession()
 
-    # Batch 1 translates Ch.1..2 (warm session: Ch.2 uses session_turns=1 <= 1800 chars).
-    # Batch 2 translates Ch.3 (cold start: session_turns=0 expands prev-tail up to 3000 chars).
+    # Batch 1 translates Ch.1..2 (warm Turn 2 sets prev_tail_path=null to eliminate duplicate reading).
+    # Batch 2 translates Ch.3 (cold start: session_turns=0 provides prev-tail up to 3000 chars).
     config = OrchestratorConfig(
         workspace_root=fix.wf.root,
         start_at="translate",
@@ -702,7 +704,506 @@ def test_translate_node_adaptive_prev_tail_cold_vs_warm_turns(tmp_path: Path) ->
     gr = GraphRunner(fix.ops, FakeStreamRunner(), config)
     outcome = gr.run()
     assert outcome.status == "completed"
-    # Ch.2 (warm in Batch 1) stayed bounded near <= 1900 chars; Ch.3 (cold start of Batch 2) > 2200 chars
-    len_by_ch = dict(seen_tail_lengths)
-    assert len_by_ch[2] <= 1900
-    assert len_by_ch[3] > 2200
+    tail_by_ch = {
+        ch_id: (tail_str, tail_len) for ch_id, tail_str, tail_len in seen_tails
+    }
+    assert tail_by_ch[1] == ("null", None)
+    assert tail_by_ch[2] == ("null", None)
+    assert "chuong-0003-prev-tail.txt" in tail_by_ch[3][0]
+    assert tail_by_ch[3][1] is not None and tail_by_ch[3][1] > 2200
+
+
+def _rewrite_raw_and_reapprove_crawl(
+    fix: TranslationGraphFixture, raw_texts: list[str]
+) -> None:
+    from dich_truyen_agent.checkpoints import approve_full_crawl
+    from dich_truyen_agent.models import ChapterCatalog, CrawlReport
+    from dich_truyen_agent.storage import sha256_file
+
+    catalog = load_yaml_model(fix.wf.root / "chapters.yaml", ChapterCatalog)
+    state = load_yaml_model(fix.wf.root / "state.yaml", BookState)
+    for ch_entry, text in zip(catalog.chapters, raw_texts, strict=True):
+        raw_p = fix.wf.root / "raw" / ch_entry.raw_filename
+        raw_p.write_text(text, encoding="utf-8")
+        state.chapters[ch_entry.chapter_id - 1].raw.sha256 = sha256_file(raw_p)
+    atomic_write_yaml(fix.wf.root / "state.yaml", state)
+    report = load_yaml_model(fix.wf.report, CrawlReport)
+    approve_full_crawl(fix.wf.root, report)
+
+
+def test_translate_node_adaptive_budget_session_glossary_and_warm_null_inputs(
+    tmp_path: Path,
+) -> None:
+    from datetime import UTC, datetime
+    from dich_truyen_agent.glossary import initialize_glossary_file
+    from dich_truyen_agent.models import GlossaryContext
+    from dich_truyen_agent.orchestrator import session_budget as sb
+    from dich_truyen_agent.orchestrator.runners.base import HarnessRunResult
+
+    fix = TranslationGraphFixture(tmp_path, chapter_count=3)
+    initialize_glossary_file(
+        fix.wf.root,
+        {
+            "仙人": {
+                "translation": "Tiên Nhân",
+                "category": "character",
+                "narrator_pronoun": "ông ta",
+            },
+            "古剑": {"translation": "Cổ Kiếm", "category": "item"},
+            "灵石": {"translation": "Linh Thạch", "category": "item"},
+        },
+    )
+    # Ch.1 uses only 仙人; Ch.2 introduces 古剑 (within Session-1 lookahead window);
+    # Ch.3 introduces 灵石 (outside Session-1 window -> rotates to Session 2).
+    _rewrite_raw_and_reapprove_crawl(
+        fix,
+        [
+            "仙人 一二 " * 1500,
+            "仙人 古剑 " * 1500,
+            "仙人 灵石 " * 1500,
+        ],
+    )
+
+    now = datetime.now(UTC)
+    prompts_seen: list[tuple[int, str, str, int | None, list[str]]] = []
+    sessions_opened: list[int] = []
+
+    class AdaptiveFakeSession:
+        def __init__(self, idx: int) -> None:
+            self.idx = idx
+            self.turn = 0
+            self.closed = False
+
+        def send_turn(
+            self, prompt: str, *, timeout_seconds: int = 1800
+        ) -> HarnessRunResult:
+            del timeout_seconds
+            self.turn += 1
+            kv: dict[str, str] = {}
+            for line in prompt.splitlines():
+                for key in (
+                    "chapter_id:",
+                    "glossary_context_path:",
+                    "prev_tail_path:",
+                    "staged_txt:",
+                ):
+                    if line.startswith(key):
+                        kv[key[:-1]] = line.split(":", 1)[1].strip()
+            ch_id = int(kv["chapter_id"])
+            gl_str = kv["glossary_context_path"]
+            gl_terms = (
+                sorted(load_yaml_model(Path(gl_str), GlossaryContext).terms.keys())
+                if gl_str != "null"
+                else []
+            )
+            tail_str = kv["prev_tail_path"]
+            tail_len = (
+                len(Path(tail_str).read_text(encoding="utf-8"))
+                if tail_str != "null"
+                else None
+            )
+            prompts_seen.append((ch_id, gl_str, tail_str, tail_len, gl_terms))
+            staged_txt = Path(kv["staged_txt"])
+            staged_txt.parent.mkdir(parents=True, exist_ok=True)
+            staged_txt.write_text(
+                f"# Chương {ch_id}: Tiêu đề {ch_id}\n\n"
+                + ("Tiên Nhân xuất hiện mang theo Cổ Kiếm.\n" * 600),
+                encoding="utf-8",
+            )
+            return HarnessRunResult(
+                exit_code=0,
+                started_at=now,
+                ended_at=now,
+                stdout_path=fix.wf.root / f"o_{ch_id}.ndjson",
+                stderr_path=fix.wf.root / f"e_{ch_id}.log",
+                data={
+                    "conversation_id": f"sess-{self.idx}",
+                    "status": "SUCCESS",
+                    "usage": {
+                        "input_tokens": 12000,
+                        "cache_read_tokens": 20000,
+                        "output_tokens": 2000,
+                    },
+                    "step_count": 9,
+                },
+            )
+
+        def close(self) -> None:
+            self.closed = True
+
+    class AdaptiveFakeRunner:
+        def open_translation_session(self, **kw):
+            del kw
+            idx = len(sessions_opened) + 1
+            sessions_opened.append(idx)
+            return AdaptiveFakeSession(idx)
+
+    orig_target = sb.TARGET_SESSION_CONTEXT_TOKENS
+    sb.TARGET_SESSION_CONTEXT_TOKENS = 55_000
+    try:
+        config = OrchestratorConfig(
+            workspace_root=fix.wf.root,
+            start_at="translate",
+            stop_after="translate",
+            batch_size=None,
+            seed_chapters=0,
+        )
+        gr = GraphRunner(fix.ops, AdaptiveFakeRunner(), config)
+        outcome = gr.run()
+    finally:
+        sb.TARGET_SESSION_CONTEXT_TOKENS = orig_target
+
+    assert outcome.status == "completed"
+    # Ch.1 Turn 1 gets session-glossary-context preloading Ch.1..2 (仙人, 古剑) & prev_tail_path=null
+    assert "session-glossary-context.yaml" in prompts_seen[0][1]
+    assert prompts_seen[0][2] == "null"
+    assert prompts_seen[0][4] == ["仙人", "古剑"]
+    # Ch.2 (warm in session 1) gets prev_tail_path=null & glossary_context_path=null
+    assert prompts_seen[1][1] == "null"
+    assert prompts_seen[1][2] == "null"
+    # Budget rotated before Ch.3 -> Ch.3 opens Session 2 (cold start) with session-glossary (仙人, 灵石) & 3000-char prev_tail
+    assert len(sessions_opened) == 2
+    assert "session-glossary-context.yaml" in prompts_seen[2][1]
+    assert prompts_seen[2][4] == ["仙人", "灵石"]
+    assert "chuong-0003-prev-tail.txt" in prompts_seen[2][2]
+    assert prompts_seen[2][3] is not None and prompts_seen[2][3] > 2200
+
+
+def test_translate_node_delta_glossary_on_warm_turn_and_retry_fallback_reset(
+    tmp_path: Path,
+) -> None:
+    from datetime import UTC, datetime
+    from dich_truyen_agent.glossary import initialize_glossary_file
+    from dich_truyen_agent.models import GlossaryContext
+    from dich_truyen_agent.orchestrator.runners.base import HarnessRunResult
+
+    fix = TranslationGraphFixture(tmp_path, chapter_count=3)
+    initialize_glossary_file(
+        fix.wf.root,
+        {
+            "仙人": {
+                "translation": "Tiên Nhân",
+                "category": "character",
+                "narrator_pronoun": "ông ta",
+            },
+        },
+    )
+    _rewrite_raw_and_reapprove_crawl(
+        fix,
+        [
+            "仙人 " * 400,
+            "仙人 幽冥剑 " * 200,
+            "仙人 灵石 " * 200,
+        ],
+    )
+
+    now = datetime.now(UTC)
+    sessions: list[Any] = []
+    turn_records: list[dict[str, Any]] = []
+
+    class DeltaRetrySession:
+        def __init__(self, idx: int) -> None:
+            self.idx = idx
+            self.turn = 0
+            self.closed = False
+
+        def send_turn(
+            self, prompt: str, *, timeout_seconds: int = 1800
+        ) -> HarnessRunResult:
+            del timeout_seconds
+            self.turn += 1
+            kv: dict[str, str] = {}
+            for line in prompt.splitlines():
+                for key in (
+                    "chapter_id:",
+                    "glossary_context_path:",
+                    "prev_tail_path:",
+                    "staged_txt:",
+                    "staged_yaml:",
+                ):
+                    if line.startswith(key):
+                        kv[key[:-1]] = line.split(":", 1)[1].strip()
+            ch_id = int(kv["chapter_id"])
+            gl_path = kv["glossary_context_path"]
+            gl_terms: list[str] = []
+            if gl_path != "null":
+                ctx = load_yaml_model(Path(gl_path), GlossaryContext)
+                gl_terms = sorted(ctx.terms.keys())
+            tail_str = kv["prev_tail_path"]
+            tail_len = (
+                len(Path(tail_str).read_text(encoding="utf-8"))
+                if tail_str != "null"
+                else None
+            )
+            turn_records.append(
+                {
+                    "session_idx": self.idx,
+                    "session_turn": self.turn,
+                    "chapter_id": ch_id,
+                    "glossary_context_path": gl_path,
+                    "glossary_terms": gl_terms,
+                    "prev_tail_path": tail_str,
+                    "prev_tail_len": tail_len,
+                    "has_style_path": "style_path:" in prompt,
+                    "has_retry_feedback": "[PREVIOUS ATTEMPT FAILED" in prompt,
+                }
+            )
+
+            staged_txt = Path(kv["staged_txt"])
+            staged_yaml = Path(kv["staged_yaml"])
+            staged_txt.parent.mkdir(parents=True, exist_ok=True)
+
+            # Ch.3 Attempt 1 fails verification after seeing delta glossary for 灵石
+            if ch_id == 3 and self.idx == 1:
+                staged_txt.write_text("bad", encoding="utf-8")
+                return HarnessRunResult(
+                    exit_code=0,
+                    started_at=now,
+                    ended_at=now,
+                    stdout_path=fix.wf.root / "o_fail.ndjson",
+                    stderr_path=fix.wf.root / "e_fail.log",
+                    data={"conversation_id": f"sess-{self.idx}", "status": "SUCCESS"},
+                )
+
+            if ch_id == 1:
+                staged_yaml.write_text(
+                    '幽冥剑:\n  translation: "U Minh Kiếm"\n  category: "item"\n',
+                    encoding="utf-8",
+                )
+            elif ch_id == 2:
+                staged_yaml.write_text(
+                    '灵石:\n  translation: "Linh Thạch"\n  category: "item"\n',
+                    encoding="utf-8",
+                )
+
+            lines = [f"# Chương {ch_id}: Tiêu đề {ch_id}", ""] + [
+                f"Đoạn văn thứ {i} dài đủ để tạo prev-tail vượt 2200 ký tự khi cần khôi phục."
+                for i in range(40)
+            ]
+            staged_txt.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            return HarnessRunResult(
+                exit_code=0,
+                started_at=now,
+                ended_at=now,
+                stdout_path=fix.wf.root / f"o_{ch_id}_{self.idx}.ndjson",
+                stderr_path=fix.wf.root / f"e_{ch_id}_{self.idx}.log",
+                data={
+                    "conversation_id": f"sess-{self.idx}",
+                    "status": "SUCCESS",
+                    "usage": {"input_tokens": 2000, "cache_read_tokens": 5000},
+                    "step_count": 6,
+                },
+            )
+
+        def close(self) -> None:
+            self.closed = True
+
+    class DeltaRetryRunner:
+        def open_translation_session(self, **kw):
+            del kw
+            sess = DeltaRetrySession(len(sessions) + 1)
+            sessions.append(sess)
+            return sess
+
+    config = OrchestratorConfig(
+        workspace_root=fix.wf.root,
+        start_at="translate",
+        stop_after="translate",
+        batch_size=None,
+        seed_chapters=0,
+    )
+    gr = GraphRunner(fix.ops, DeltaRetryRunner(), config)
+    outcome = gr.run()
+
+    assert outcome.status == "completed"
+    assert len(sessions) == 2
+    assert sessions[0].closed is True
+    assert sessions[1].closed is True
+
+    # Ch.1 Turn 1: full session glossary (only 仙人 exists at start), style_path present
+    r1, r2, r3_fail, r3_retry = turn_records
+    assert r1["chapter_id"] == 1
+    assert "session-glossary-context.yaml" in r1["glossary_context_path"]
+    assert r1["glossary_terms"] == ["仙人"]
+    assert r1["prev_tail_path"] == "null"
+    assert r1["has_style_path"] is True
+
+    # Ch.2 Turn 2 (warm): receives ONLY delta term 幽冥剑 proposed in Ch.1, prev_tail=null
+    assert r2["session_idx"] == 1
+    assert r2["chapter_id"] == 2
+    assert "delta-glossary-context.yaml" in r2["glossary_context_path"]
+    assert r2["glossary_terms"] == ["幽冥剑"]
+    assert r2["prev_tail_path"] == "null"
+    assert r2["has_style_path"] is False
+
+    # Ch.3 Attempt 1 (warm): receives delta term 灵石, then fails verification -> _close_session resets baseline
+    assert r3_fail["session_idx"] == 1
+    assert r3_fail["chapter_id"] == 3
+    assert "delta-glossary-context.yaml" in r3_fail["glossary_context_path"]
+    assert r3_fail["glossary_terms"] == ["灵石"]
+    assert r3_fail["prev_tail_path"] == "null"
+
+    # Ch.3 Attempt 2 (fresh Session 2 Turn 1): baseline was reset so gets full session glossary (仙人 + 灵石),
+    # full 3000-char prev_tail_path, style_path, and retry feedback
+    assert r3_retry["session_idx"] == 2
+    assert r3_retry["session_turn"] == 1
+    assert r3_retry["chapter_id"] == 3
+    assert "session-glossary-context.yaml" in r3_retry["glossary_context_path"]
+    assert r3_retry["glossary_terms"] == ["仙人", "灵石"]
+    assert "chuong-0003-prev-tail.txt" in r3_retry["prev_tail_path"]
+    assert r3_retry["prev_tail_len"] is not None and r3_retry["prev_tail_len"] > 2200
+    assert r3_retry["has_style_path"] is True
+    assert r3_retry["has_retry_feedback"] is True
+
+    # No staging leftovers remain after promotion and session close
+    staging_files = list((fix.wf.root / "staging").glob("*"))
+    assert staging_files == []
+
+
+def test_translate_node_mid_session_quota_probe_keeps_healthy_session_open_and_closes_on_floor(
+    tmp_path: Path,
+) -> None:
+    import json
+    from datetime import UTC, datetime, timedelta
+    from dich_truyen_agent.orchestrator.quota import UltraQuotaGuard
+    from dich_truyen_agent.orchestrator.runners.base import HarnessRunResult
+
+    fix = TranslationGraphFixture(tmp_path, chapter_count=3)
+    now = datetime.now(UTC)
+
+    def _usage_payload(five_h: float, weekly: float) -> str:
+        r5 = (now + timedelta(minutes=30)).isoformat().replace("+00:00", "Z")
+        rw = (now + timedelta(days=2)).isoformat().replace("+00:00", "Z")
+        return json.dumps(
+            {
+                "status": "SUCCESS",
+                "command": {
+                    "name": "usage",
+                    "data": {
+                        "groups": [
+                            {
+                                "name": "Gemini Models",
+                                "buckets": [
+                                    {
+                                        "id": "gemini-5h",
+                                        "window": "5h",
+                                        "remaining_fraction": five_h,
+                                        "reset_time": r5,
+                                    },
+                                    {
+                                        "id": "gemini-weekly",
+                                        "window": "weekly",
+                                        "remaining_fraction": weekly,
+                                        "reset_time": rw,
+                                    },
+                                ],
+                            }
+                        ]
+                    },
+                },
+            }
+        )
+
+    # Probe 1 (before Ch.1): tight headroom (0.15 - 0.10 = 0.05 < 0.08) -> Ch.1 runs in Session 1
+    # Probe 2 (mid-session before Ch.2): still healthy (0.14 > 0.10) -> MUST keep Session 1 open!
+    # Probe 3 (mid-session before Ch.3): breaches floor (0.09 <= 0.10) -> MUST close Session 1 and pause!
+    probes = iter(
+        [
+            _usage_payload(0.15, 0.80),
+            _usage_payload(0.14, 0.80),
+            _usage_payload(0.09, 0.80),
+        ]
+    )
+    guard = UltraQuotaGuard(
+        executable="agy",
+        floor_5h=0.10,
+        floor_weekly=0.10,
+        auto_wait_5h=False,
+        subprocess_runner=lambda *a, **kw: type(
+            "R", (), {"returncode": 0, "stdout": next(probes), "stderr": ""}
+        )(),
+    )
+
+    sessions_opened: list[Any] = []
+
+    class ProbeSession:
+        def __init__(self) -> None:
+            self.turns: list[int] = []
+            self.closed = False
+
+        def send_turn(
+            self, prompt: str, *, timeout_seconds: int = 1800
+        ) -> HarnessRunResult:
+            del timeout_seconds
+            ch_id = int(
+                next(
+                    line.split(":", 1)[1].strip()
+                    for line in prompt.splitlines()
+                    if line.startswith("chapter_id:")
+                )
+            )
+            staged_txt = Path(
+                next(
+                    line.split(":", 1)[1].strip()
+                    for line in prompt.splitlines()
+                    if line.startswith("staged_txt:")
+                )
+            )
+            self.turns.append(ch_id)
+            staged_txt.parent.mkdir(parents=True, exist_ok=True)
+            staged_txt.write_text(
+                f"# Chương {ch_id}: Tiêu đề {ch_id}\n\n"
+                f"Nội dung bản dịch chương {ch_id} hợp lệ.\n",
+                encoding="utf-8",
+            )
+            return HarnessRunResult(
+                exit_code=0,
+                started_at=now,
+                ended_at=now,
+                stdout_path=fix.wf.root / f"o_q_{ch_id}.ndjson",
+                stderr_path=fix.wf.root / f"e_q_{ch_id}.log",
+                data={
+                    "conversation_id": "sess-quota",
+                    "status": "SUCCESS",
+                    "usage": {"input_tokens": 1000, "cache_read_tokens": 2000},
+                    "step_count": 6,
+                },
+            )
+
+        def close(self) -> None:
+            self.closed = True
+
+    class ProbeRunner:
+        def open_translation_session(self, **kw):
+            del kw
+            sess = ProbeSession()
+            sessions_opened.append(sess)
+            return sess
+
+    config = OrchestratorConfig(
+        workspace_root=fix.wf.root,
+        start_at="translate",
+        stop_after="translate",
+        batch_size=None,
+        seed_chapters=0,
+        quota_floor_5h=0.10,
+        quota_floor_weekly=0.10,
+        quota_auto_wait_5h=False,
+    )
+    gr = GraphRunner(fix.ops, ProbeRunner(), config, quota_guard=guard)
+    outcome = gr.run()
+
+    assert outcome.status == "paused"
+    assert outcome.exit_code == 2
+    assert outcome.error_code == "quota_5h_floor"
+    assert len(sessions_opened) == 1
+    assert sessions_opened[0].turns == [1, 2]
+    assert sessions_opened[0].closed is True
+    assert gr.journal.get_attempts(config.run_id, "chapter_3") == 0
+
+    summary = json.loads(
+        (
+            fix.wf.root / "reports" / "runs" / config.run_id / "run_summary.json"
+        ).read_text(encoding="utf-8")
+    )
+    assert len(summary["quota_snapshots"]) == 3

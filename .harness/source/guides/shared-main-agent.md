@@ -125,6 +125,7 @@ On resume, runtime policy options (start/stop phase, models, scope, timeouts) ar
 - `--agy-escalation-model <slug>`: Model slug for metadata translation, seed chapters, and retry escalations (default `gemini-4-neon-medium`).
 - `--agy-translation-model <slug>`: Bulk chapter translation model slug (default `gemini-4-hydrogen-medium`).
 - `--seed-chapters <int>`: Initial chapters translated with `--agy-escalation-model` before switching to `--agy-translation-model` (default `3`; `0` disables seed routing).
+- `--batch-size <int>`: Optional fixed chapter-count override between checkpoints. Default is Zero-Config Adaptive mode (`batch_size` unset), which dynamically sizes warm `AgyStreamSession` windows to a `120,000`-token context budget (`TARGET_SESSION_CONTEXT_TOKENS`) with tiered Turn-1 lookahead glossaries and zero-redundancy warm turns (`prev_tail_path: null` and delta/null glossary updates).
 - `--quota-floor-5h <float>`: 5-hour quota floor fraction (default `0.10`). When reached, the orchestrator releases its workspace lock, sleeps outside the graph until reset, and resumes automatically unless `--no-quota-wait` is set.
 - `--quota-floor-weekly <float>`: Weekly quota floor fraction (default `0.10`). When reached, the orchestrator pauses safely (`exit code 2`) for `--resume` once quota refreshes.
 - `--no-quota-wait`: Disables automatic 5-hour quota sleep and pauses immediately (`exit code 2`) when the 5-hour floor is reached.
@@ -144,7 +145,7 @@ Model slugs are preflight-checked on the target `agy` installation before launch
 
 Never read raw source Chinese files or completed Vietnamese chapters into your own Main Agent session. Reading raw files quickly overwhelms the context window.
 
-The orchestrator dispatches fresh, isolated Antigravity worker processes for individual chapter translation tasks. The Translator Subagent is the only worker that performs file-level raw chapter reading. Graph state and CLI summaries hold only paths, hashes, counts, and bounded diagnostics.
+The orchestrator dispatches isolated Antigravity worker processes and adaptive warm `AgyStreamSession` windows for chapter translation. The Translator Subagent is the only worker that performs file-level raw chapter reading; Turn 1 loads a tiered session glossary and `prev_tail_path`, while warm Turns `2..K` skip redundant tail/glossary reads (`prev_tail_path: null`, delta/null glossary). Graph state and CLI summaries hold only paths, hashes, counts, and bounded diagnostics.
 
 ### Sequential Order & Context Handoff
 

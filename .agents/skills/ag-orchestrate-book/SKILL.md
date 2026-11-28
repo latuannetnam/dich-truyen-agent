@@ -43,7 +43,7 @@ $env:PYTHONUTF8=1
 uv run python main.py orchestrate --workspace books/<book-slug> [-y]
 ```
 
-Defaults: `--start-at auto`, `--stop-after export`, `--batch-size 5`.
+Defaults: `--start-at auto`, `--stop-after export`, Zero-Config Adaptive session sizing (`batch_size` unset; auto-scales chapters per warm session to a `120,000`-token context budget).
 
 ### 3. Bounded Phase Spans
 
@@ -100,7 +100,6 @@ uv run python main.py orchestrate --workspace books/<book-slug> --resume
 $env:PYTHONUTF8=1
 uv run python main.py orchestrate --workspace books/<book-slug> `
   --start-at translate --stop-after translate `
-  --batch-size 5 `
   --chapter-timeout 1800 `
   --agent-timeout 1800 `
   --formats epub,azw3 `
@@ -113,7 +112,7 @@ uv run python main.py orchestrate --workspace books/<book-slug> `
   --auto-approve
 ```
 
-- `--batch-size`: Number of chapters between graph checkpoints (default `5`).
+- `--batch-size`: Optional fixed chapter count override between graph checkpoints (default unset: Zero-Config Adaptive mode dynamically fills each warm session up to `120,000` tokens based on raw Hanzi length and per-turn telemetry).
 - `--chapter-timeout`: Wall-clock timeout in seconds per chapter translation turn (default `1800`).
 - `--agy-model`: Global / profile-repair model slug (default `gemini-4-neon-high`).
 - `--agy-escalation-model`: Model slug for metadata translation, seed chapters, and retry escalations (default `gemini-4-neon-medium`).

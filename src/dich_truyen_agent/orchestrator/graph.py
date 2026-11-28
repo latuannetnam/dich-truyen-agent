@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import time
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +17,11 @@ from dich_truyen_agent.crawl_probe import probe_crawl_profile
 from dich_truyen_agent.crawl_profiles import install_local_profile
 from dich_truyen_agent.crawl_reports import build_crawl_report
 from dich_truyen_agent.export import export_book
+from dich_truyen_agent.glossary import (
+    GlossaryBaselineSnapshot,
+    write_delta_glossary_context,
+    write_session_glossary_context,
+)
 from dich_truyen_agent.models import (
     ApprovalScope,
     BookMetadata,
@@ -38,12 +44,18 @@ from dich_truyen_agent.orchestrator.models import (
     RunSummary,
 )
 from dich_truyen_agent.orchestrator.quota import (
+    QuotaSnapshot,
     UltraQuotaGuard,
     is_quota_exhaustion_error,
 )
 from dich_truyen_agent.orchestrator.runners import resolve_model_for_phase
 from dich_truyen_agent.orchestrator.runners.agy import AgyRunner
 from dich_truyen_agent.orchestrator.runners.base import HarnessRunner
+from dich_truyen_agent.orchestrator.session_budget import (
+    AdaptiveSessionController,
+    count_cjk_chars,
+    should_probe_quota_mid_session,
+)
 from dich_truyen_agent.orchestrator.state import BookOrchestratorState
 from dich_truyen_agent.orchestrator.tracer import ActivityTracer
 from dich_truyen_agent.orchestrator.workspace_ops import WorkspaceOps
@@ -88,8 +100,78 @@ browser:
 
 _LEAN_TRANSLATION_OVERRIDE = """\
 ## 2-Turn Lean Execution Contract (Mandatory)
-- Turn 1: Call `view_file` in parallel on `style_path` (first turn of session only), `raw_path`, `glossary_context_path`, and `prev_tail_path` (if not `null`). NEVER read raw `glossary.yaml` or full previous chapter files directly.
+- Turn 1: Call `view_file` in parallel on `style_path` (first turn of session only), `raw_path`, `glossary_context_path` (if not `null`), and `prev_tail_path` (if not `null`). Skip `view_file` on any field whose value is `null` (reusing session glossary and prior translated chapter already in session history). NEVER read raw `glossary.yaml` or full previous chapter files directly.
 - Turn 2: Apply the register and universal craft guidelines above, format line 1 as `# Chương <chapter_id>: <Tiêu đề Hán-Việt>` with full Vietnamese diacritics, perform an internal mental self-check (do NOT call `view_file` on `staged_txt` again), write `staged_txt` (and `staged_yaml` only when proposing new terms) using `write_to_file`, and immediately return the final JSON block."""
+
+
+def _unlink_if_exists(path: Path) -> None:
+    if path.is_file():
+        try:
+            path.unlink()
+        except OSError:
+            pass
+
+
+def _plan_session_window_raw_paths(
+    paths: Any,
+    catalog: ChapterCatalog,
+    bstate: BookState,
+    *,
+    start_chapter_id: int,
+    start_raw_path: Path,
+    start_raw_cjk: int,
+    active_model: str | None,
+    config: OrchestratorConfig | None,
+    controller: AdaptiveSessionController,
+    supports_stream: bool,
+    explicit_batch_size: int | None,
+) -> list[Path]:
+    """Collect consecutive same-model pending raw paths fitting the Turn-1 session window."""
+    if not supports_stream:
+        return [start_raw_path]
+
+    state_by_id = {ch.chapter_id: ch for ch in bstate.chapters}
+    upcoming_cjk: list[tuple[int, int]] = [(start_chapter_id, start_raw_cjk)]
+    raw_path_by_id: dict[int, Path] = {start_chapter_id: start_raw_path}
+
+    for ch in catalog.chapters:
+        if ch.chapter_id <= start_chapter_id:
+            continue
+        ch_state = state_by_id.get(ch.chapter_id)
+        if ch_state and ch_state.translation.status is StageStatus.COMPLETED:
+            continue
+        cand_model = (
+            resolve_model_for_phase(
+                "chapter_translation",
+                global_model=config.global_model,
+                translation_model=config.translation_model,
+                escalation_model=config.escalation_model,
+                chapter_id=ch.chapter_id,
+                attempt=1,
+                seed_chapters=config.seed_chapters,
+            )
+            if config
+            else None
+        )
+        if cand_model != active_model:
+            break
+        cand_raw = paths.raw / ch.raw_filename
+        if not cand_raw.is_file():
+            break
+        try:
+            cand_cjk = count_cjk_chars(cand_raw.read_text(encoding="utf-8"))
+        except OSError:
+            break
+        upcoming_cjk.append((ch.chapter_id, cand_cjk))
+        raw_path_by_id[ch.chapter_id] = cand_raw
+
+    planned_ids = controller.plan_session_window(
+        upcoming_cjk,
+        explicit_batch_size=explicit_batch_size,
+    )
+    if not planned_ids:
+        return [start_raw_path]
+    return [raw_path_by_id[cid] for cid in planned_ids if cid in raw_path_by_id]
 
 
 def _load_agent_persona(project_root: Path, filename: str) -> str:
@@ -182,6 +264,7 @@ def _build_translation_prompt(
     last_err: str | None = None,
 ) -> str:
     prev_tail = work_data.get("prev_tail_path")
+    glossary_ctx = work_data.get("glossary_context_path")
     lines: list[str] = []
 
     if include_persona:
@@ -198,7 +281,8 @@ def _build_translation_prompt(
     else:
         lines.append(
             "Continue in 2-turn lean mode using the persona, craft rules, and style guidelines already loaded in this session.\n"
-            "Turn 1: parallel `view_file` on `raw_path`, `glossary_context_path`, and `prev_tail_path` (if not `null`). "
+            "Turn 1: parallel `view_file` on `raw_path`, `glossary_context_path` (if not `null`; delta terms to apply alongside the session glossary), and `prev_tail_path` (if not `null`). "
+            "Skip `view_file` on any field whose value is `null` (reusing session glossary and prior translated chapter already in session history).\n"
             "Turn 2: internal mental self-check, `write_to_file` `staged_txt` (and `staged_yaml` only if new terms exist), return JSON immediately."
         )
 
@@ -209,7 +293,7 @@ def _build_translation_prompt(
     lines.append(f"raw_path: {work_data.get('raw_path')}")
     if include_persona:
         lines.append(f"style_path: {work_data.get('style_path')}")
-    lines.append(f"glossary_context_path: {work_data.get('glossary_context_path')}")
+    lines.append(f"glossary_context_path: {glossary_ctx if glossary_ctx else 'null'}")
     lines.append(f"prev_tail_path: {prev_tail if prev_tail else 'null'}")
     lines.append(f"staged_txt: {staged_txt}")
     lines.append(f"staged_yaml: {staged_yaml}")
@@ -320,6 +404,8 @@ def build_orchestrator_graph(
             floor_weekly=config.quota_floor_weekly if config else 0.10,
             auto_wait_5h=config.quota_auto_wait_5h if config else True,
         )
+    last_quota_snapshot: QuotaSnapshot | None = None
+    last_quota_probe_mono: float = 0.0
 
     def _quota_stop_update(
         phase: str,
@@ -339,9 +425,12 @@ def build_orchestrator_graph(
         }
 
     def _check_quota_gate(phase: str) -> dict[str, Any] | None:
+        nonlocal last_quota_snapshot, last_quota_probe_mono
         if active_quota_guard is None:
             return None
         snapshot = active_quota_guard.probe()
+        last_quota_snapshot = snapshot
+        last_quota_probe_mono = time.monotonic()
         if tracer is not None:
             tracer.record_quota_snapshot(snapshot.model_dump(mode="json"))
         decision = active_quota_guard.evaluate(snapshot)
@@ -948,8 +1037,18 @@ def build_orchestrator_graph(
         except Exception:
             snapshot_interval = 50
 
-        batch_size = config.batch_size if config else 5
+        explicit_batch_size = config.batch_size if config else None
         max_chapter_attempts = config.max_chapter_attempts if config else 3
+        floor_5h = (
+            active_quota_guard.floor_5h
+            if active_quota_guard is not None
+            else (config.quota_floor_5h if config else 0.10)
+        )
+        floor_weekly = (
+            active_quota_guard.floor_weekly
+            if active_quota_guard is not None
+            else (config.quota_floor_weekly if config else 0.10)
+        )
         translated_in_batch = 0
         batch_quota_checked = False
         last_chapter_id: int | None = None
@@ -958,20 +1057,28 @@ def build_orchestrator_graph(
         session: Any = None
         session_model: str | None = None
         session_turns = 0
+        controller = AdaptiveSessionController()
+        session_glossary_baseline: GlossaryBaselineSnapshot | None = None
+        session_glossary_files: list[Path] = []
 
         def _close_session() -> None:
-            nonlocal session, session_model, session_turns
+            nonlocal session, session_model, session_turns, session_glossary_baseline
             if session is not None:
                 try:
                     session.close()
                 except Exception:
                     pass
                 session = None
-                session_model = None
-                session_turns = 0
+            session_model = None
+            session_turns = 0
+            controller.reset()
+            session_glossary_baseline = None
+            for gl_path in session_glossary_files:
+                _unlink_if_exists(gl_path)
+            session_glossary_files.clear()
 
         try:
-            while translated_in_batch < batch_size:
+            while True:
                 # 1. First recover any pending promotion journal from a prior interrupted write
                 catalog = load_yaml_model(paths.chapters, ChapterCatalog)
                 for ch in catalog.chapters:
@@ -1006,6 +1113,8 @@ def build_orchestrator_graph(
                         "error_message": "no chapter_id in next translation work item",
                     }
 
+                bstate = load_yaml_model(paths.state, BookState)
+
                 # Predecessor check: strictly enforce valid completed predecessor for chapter > 1
                 if chapter_id > 1:
                     if work_data.get("is_fallback"):
@@ -1019,7 +1128,6 @@ def build_orchestrator_graph(
                             "status": "blocked",
                             "error_message": f"predecessor translation file missing for chapter {chapter_id}: {prev_path_str}",
                         }
-                    bstate = load_yaml_model(paths.state, BookState)
                     prev_ch = next(
                         (c for c in bstate.chapters if c.chapter_id == chapter_id - 1),
                         None,
@@ -1038,11 +1146,60 @@ def build_orchestrator_graph(
                             "error_message": f"predecessor translation hash mismatch for chapter {chapter_id - 1}",
                         }
 
-                # Pre-batch zero-token Ultra quota probe
+                raw_path = Path(work_data["raw_path"])
+                raw_cjk = (
+                    count_cjk_chars(raw_path.read_text(encoding="utf-8"))
+                    if raw_path.is_file()
+                    else 0
+                )
+                generic_ctx_file = (
+                    paths.staging / f"chuong-{chapter_id:04d}-glossary-context.yaml"
+                )
+                generic_tail_file = (
+                    paths.staging / f"chuong-{chapter_id:04d}-prev-tail.txt"
+                )
+
+                # Adaptive / fixed session rotation check before reserving next chapter
+                if (
+                    controller.session_turns > 0
+                    and controller.should_rotate_before_next(
+                        raw_cjk, explicit_batch_size=explicit_batch_size
+                    )
+                ):
+                    _unlink_if_exists(generic_ctx_file)
+                    _unlink_if_exists(generic_tail_file)
+                    _close_session()
+                    return {
+                        "phase": "translate",
+                        "batch_index": state.get("batch_index", 0) + 1,
+                        "current_chapter_id": last_chapter_id,
+                    }
+
+                # Pre-batch and mid-session zero-token Ultra quota probe (keep healthy session open)
                 if not batch_quota_checked:
                     batch_quota_checked = True
                     q_stop = _check_quota_gate("translate")
                     if q_stop is not None:
+                        _unlink_if_exists(generic_ctx_file)
+                        _unlink_if_exists(generic_tail_file)
+                        _close_session()
+                        return q_stop
+                elif (
+                    active_quota_guard is not None
+                    and controller.session_turns > 0
+                    and should_probe_quota_mid_session(
+                        last_quota_snapshot,
+                        last_probe_mono=last_quota_probe_mono,
+                        now_mono=time.monotonic(),
+                        floor_5h=floor_5h,
+                        floor_weekly=floor_weekly,
+                    )
+                ):
+                    q_stop = _check_quota_gate("translate")
+                    if q_stop is not None:
+                        _unlink_if_exists(generic_ctx_file)
+                        _unlink_if_exists(generic_tail_file)
+                        _close_session()
                         return q_stop
 
                 # 3. Translation attempt loop (up to max_chapter_attempts with bounded retry)
@@ -1101,6 +1258,9 @@ def build_orchestrator_graph(
                     )
                     timeout = config.translation_timeout_seconds if config else 1800
 
+                    prompt_work = dict(work_data)
+                    next_baseline: GlossaryBaselineSnapshot | None = None
+
                     if supports_stream:
                         if attempt >= 2 or (
                             session is not None and model != session_model
@@ -1115,43 +1275,74 @@ def build_orchestrator_graph(
                             )
                             session_model = model
                             session_turns = 0
+
+                    is_warm_turn = supports_stream and session_turns >= 1
+                    if not is_warm_turn:
+                        window_raw_paths = _plan_session_window_raw_paths(
+                            paths,
+                            catalog,
+                            bstate,
+                            start_chapter_id=chapter_id,
+                            start_raw_path=raw_path,
+                            start_raw_cjk=raw_cjk,
+                            active_model=model,
+                            config=config,
+                            controller=controller,
+                            supports_stream=supports_stream,
+                            explicit_batch_size=explicit_batch_size,
+                        )
+                        sess_gl_path, next_baseline, gl_chars = (
+                            write_session_glossary_context(
+                                workspace_root, chapter_id, window_raw_paths
+                            )
+                        )
+                        session_glossary_files.append(sess_gl_path)
+                        controller.adjust_base_glossary(gl_chars)
+                        prompt_work["glossary_context_path"] = str(
+                            sess_gl_path.resolve()
+                        )
+                        _unlink_if_exists(generic_ctx_file)
+
                         prev_path_val = work_data.get("prev_translation_path")
-                        if chapter_id > 1 and session_turns == 0 and prev_path_val:
-                            _write_prev_tail_excerpt(
+                        if chapter_id > 1 and prev_path_val:
+                            tail_path = _write_prev_tail_excerpt(
                                 paths,
                                 chapter_id,
                                 Path(prev_path_val),
                                 max_chars=3000,
                             )
-                        prompt = _build_translation_prompt(
-                            project_root,
+                            prompt_work["prev_tail_path"] = str(tail_path.resolve())
+                    else:
+                        delta_path, next_baseline = write_delta_glossary_context(
+                            workspace_root,
                             chapter_id,
-                            work_data,
-                            staged_txt,
-                            staged_yaml,
-                            include_persona=(session_turns == 0),
-                            last_err=last_err,
+                            raw_path,
+                            session_glossary_baseline or {},
                         )
+                        if delta_path is not None:
+                            session_glossary_files.append(delta_path)
+                            prompt_work["glossary_context_path"] = str(
+                                delta_path.resolve()
+                            )
+                        else:
+                            prompt_work["glossary_context_path"] = None
+                        prompt_work["prev_tail_path"] = None
+                        _unlink_if_exists(generic_ctx_file)
+                        _unlink_if_exists(generic_tail_file)
+
+                    prompt = _build_translation_prompt(
+                        project_root,
+                        chapter_id,
+                        prompt_work,
+                        staged_txt,
+                        staged_yaml,
+                        include_persona=(not is_warm_turn),
+                        last_err=last_err,
+                    )
+                    if supports_stream:
                         res = session.send_turn(prompt, timeout_seconds=timeout)
                         session_turns += 1
                     else:
-                        prev_path_val = work_data.get("prev_translation_path")
-                        if chapter_id > 1 and prev_path_val:
-                            _write_prev_tail_excerpt(
-                                paths,
-                                chapter_id,
-                                Path(prev_path_val),
-                                max_chars=3000,
-                            )
-                        prompt = _build_translation_prompt(
-                            project_root,
-                            chapter_id,
-                            work_data,
-                            staged_txt,
-                            staged_yaml,
-                            include_persona=True,
-                            last_err=last_err,
-                        )
                         res = runner.run_phase(
                             phase="chapter_translation",
                             workspace=workspace_root,
@@ -1286,6 +1477,28 @@ def build_orchestrator_graph(
                     chapter_promoted = True
                     translated_in_batch += 1
                     last_chapter_id = chapter_id
+                    if supports_stream:
+                        session_glossary_baseline = next_baseline
+                    usage_val = (
+                        res_data.get("usage")
+                        if isinstance(res_data.get("usage"), dict)
+                        else None
+                    )
+                    step_val = (
+                        res_data.get("step_count")
+                        if isinstance(res_data.get("step_count"), int)
+                        else getattr(res, "step_count", None)
+                    )
+                    controller.record_turn(
+                        raw_cjk,
+                        usage=usage_val,
+                        step_count=step_val if isinstance(step_val, int) else None,
+                    )
+                    _unlink_if_exists(generic_ctx_file)
+                    _unlink_if_exists(generic_tail_file)
+                    session_glossary_files[:] = [
+                        p for p in session_glossary_files if p.is_file()
+                    ]
                     _record_harness_invocation(
                         "chapter_translation",
                         res,
@@ -1294,6 +1507,13 @@ def build_orchestrator_graph(
                         attempt=attempt,
                         status="promoted",
                     )
+
+                if (
+                    explicit_batch_size is not None
+                    and translated_in_batch >= explicit_batch_size
+                ):
+                    _close_session()
+                    break
 
             # Batch completed: check if more chapters remain
             work_res = next_translation_work_item(
