@@ -19,11 +19,11 @@ The hook fails OPEN: any unexpected exception allows the call, so a buggy hook
 cannot wedge the agent. The guardrail is best-effort, not a security boundary.
 """
 
-import sys
-import os
 import json
-import re
+import os
 from pathlib import Path
+import re
+import sys
 
 BANNED_ENV_VARS = [
     "OPENAI_API_KEY",
@@ -55,6 +55,24 @@ ALLOW = {
 }
 
 
+def _matches_banned_import(imp: str, content: str) -> bool:
+    pattern = r"(?:^|\s)(?:import|from)\s+" + re.escape(imp) + r"\b"
+    if re.search(pattern, content):
+        return True
+    if "." in imp:
+        pkg, sub = imp.rsplit(".", 1)
+        from_pattern = (
+            r"(?:^|\s)from\s+"
+            + re.escape(pkg)
+            + r"\s+import\s+[^#\n]*\b"
+            + re.escape(sub)
+            + r"\b"
+        )
+        if re.search(from_pattern, content):
+            return True
+    return False
+
+
 def allow():
     print(json.dumps(ALLOW))
 
@@ -68,7 +86,7 @@ def deny(reason: str):
                     "permissionDecision": "deny",
                     "permissionDecisionReason": (
                         f"[Translation Guardrail] Command blocked: {reason} "
-                        f'Use the native translator subagent (Agent tool with subagent_type="translator") instead.'
+                        'Use the native translator subagent (Agent tool with subagent_type="translator") instead.'
                     ),
                 }
             }
@@ -132,8 +150,7 @@ def main():
                 continue
 
             for imp in BANNED_IMPORTS:
-                pattern = r"(?:^|\s)(?:import|from)\s+" + re.escape(imp)
-                if re.search(pattern, content):
+                if _matches_banned_import(imp, content):
                     deny(f"Banned library import '{imp}' detected in {py_file}.")
                     return
 
