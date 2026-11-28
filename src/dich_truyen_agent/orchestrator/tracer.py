@@ -10,6 +10,25 @@ from dich_truyen_agent.orchestrator.process import scrub_sensitive_text
 from dich_truyen_agent.storage import atomic_write_text
 
 
+_USAGE_KEYS = (
+    "input_tokens",
+    "output_tokens",
+    "thinking_tokens",
+    "cache_read_tokens",
+    "total_tokens",
+)
+
+
+def _sanitize_value(value: Any) -> Any:
+    if isinstance(value, str):
+        return scrub_sensitive_text(value)
+    if isinstance(value, dict):
+        return {k: _sanitize_value(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_sanitize_value(item) for item in value]
+    return value
+
+
 class ActivityTracer:
     """Manages the run directory, bounded log allocation, and atomic run_summary.json updates."""
 
@@ -32,16 +51,39 @@ class ActivityTracer:
         return stdout_path, stderr_path
 
     def record_invocation(self, invocation_data: dict[str, Any]) -> None:
-        """Record a single harness or deterministic subprocess invocation."""
+        """Record a single harness or deterministic subprocess invocation and accumulate token usage."""
         with self._lock:
-            # Clean sensitive data from record
-            sanitized = {}
-            for k, v in invocation_data.items():
-                if isinstance(v, str):
-                    sanitized[k] = scrub_sensitive_text(v)
-                else:
-                    sanitized[k] = v
+            sanitized = _sanitize_value(invocation_data)
             self.summary.invocations.append(sanitized)
+
+            usage = sanitized.get("usage")
+            if isinstance(usage, dict):
+                for key in _USAGE_KEYS:
+                    delta = int(usage.get(key, 0) or 0)
+                    self.summary.total_usage[key] = (
+                        self.summary.total_usage.get(key, 0) + delta
+                    )
+                inp = self.summary.total_usage.get("input_tokens", 0)
+                cr = self.summary.total_usage.get("cache_read_tokens", 0)
+                self.summary.cache_hit_ratio = round(cr / max(1, inp + cr), 4)
+
+            self._write_summary_locked()
+
+    def record_quota_snapshot(self, snapshot: dict[str, Any] | Any) -> None:
+        """Record a 0-token Ultra /usage probe snapshot."""
+        payload = (
+            snapshot.model_dump(mode="json")
+            if hasattr(snapshot, "model_dump")
+            else dict(snapshot)
+        )
+        with self._lock:
+            self.summary.quota_snapshots.append(_sanitize_value(payload))
+            self._write_summary_locked()
+
+    def record_quota_wait(self, wait_event: dict[str, Any]) -> None:
+        """Record an outer-loop 5h quota reset wait cycle."""
+        with self._lock:
+            self.summary.quota_wait_events.append(_sanitize_value(dict(wait_event)))
             self._write_summary_locked()
 
     def update_status(
@@ -56,10 +98,16 @@ class ActivityTracer:
         error_code: str | None = None,
         error_message: str | None = None,
         effective_model: str | None = None,
+        clear_transient: bool = False,
     ) -> None:
         """Update summary status and metadata, atomically persisting the changes."""
         with self._lock:
             self.summary.status = status
+            if clear_transient:
+                self.summary.pending_approval = None
+                self.summary.error_code = None
+                self.summary.error_message = None
+                self.summary.finished_at = None
             if current_phase is not None:
                 self.summary.current_phase = current_phase
             if completed_chapters is not None:

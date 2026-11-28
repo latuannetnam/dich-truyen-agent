@@ -150,3 +150,120 @@ def test_cli_orchestrate_resume_flow(tmp_path: Path) -> None:
     )
     assert proc3.returncode == 0
     assert "status: completed" in proc3.stdout
+
+
+def test_print_paused_approval_summary_prints_qa_report_without_error(
+    tmp_path: Path, capsys
+) -> None:
+    from dich_truyen_agent.cli import _print_paused_approval_summary
+    from dich_truyen_agent.models import QAFinding, QAFindingType, QAReport
+    from dich_truyen_agent.orchestrator.models import RunOutcome
+    from dich_truyen_agent.storage import atomic_write_yaml
+
+    wf = build_initialized_workspace(tmp_path / "ws")
+    qa_file = wf.root / "reports" / "qa-report.yaml"
+    qa_file.parent.mkdir(parents=True, exist_ok=True)
+    report = QAReport(
+        summary={
+            "total_chapters": 12,
+            "findings_count": 2,
+            "error_count": 0,
+            "warning_count": 2,
+            "passed": True,
+        },
+        findings=[
+            QAFinding(
+                chapter_id=3,
+                finding_type=QAFindingType.LENGTH,
+                severity="warning",
+                message="Unusual length ratio on chapter 3",
+            ),
+            QAFinding(
+                chapter_id=7,
+                finding_type=QAFindingType.STRUCTURAL,
+                severity="warning",
+                message="Missing trailing blank line",
+            ),
+        ],
+    )
+    atomic_write_yaml(qa_file, report)
+
+    outcome = RunOutcome(
+        status="paused",
+        run_id="run-qa-1",
+        selected_span=("qa", "export"),
+        current_phase="qa_decision",
+        pending_approval="qa_approval",
+        approval_report_path="reports/qa-report.yaml",
+        approval_report_hash="abcdef1234567890",
+        exit_code=2,
+    )
+    _print_paused_approval_summary(wf.root, outcome)
+    out = capsys.readouterr().out
+    assert "12" in out
+    assert "Warnings: 2" in out
+    assert "Unusual length ratio on chapter 3" in out
+
+
+def test_cli_ultra_flags_parse_and_rejected_on_resume(tmp_path: Path) -> None:
+    from dich_truyen_agent.cli import build_parser, run_orchestrate
+
+    wf = build_initialized_workspace(tmp_path / "ws")
+    parser = build_parser()
+    args = parser.parse_args(
+        [
+            "orchestrate",
+            "--workspace",
+            str(wf.root),
+            "--agy-escalation-model",
+            "gemini-4-neon-medium",
+            "--seed-chapters",
+            "5",
+            "--quota-floor-5h",
+            "0.15",
+            "--quota-floor-weekly",
+            "0.05",
+            "--no-quota-wait",
+        ]
+    )
+    assert args.agy_escalation_model == "gemini-4-neon-medium"
+    assert args.seed_chapters == 5
+    assert args.quota_floor_5h == 0.15
+    assert args.quota_floor_weekly == 0.05
+    assert args.no_quota_wait is True
+
+    for flag_pair in (
+        ["--agy-escalation-model", "gemini-4-neon-medium"],
+        ["--seed-chapters", "0"],
+        ["--quota-floor-5h", "0.2"],
+        ["--quota-floor-weekly", "0.2"],
+        ["--no-quota-wait"],
+    ):
+        bad_args = parser.parse_args(
+            ["orchestrate", "--workspace", str(wf.root), "--resume", *flag_pair]
+        )
+        outcome = run_orchestrate(bad_args)
+        assert outcome.status == "blocked"
+        assert outcome.exit_code == 3
+        assert flag_pair[0] in (outcome.error_message or "")
+
+    from unittest.mock import MagicMock, patch
+    from dich_truyen_agent.orchestrator.models import RunOutcome
+
+    with patch("dich_truyen_agent.cli.BookOrchestrator") as mock_orch_cls:
+        mock_orch = MagicMock()
+        mock_orch.start.return_value = RunOutcome(
+            status="completed",
+            run_id="run-flags-1",
+            selected_span=("auto", "export"),
+            current_phase="export",
+            exit_code=0,
+        )
+        mock_orch_cls.return_value = mock_orch
+        run_orchestrate(args)
+        cfg = mock_orch.start.call_args[0][0]
+        assert cfg.escalation_model == "gemini-4-neon-medium"
+        assert cfg.seed_chapters == 5
+        assert cfg.quota_floor_5h == 0.15
+        assert cfg.quota_floor_weekly == 0.05
+        assert cfg.quota_auto_wait_5h is False

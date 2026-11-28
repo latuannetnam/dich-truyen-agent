@@ -22,7 +22,9 @@ from orchestrator_support import (
 
 class TranslationGraphFixture:
     def __init__(self, tmp_path: Path, chapter_count: int = 2) -> None:
-        self.wf: WorkspaceFixture = build_crawl_approved_workspace(tmp_path / "ws", chapter_count=chapter_count)
+        self.wf: WorkspaceFixture = build_crawl_approved_workspace(
+            tmp_path / "ws", chapter_count=chapter_count
+        )
         self.ops = WorkspaceOps()
         self.runner = MockRunner()
 
@@ -33,13 +35,17 @@ class TranslationGraphFixture:
             meta.model_copy(
                 update={
                     "translated_title": f"Dịch: {meta.title}",
-                    "translated_author": f"Dịch: {meta.author}" if meta.author else None,
+                    "translated_author": f"Dịch: {meta.author}"
+                    if meta.author
+                    else None,
                 }
             ),
         )
 
         # Helper side effect for valid chapter translation
-        def default_translator_side_effect(workspace: Path, prompt: str, ctx: dict[str, Any]) -> None:
+        def default_translator_side_effect(
+            workspace: Path, prompt: str, ctx: dict[str, Any]
+        ) -> None:
             if ctx.get("phase") == "chapter_translation":
                 staged_txt = None
                 for line in prompt.splitlines():
@@ -63,7 +69,9 @@ class TranslationGraphFixture:
                     updated = meta.model_copy(
                         update={
                             "translated_title": f"Dịch: {meta.title}",
-                            "translated_author": f"Dịch: {meta.author}" if meta.author else None,
+                            "translated_author": f"Dịch: {meta.author}"
+                            if meta.author
+                            else None,
                         }
                     )
                     atomic_write_yaml(book_path, updated)
@@ -98,7 +106,9 @@ def translation_graph_fixture(tmp_path: Path) -> TranslationGraphFixture:
     return TranslationGraphFixture(tmp_path, chapter_count=2)
 
 
-def test_two_chapters_use_two_fresh_agent_calls(translation_graph_fixture: TranslationGraphFixture) -> None:
+def test_two_chapters_use_two_fresh_agent_calls(
+    translation_graph_fixture: TranslationGraphFixture,
+) -> None:
     outcome = translation_graph_fixture.run(chapters=2, batch_size=2)
     assert outcome.status == "completed"
     assert [call.phase for call in translation_graph_fixture.runner.calls] == [
@@ -118,13 +128,17 @@ def test_two_chapters_use_two_fresh_agent_calls(translation_graph_fixture: Trans
         assert "staged_txt:" in call.prompt
 
 
-def test_metadata_translation_dispatches_when_missing_and_noops_when_present(tmp_path: Path) -> None:
+def test_metadata_translation_dispatches_when_missing_and_noops_when_present(
+    tmp_path: Path,
+) -> None:
     fix = TranslationGraphFixture(tmp_path, chapter_count=1)
 
     # Clear translated metadata in book.yaml
     book_path = fix.wf.root / "book.yaml"
     meta = load_yaml_model(book_path, BookMetadata)
-    updated_meta = meta.model_copy(update={"translated_title": None, "translated_author": None})
+    updated_meta = meta.model_copy(
+        update={"translated_title": None, "translated_author": None}
+    )
     atomic_write_yaml(book_path, updated_meta)
 
     outcome = fix.run(chapters=1, batch_size=1)
@@ -142,7 +156,9 @@ def test_metadata_translation_dispatches_when_missing_and_noops_when_present(tmp
     fix.runner.calls.clear()
     outcome2 = fix.run(chapters=1, batch_size=1)
     assert outcome2.status == "completed"
-    assert len(fix.runner.calls) == 0  # No translation or metadata needed (already complete)
+    assert (
+        len(fix.runner.calls) == 0
+    )  # No translation or metadata needed (already complete)
 
 
 def test_distinct_attempt_staging_paths_on_retry(tmp_path: Path) -> None:
@@ -167,7 +183,10 @@ def test_distinct_attempt_staging_paths_on_retry(tmp_path: Path) -> None:
                     staged_txt.write_text("too short", encoding="utf-8")
                 else:
                     # Attempt 2 writes valid content
-                    staged_txt.write_text("# Chương 1: Tiêu đề hợp lệ\n\nNội dung chương dịch hợp lệ đầy đủ.\n", encoding="utf-8")
+                    staged_txt.write_text(
+                        "# Chương 1: Tiêu đề hợp lệ\n\nNội dung chương dịch hợp lệ đầy đủ.\n",
+                        encoding="utf-8",
+                    )
 
     fix.runner.add_side_effect(faulty_translator)
 
@@ -195,7 +214,10 @@ def test_unauthorized_workspace_mutation_by_translator_blocks(tmp_path: Path) ->
                     break
             if staged_txt:
                 staged_txt.parent.mkdir(parents=True, exist_ok=True)
-                staged_txt.write_text("# Chương 1: Tiêu đề\n\nNội dung dịch hợp lệ ở đây.\n", encoding="utf-8")
+                staged_txt.write_text(
+                    "# Chương 1: Tiêu đề\n\nNội dung dịch hợp lệ ở đây.\n",
+                    encoding="utf-8",
+                )
 
     fix.runner.add_side_effect(malicious_translator)
 
@@ -204,7 +226,9 @@ def test_unauthorized_workspace_mutation_by_translator_blocks(tmp_path: Path) ->
     assert "unauthorized workspace mutation" in (outcome.error_message or "").lower()
 
 
-def test_missing_or_gap_predecessor_translation_blocks_immediately(tmp_path: Path) -> None:
+def test_missing_or_gap_predecessor_translation_blocks_immediately(
+    tmp_path: Path,
+) -> None:
     fix = TranslationGraphFixture(tmp_path, chapter_count=2)
 
     # Invalidate Chapter 1 translation predecessor hash or file
@@ -242,7 +266,10 @@ def test_batch_size_looping_checkpoints_compactly(tmp_path: Path) -> None:
 
 
 def test_promotion_journal_recovery_on_resume(tmp_path: Path) -> None:
-    from dich_truyen_agent.workspace import PromotionFailpoint, promote_chapter_translation
+    from dich_truyen_agent.workspace import (
+        PromotionFailpoint,
+        promote_chapter_translation,
+    )
 
     fix = TranslationGraphFixture(tmp_path, chapter_count=2)
 
@@ -250,7 +277,9 @@ def test_promotion_journal_recovery_on_resume(tmp_path: Path) -> None:
     run_staging = fix.wf.root / "reports" / "runs" / "test-run" / "staging"
     run_staging.mkdir(parents=True, exist_ok=True)
     staged_txt = run_staging / "chuong-0001-attempt-01-staged.txt"
-    staged_txt.write_text("# Chương 1: Tiên Nhân Chỉ Lộ\n\nNội dung chương 1 hợp lệ.\n", encoding="utf-8")
+    staged_txt.write_text(
+        "# Chương 1: Tiên Nhân Chỉ Lộ\n\nNội dung chương 1 hợp lệ.\n", encoding="utf-8"
+    )
 
     # Inject crash during chapter 1 promotion to create durable promotion journal
     try:
@@ -274,8 +303,273 @@ def test_promotion_journal_recovery_on_resume(tmp_path: Path) -> None:
 
 def test_model_override_honored_for_translation(tmp_path: Path) -> None:
     fix = TranslationGraphFixture(tmp_path, chapter_count=1)
-    outcome = fix.run(chapters=1, batch_size=1, translation_model="gemini-3.8-flash-high")
+    outcome = fix.run(
+        chapters=1, batch_size=1, translation_model="gemini-3.8-flash-high"
+    )
     assert outcome.status == "completed"
     assert len(fix.runner.calls) == 1
     assert fix.runner.calls[0].model == "gemini-3.8-flash-high"
 
+
+def test_translate_node_prompt_uses_prev_tail_excludes_glossary_path_and_injects_retry_feedback(
+    tmp_path: Path,
+) -> None:
+    fix = TranslationGraphFixture(tmp_path, chapter_count=2)
+    fix.runner._side_effects.clear()
+
+    ch1_attempts = 0
+
+    def side_effect(workspace: Path, prompt: str, ctx: dict[str, Any]) -> None:
+        nonlocal ch1_attempts
+        if ctx.get("phase") == "chapter_translation":
+            staged_txt = None
+            ch_num = 1
+            for line in prompt.splitlines():
+                if line.startswith("staged_txt:"):
+                    staged_txt = Path(line.partition("staged_txt:")[2].strip())
+                elif line.startswith("chapter_id:"):
+                    ch_num = int(line.partition("chapter_id:")[2].strip())
+            assert staged_txt is not None
+            staged_txt.parent.mkdir(parents=True, exist_ok=True)
+            if ch_num == 1:
+                ch1_attempts += 1
+                if ch1_attempts == 1:
+                    staged_txt.write_text(
+                        "# Chương 1: Tiêu đề\n\nSót chữ 仙人 trong bản dịch.\n",
+                        encoding="utf-8",
+                    )
+                    return
+            staged_txt.write_text(
+                f"# Chương {ch_num}: Tiêu đề chương {ch_num}\n\n"
+                f"Nội dung bản dịch chương {ch_num} đầy đủ và tự nhiên.\n",
+                encoding="utf-8",
+            )
+
+    fix.runner.add_side_effect(side_effect)
+
+    config = OrchestratorConfig(
+        workspace_root=fix.wf.root,
+        start_at="translate",
+        stop_after="translate",
+        batch_size=5,
+        global_model="gemini-4-neon-high",
+        escalation_model="gemini-4-neon-medium",
+        translation_model="gemini-4-hydrogen-low",
+        seed_chapters=1,
+    )
+    gr = GraphRunner(fix.ops, fix.runner, config)
+    outcome = gr.run()
+    assert outcome.status == "completed"
+    assert len(fix.runner.calls) == 3
+
+    p1, p2, p3 = [c.prompt for c in fix.runner.calls]
+    for p in (p1, p2, p3):
+        assert "glossary_context_path:" in p
+        assert "glossary_path:" not in p
+        assert "prev_translation_path:" not in p
+        assert "prev_tail_path:" in p
+
+    # Embedded persona instructions present on prompts
+    assert "Emotional fidelity" in p1
+    assert "Prose rhythm" in p1
+
+    # Retry feedback injected on attempt 2 of chapter 1
+    assert "[PREVIOUS ATTEMPT FAILED — FIX THIS ISSUE]" in p2
+    assert "仙" in p2
+
+    # Chapter 2 receives real prev_tail_path excerpt
+    assert "chuong-0002-prev-tail.txt" in p3
+    # Escalation routing: ch1 -> escalation, ch2 -> translation
+    assert fix.runner.calls[0].model == "gemini-4-neon-medium"
+    assert fix.runner.calls[1].model == "gemini-4-neon-medium"
+    assert fix.runner.calls[2].model == "gemini-4-hydrogen-low"
+
+
+def test_translate_node_uses_warm_stream_session_reuses_same_model_and_rotates_on_change(
+    tmp_path: Path,
+) -> None:
+    import json
+    from datetime import UTC, datetime
+    from dich_truyen_agent.orchestrator.runners.base import HarnessRunResult
+
+    fix = TranslationGraphFixture(tmp_path, chapter_count=3)
+    sessions_opened: list[dict[str, Any]] = []
+
+    class FakeStreamSession:
+        def __init__(self, model: str | None, log_dir: Path) -> None:
+            self.model = model
+            self.turns: list[str] = []
+            self.closed = False
+            self.log_dir = log_dir
+            self.log_dir.mkdir(parents=True, exist_ok=True)
+            sessions_opened.append(
+                {"model": model, "turns": self.turns, "session": self}
+            )
+
+        def send_turn(self, prompt: str, *, timeout_seconds: float | None = None):
+            self.turns.append(prompt)
+            staged_txt = None
+            ch_num = 1
+            for line in prompt.splitlines():
+                if line.startswith("staged_txt:"):
+                    staged_txt = Path(line.partition("staged_txt:")[2].strip())
+                elif line.startswith("chapter_id:"):
+                    ch_num = int(line.partition("chapter_id:")[2].strip())
+            assert staged_txt is not None
+            staged_txt.parent.mkdir(parents=True, exist_ok=True)
+            staged_txt.write_text(
+                f"# Chương {ch_num}: Tiêu đề {ch_num}\n\n"
+                f"Nội dung bản dịch chương {ch_num} đầy đủ và mượt mà.\n",
+                encoding="utf-8",
+            )
+            now = datetime.now(UTC)
+            is_first = len(self.turns) == 1
+            return HarnessRunResult(
+                exit_code=0,
+                started_at=now,
+                ended_at=now,
+                stdout_path=self.log_dir / "out.ndjson",
+                stderr_path=self.log_dir / "err.log",
+                data={
+                    "conversation_id": f"conv-{self.model}",
+                    "status": "SUCCESS",
+                    "usage": {
+                        "input_tokens": 2000 if is_first else 500,
+                        "output_tokens": 1000,
+                        "thinking_tokens": 200,
+                        "cache_read_tokens": 0 if is_first else 1800,
+                        "total_tokens": 3000 if is_first else 1500,
+                    },
+                    "delta_duration_seconds": 3.5,
+                    "step_count": 2,
+                },
+            )
+
+        def close(self) -> None:
+            self.closed = True
+
+    class FakeStreamRunner:
+        def run_phase(self, **kwargs):
+            raise AssertionError("Should use open_translation_session for translation")
+
+        def open_translation_session(
+            self, *, workspace: Path, model=None, run_id=None, **kw
+        ):
+            return FakeStreamSession(model, workspace / "reports" / "harness")
+
+    config = OrchestratorConfig(
+        workspace_root=fix.wf.root,
+        start_at="translate",
+        stop_after="translate",
+        batch_size=5,
+        global_model="gemini-4-neon-high",
+        escalation_model="gemini-4-neon-medium",
+        translation_model="gemini-4-hydrogen-low",
+        seed_chapters=2,
+    )
+    gr = GraphRunner(fix.ops, FakeStreamRunner(), config)
+    outcome = gr.run()
+    assert outcome.status == "completed"
+
+    # Session 1 (neon-medium) handled Ch 1 & Ch 2; rotated to Session 2 (hydrogen-low) for Ch 3
+    assert len(sessions_opened) == 2
+    assert sessions_opened[0]["model"] == "gemini-4-neon-medium"
+    assert len(sessions_opened[0]["turns"]) == 2
+    assert sessions_opened[0]["session"].closed is True
+    assert sessions_opened[1]["model"] == "gemini-4-hydrogen-low"
+    assert len(sessions_opened[1]["turns"]) == 1
+    assert sessions_opened[1]["session"].closed is True
+
+    # Turn 1 of session 1 embeds persona & style_path; Turn 2 omits persona for prefix cache
+    assert "Emotional fidelity" in sessions_opened[0]["turns"][0]
+    assert "style_path:" in sessions_opened[0]["turns"][0]
+    assert "Emotional fidelity" not in sessions_opened[0]["turns"][1]
+    assert "style_path:" not in sessions_opened[0]["turns"][1]
+
+    summary = json.loads(
+        (
+            fix.wf.root / "reports" / "runs" / config.run_id / "run_summary.json"
+        ).read_text(encoding="utf-8")
+    )
+    assert summary["total_usage"]["input_tokens"] == 4500
+    assert summary["total_usage"]["cache_read_tokens"] == 1800
+    assert summary["cache_hit_ratio"] > 0
+
+
+def test_translate_node_quota_fault_mid_batch_releases_attempt_and_closes_session(
+    tmp_path: Path,
+) -> None:
+    from datetime import UTC, datetime
+    from dich_truyen_agent.orchestrator.runners.base import HarnessRunResult
+
+    fix = TranslationGraphFixture(tmp_path, chapter_count=2)
+    sessions: list[Any] = []
+
+    class QuotaFailSession:
+        def __init__(self, log_dir: Path) -> None:
+            self.turns = 0
+            self.closed = False
+            self.log_dir = log_dir
+            self.log_dir.mkdir(parents=True, exist_ok=True)
+            sessions.append(self)
+
+        def send_turn(self, prompt: str, *, timeout_seconds: float | None = None):
+            self.turns += 1
+            now = datetime.now(UTC)
+            if self.turns == 1:
+                for line in prompt.splitlines():
+                    if line.startswith("staged_txt:"):
+                        p = Path(line.partition("staged_txt:")[2].strip())
+                        p.parent.mkdir(parents=True, exist_ok=True)
+                        p.write_text(
+                            "# Chương 1: Tiêu đề 1\n\nNội dung dịch chương 1 hợp lệ.\n",
+                            encoding="utf-8",
+                        )
+                        break
+                return HarnessRunResult(
+                    exit_code=0,
+                    started_at=now,
+                    ended_at=now,
+                    stdout_path=self.log_dir / "out.ndjson",
+                    stderr_path=self.log_dir / "err.log",
+                    data={
+                        "status": "SUCCESS",
+                        "usage": {"input_tokens": 100, "output_tokens": 50},
+                    },
+                )
+            return HarnessRunResult(
+                exit_code=1,
+                started_at=now,
+                ended_at=now,
+                stdout_path=self.log_dir / "out.ndjson",
+                stderr_path=self.log_dir / "err.log",
+                failure_detail="HTTP 429 RESOURCE_EXHAUSTED: quota exceeded",
+                data={"status": "ERROR", "error": "429 RESOURCE_EXHAUSTED"},
+            )
+
+        def close(self) -> None:
+            self.closed = True
+
+    class FakeRunner:
+        def run_phase(self, **kwargs):
+            raise AssertionError("unused")
+
+        def open_translation_session(self, *, workspace: Path, **kwargs):
+            return QuotaFailSession(workspace / "reports" / "harness")
+
+    config = OrchestratorConfig(
+        workspace_root=fix.wf.root,
+        start_at="translate",
+        stop_after="translate",
+        batch_size=5,
+        quota_auto_wait_5h=True,
+    )
+    gr = GraphRunner(fix.ops, FakeRunner(), config)
+    outcome = gr.run()
+
+    assert outcome.status in ("paused", "quota_wait_5h")
+    assert outcome.exit_code == 2
+    assert len(sessions) == 1
+    assert sessions[0].closed is True
+    # Chapter 2 attempt budget must NOT be consumed by the quota break!
+    assert gr.journal.get_attempts(config.run_id, "chapter_2") == 0

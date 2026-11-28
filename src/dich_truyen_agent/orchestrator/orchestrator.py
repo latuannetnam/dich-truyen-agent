@@ -1,26 +1,67 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import UTC, datetime
 import json
 import os
 from pathlib import Path
 import sqlite3
 import sys
+import threading
+import time
 from typing import Any
 
 from langgraph.checkpoint.sqlite import SqliteSaver
 
-from dich_truyen_agent.models import BookMetadata, ChapterCatalog, OperationStatus
+from dich_truyen_agent.models import (
+    BookMetadata,
+    BookState,
+    ChapterCatalog,
+    OperationStatus,
+    StageStatus,
+)
 from dich_truyen_agent.orchestrator.attempts import AttemptJournal
 from dich_truyen_agent.orchestrator.graph import GraphRunner
-from dich_truyen_agent.orchestrator.models import OrchestratorConfig, RunOutcome
+from dich_truyen_agent.orchestrator.models import (
+    OrchestratorConfig,
+    RunOutcome,
+    RunSummary,
+)
+from dich_truyen_agent.orchestrator.quota import (
+    UltraQuotaGuard,
+    _parse_iso_dt,
+    interruptible_wait,
+)
 from dich_truyen_agent.orchestrator.runners.agy import AgyRunner
 from dich_truyen_agent.orchestrator.runners.base import HarnessRunner
+from dich_truyen_agent.orchestrator.tracer import ActivityTracer
 from dich_truyen_agent.orchestrator.workspace_ops import WorkspaceOps
 from dich_truyen_agent.paths import find_project_root, workspace_paths
 from dich_truyen_agent.storage import load_yaml_model
 from dich_truyen_agent.styles import load_style, resolve_style_path
 from dich_truyen_agent.workspace import initialize_workspace
+
+
+def _open_checkpoint_conn(db_path: Path) -> sqlite3.Connection:
+    """Open SQLite checkpointer connection configured with WAL and busy timeout."""
+    conn = sqlite3.connect(str(db_path), check_same_thread=False)
+    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA busy_timeout=5000;")
+    return conn
+
+
+def _count_completed_translations(workspace_root: Path) -> int:
+    """Return number of chapters with COMPLETED translation status in state.yaml."""
+    state_file = workspace_root / "state.yaml"
+    if not state_file.is_file():
+        return 0
+    try:
+        state = load_yaml_model(state_file, BookState)
+        return sum(
+            1 for ch in state.chapters if ch.translation.status is StageStatus.COMPLETED
+        )
+    except Exception:
+        return 0
 
 
 def _lock_path(workspace_root: Path) -> Path:
@@ -103,9 +144,15 @@ class BookOrchestrator:
         self,
         runner: HarnessRunner | None = None,
         ops: WorkspaceOps | None = None,
+        quota_guard: UltraQuotaGuard | None = None,
+        sleep_fn: Callable[[float], None] = time.sleep,
+        cancel_event: threading.Event | None = None,
     ) -> None:
         self.runner = runner or AgyRunner()
         self.ops = ops or WorkspaceOps()
+        self.quota_guard = quota_guard
+        self.sleep_fn = sleep_fn
+        self.cancel_event = cancel_event
 
     def _manifest_path(self, workspace_root: Path) -> Path:
         return workspace_root / "reports" / "runs" / "manifest.json"
@@ -204,6 +251,13 @@ class BookOrchestrator:
                 exit_code=3,
             )
 
+        outcome = self._run_once_start(config)
+        if outcome.status == "quota_wait_5h":
+            return self._supervise_quota_wait(workspace_root, outcome)
+        return outcome
+
+    def _run_once_start(self, config: OrchestratorConfig) -> RunOutcome:
+        workspace_root = config.workspace_root
         ext_lock, legacy_lock = self._acquire_locks(workspace_root)
         if ext_lock is None:
             return RunOutcome(
@@ -349,9 +403,9 @@ class BookOrchestrator:
                         exit_code=3,
                     )
 
-        # Check manifest for previous paused run
+        # Check manifest for previous paused/waiting run
         manifest = self._load_manifest(workspace_root)
-        if manifest and manifest.get("status") == "paused":
+        if manifest and manifest.get("status") in ("paused", "quota_wait_5h"):
             old_run_id = manifest.get("current_run_id")
             if config.start_at == "auto":
                 # Plain new invocation reports pending resume
@@ -394,11 +448,14 @@ class BookOrchestrator:
         if config.start_at not in ("qa", "export") and hasattr(
             self.runner, "get_available_models"
         ):
-            models_to_check = []
-            if config.global_model:
-                models_to_check.append(config.global_model)
-            if config.translation_model:
-                models_to_check.append(config.translation_model)
+            models_to_check: list[str] = []
+            for candidate in (
+                config.global_model,
+                config.translation_model,
+                config.escalation_model,
+            ):
+                if candidate and candidate not in models_to_check:
+                    models_to_check.append(candidate)
             if models_to_check:
                 try:
                     avail = self.runner.get_available_models()
@@ -438,7 +495,7 @@ class BookOrchestrator:
 
         # SQLite checkpointer
         db_path = run_dir / "checkpoint.sqlite"
-        conn = sqlite3.connect(str(db_path), check_same_thread=False)
+        conn = _open_checkpoint_conn(db_path)
         saver = SqliteSaver(conn)
 
         journal = AttemptJournal(run_dir / "attempts.json")
@@ -448,6 +505,7 @@ class BookOrchestrator:
             config=config,
             checkpointer=saver,
             journal=journal,
+            quota_guard=self.quota_guard,
         )
 
         try:
@@ -488,6 +546,18 @@ class BookOrchestrator:
                 exit_code=3,
             )
 
+        outcome = self._run_once_resume(workspace_root, decision=decision)
+        if outcome.status == "quota_wait_5h":
+            return self._supervise_quota_wait(workspace_root, outcome)
+        return outcome
+
+    def _run_once_resume(
+        self,
+        workspace_root: Path,
+        *,
+        decision: str | bool | None = None,
+        pending_wait_event: dict[str, Any] | None = None,
+    ) -> RunOutcome:
         ext_lock, legacy_lock = self._acquire_locks(workspace_root)
         if ext_lock is None:
             return RunOutcome(
@@ -612,7 +682,7 @@ class BookOrchestrator:
                     exit_code=1,
                 )
 
-            conn = sqlite3.connect(str(db_path), check_same_thread=False)
+            conn = _open_checkpoint_conn(db_path)
             saver = SqliteSaver(conn)
 
             # Reconstruct config pinned from saved summary / run_policy
@@ -636,6 +706,9 @@ class BookOrchestrator:
                 "translation_model": policy.get(
                     "translation_model", summary.get("translation_model")
                 ),
+                "escalation_model": policy.get(
+                    "escalation_model", summary.get("escalation_model")
+                ),
                 "allow_harness_permission_bypass": policy.get(
                     "allow_harness_permission_bypass",
                     summary.get("allow_harness_permission_bypass", False),
@@ -650,6 +723,10 @@ class BookOrchestrator:
                 "export_timeout_seconds",
                 "max_repair_attempts",
                 "max_chapter_attempts",
+                "seed_chapters",
+                "quota_floor_5h",
+                "quota_floor_weekly",
+                "quota_auto_wait_5h",
             ):
                 val = policy.get(field_name)
                 if val is None:
@@ -659,6 +736,15 @@ class BookOrchestrator:
 
             config = OrchestratorConfig(**config_kwargs)
 
+            tracer: ActivityTracer | None = None
+            try:
+                loaded_summary = RunSummary.model_validate(summary)
+                tracer = ActivityTracer(run_dir, loaded_summary)
+                if pending_wait_event is not None:
+                    tracer.record_quota_wait(pending_wait_event)
+            except Exception:
+                tracer = None
+
             journal = AttemptJournal(run_dir / "attempts.json")
             graph_runner = GraphRunner(
                 ops=self.ops,
@@ -666,6 +752,8 @@ class BookOrchestrator:
                 config=config,
                 checkpointer=saver,
                 journal=journal,
+                tracer=tracer,
+                quota_guard=self.quota_guard,
             )
 
             thread_config = {"configurable": {"thread_id": run_id}}
@@ -746,6 +834,121 @@ class BookOrchestrator:
             return outcome
         finally:
             self._release_locks(ext_lock, legacy_lock)
+
+    def _finalize_quota_pause(
+        self,
+        workspace_root: Path,
+        outcome: RunOutcome,
+        *,
+        reason: str,
+        wait_event: dict[str, Any] | None = None,
+    ) -> RunOutcome:
+        ext_lock, legacy_lock = self._acquire_locks(workspace_root)
+        try:
+            run_dir = workspace_root / "reports" / "runs" / outcome.run_id
+            summary_file = run_dir / "run_summary.json"
+            if summary_file.is_file():
+                try:
+                    loaded = RunSummary.model_validate_json(
+                        summary_file.read_text(encoding="utf-8")
+                    )
+                    tracer = ActivityTracer(run_dir, loaded)
+                    if wait_event is not None:
+                        tracer.record_quota_wait(wait_event)
+                    tracer.update_status(
+                        "paused",
+                        error_code="quota_5h_floor",
+                        error_message=reason,
+                    )
+                except Exception:
+                    pass
+            manifest = self._load_manifest(workspace_root)
+            if manifest and manifest.get("current_run_id") == outcome.run_id:
+                manifest["status"] = "paused"
+                manifest["updated_at"] = datetime.now(UTC).isoformat()
+                self._save_manifest(workspace_root, manifest)
+        finally:
+            self._release_locks(ext_lock, legacy_lock)
+
+        return RunOutcome(
+            status="paused",
+            run_id=outcome.run_id,
+            selected_span=outcome.selected_span,
+            current_phase=outcome.current_phase,
+            error_code="quota_5h_floor",
+            error_message=reason,
+            exit_code=2,
+            next_command=f"orchestrate --workspace {workspace_root} --resume",
+            data=dict(outcome.data or {}),
+        )
+
+    def _supervise_quota_wait(
+        self, workspace_root: Path, outcome: RunOutcome
+    ) -> RunOutcome:
+        """Outer-loop 5h quota sleep executed strictly after closing SQLite and WorkspaceLock."""
+        wait_cycles = 0
+        max_wait_cycles = 2
+
+        while outcome.status == "quota_wait_5h":
+            if wait_cycles >= max_wait_cycles:
+                return self._finalize_quota_pause(
+                    workspace_root,
+                    outcome,
+                    reason=(
+                        f"5h quota remained at or below floor after {max_wait_cycles} "
+                        "consecutive wait cycles; resume with --resume"
+                    ),
+                )
+
+            reset_iso = outcome.data.get("quota_reset_at") if outcome.data else None
+            reset_dt = _parse_iso_dt(reset_iso)
+            raw_delta = (
+                int((reset_dt - datetime.now(UTC)).total_seconds()) + 30
+                if reset_dt
+                else 300
+            )
+            wait_seconds = max(30, min(18_600, raw_delta))
+
+            wait_started_at = datetime.now(UTC)
+            completed_wait = interruptible_wait(
+                wait_seconds,
+                cancel_event=self.cancel_event,
+                sleep_fn=self.sleep_fn,
+            )
+            wait_ended_at = datetime.now(UTC)
+
+            wait_event = {
+                "cycle": wait_cycles + 1,
+                "started_at": wait_started_at.isoformat(),
+                "ended_at": wait_ended_at.isoformat(),
+                "wait_seconds": wait_seconds,
+                "actual_seconds": round(
+                    max(0.0, (wait_ended_at - wait_started_at).total_seconds()), 3
+                ),
+                "reset_at": reset_iso,
+                "interrupted": not completed_wait,
+                "reason": outcome.error_message,
+            }
+
+            if not completed_wait:
+                return self._finalize_quota_pause(
+                    workspace_root,
+                    outcome,
+                    reason="5h quota wait interrupted; resume with --resume",
+                    wait_event=wait_event,
+                )
+
+            prev_completed = _count_completed_translations(workspace_root)
+            outcome = self._run_once_resume(
+                workspace_root, pending_wait_event=wait_event
+            )
+            curr_completed = _count_completed_translations(workspace_root)
+            if curr_completed > prev_completed:
+                wait_cycles = 0
+            else:
+                wait_cycles += 1
+
+        return outcome
 
     def prune_terminal_runs(
         self, workspace_root: Path, max_age_days: int = 30

@@ -19,18 +19,25 @@ class BookOrchestratorState(TypedDict):
     phase: str
     batch_index: int
     current_chapter_id: int | None
-    chapter_attempt: int  # display snapshot only; authoritative attempts live in AttemptJournal
+    chapter_attempt: (
+        int  # display snapshot only; authoritative attempts live in AttemptJournal
+    )
     profile_repair_attempts: int
     pending_approval: str | None  # crawl or qa
     approval_report_hash: str | None
     approval_evidence_hashes: dict[str, str] | None
-    status: str  # running, paused, blocked, completed, error, superseded
+    status: str  # running, paused, quota_wait_5h, blocked, completed, error, superseded
     error_code: str | None
     error_message: str | None
+    quota_reset_at: str | None
+    quota_pause_reason: str | None
+    quota_wait_cycles: int
     run_dir: str
 
 
-def create_initial_state(config: OrchestratorConfig, run_dir: Path) -> BookOrchestratorState:
+def create_initial_state(
+    config: OrchestratorConfig, run_dir: Path
+) -> BookOrchestratorState:
     """Instantiate initial graph state from configuration."""
     return BookOrchestratorState(
         run_id=config.run_id,
@@ -48,5 +55,8 @@ def create_initial_state(config: OrchestratorConfig, run_dir: Path) -> BookOrche
         status="running",
         error_code=None,
         error_message=None,
+        quota_reset_at=None,
+        quota_pause_reason=None,
+        quota_wait_cycles=0,
         run_dir=str(run_dir.resolve()),
     )

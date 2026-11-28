@@ -222,6 +222,29 @@ def build_parser() -> argparse.ArgumentParser:
     )
     orch.add_argument("--agy-model", type=str, default=None)
     orch.add_argument("--agy-translation-model", type=str, default=None)
+    orch.add_argument(
+        "--agy-escalation-model",
+        "--escalation-model",
+        dest="agy_escalation_model",
+        type=str,
+        default=None,
+    )
+    orch.add_argument("--seed-chapters", type=int, default=None)
+    orch.add_argument("--quota-floor-5h", type=float, default=None)
+    orch.add_argument("--quota-floor-weekly", type=float, default=None)
+    orch.add_argument(
+        "--no-quota-wait",
+        "--no-quota-auto-wait-5h",
+        dest="no_quota_wait",
+        action="store_true",
+        default=False,
+    )
+    orch.add_argument(
+        "--quota-auto-wait-5h",
+        dest="quota_auto_wait_5h_explicit",
+        action="store_true",
+        default=False,
+    )
     add_json_flag(orch)
 
     return parser
@@ -425,6 +448,12 @@ def run_command(args: argparse.Namespace) -> OperationResult:
         from dich_truyen_agent.workspace import promote_chapter_translation
 
         try:
+            snapshot_interval = TranslationSettings(
+                _env_file=PROJECT_ROOT / ".env"
+            ).glossary_snapshot_interval
+        except Exception:
+            snapshot_interval = 50
+        try:
             result = promote_chapter_translation(
                 args.workspace,
                 args.chapter_id,
@@ -432,6 +461,7 @@ def run_command(args: argparse.Namespace) -> OperationResult:
                 attempt=getattr(args, "attempt", None),
                 staged_txt_path=getattr(args, "staged_txt_path", None),
                 staged_yaml_path=getattr(args, "staged_yaml_path", None),
+                snapshot_interval=snapshot_interval,
             )
         except Exception as e:
             result = OperationResult(
@@ -620,15 +650,23 @@ def _print_paused_approval_summary(workspace_root: Path, outcome: RunOutcome) ->
                         for w in rep.warnings[:5]:
                             print(f"  - {w}")
                 elif outcome.pending_approval == "qa_approval":
-                    from dich_truyen_agent.qa.models import QAReport
+                    from dich_truyen_agent.models import QAReport
 
                     qrep = load_yaml_model(report_file, QAReport)
-                    print(f"Total chapters: {qrep.total_chapters}")
-                    print(f"Anomalies: {qrep.total_anomalies}")
-                    if qrep.warnings:
-                        print(f"Warnings ({len(qrep.warnings)}):")
-                        for w in qrep.warnings[:5]:
-                            print(f"  - {w}")
+                    print(
+                        f"Total chapters: {qrep.summary.get('total_chapters', 'unknown')}"
+                    )
+                    print(
+                        f"Findings: {qrep.summary.get('findings_count', len(qrep.findings))} "
+                        f"(Errors: {qrep.summary.get('error_count', 0)}, "
+                        f"Warnings: {qrep.summary.get('warning_count', 0)})"
+                    )
+                    if qrep.findings:
+                        print(f"Findings ({len(qrep.findings)}):")
+                        for f in qrep.findings[:5]:
+                            print(
+                                f"  - Ch.{f.chapter_id} [{f.severity}/{f.finding_type.value}]: {f.message}"
+                            )
             except Exception:
                 pass
 
@@ -648,6 +686,8 @@ def _print_orchestrate_outcome(
         print(f"error_code: {outcome.error_code}")
     if outcome.error_message:
         print(f"error_message: {outcome.error_message}")
+    if outcome.data and outcome.data.get("quota_reset_at"):
+        print(f"quota_reset_at: {outcome.data['quota_reset_at']}")
     if outcome.next_command:
         print(f"next_command: {outcome.next_command}")
     ws_str = workspace_root or (
@@ -761,6 +801,18 @@ def run_orchestrate(args: argparse.Namespace) -> Any:
             explicit_overrides.append("--agy-model")
         if args.agy_translation_model is not None:
             explicit_overrides.append("--agy-translation-model")
+        if getattr(args, "agy_escalation_model", None) is not None:
+            explicit_overrides.append("--agy-escalation-model")
+        if getattr(args, "seed_chapters", None) is not None:
+            explicit_overrides.append("--seed-chapters")
+        if getattr(args, "quota_floor_5h", None) is not None:
+            explicit_overrides.append("--quota-floor-5h")
+        if getattr(args, "quota_floor_weekly", None) is not None:
+            explicit_overrides.append("--quota-floor-weekly")
+        if getattr(args, "no_quota_wait", False):
+            explicit_overrides.append("--no-quota-wait")
+        if getattr(args, "quota_auto_wait_5h_explicit", False):
+            explicit_overrides.append("--quota-auto-wait-5h")
 
         if explicit_overrides:
             return RunOutcome(
@@ -983,6 +1035,19 @@ def run_orchestrate(args: argparse.Namespace) -> Any:
                 except Exception:
                     pass
 
+        if getattr(args, "no_quota_wait", False) and getattr(
+            args, "quota_auto_wait_5h_explicit", False
+        ):
+            return RunOutcome(
+                status="blocked",
+                run_id="none",
+                selected_span=(start_at, stop_after),
+                current_phase="cli_validation",
+                error_code="invalid_arguments",
+                error_message="Cannot combine --no-quota-wait and --quota-auto-wait-5h",
+                exit_code=3,
+            )
+
         effective_batch_size = OrchestratorConfig.resolve_batch_size(
             explicit_batch_size=batch_size_arg,
             env_file=PROJECT_ROOT / ".env",
@@ -994,6 +1059,44 @@ def run_orchestrate(args: argparse.Namespace) -> Any:
                 env_file=PROJECT_ROOT / ".env",
             )
         )
+        effective_escalation_model = OrchestratorConfig.resolve_escalation_model(
+            explicit_escalation=getattr(args, "agy_escalation_model", None),
+            env_file=PROJECT_ROOT / ".env",
+        )
+        try:
+            effective_seed_chapters = OrchestratorConfig.resolve_seed_chapters(
+                explicit_seed_chapters=getattr(args, "seed_chapters", None),
+                env_file=PROJECT_ROOT / ".env",
+            )
+            explicit_auto_wait: bool | None = (
+                False
+                if getattr(args, "no_quota_wait", False)
+                else (
+                    True
+                    if getattr(args, "quota_auto_wait_5h_explicit", False)
+                    else None
+                )
+            )
+            (
+                effective_floor_5h,
+                effective_floor_weekly,
+                effective_auto_wait_5h,
+            ) = OrchestratorConfig.resolve_quota_settings(
+                explicit_floor_5h=getattr(args, "quota_floor_5h", None),
+                explicit_floor_weekly=getattr(args, "quota_floor_weekly", None),
+                explicit_auto_wait_5h=explicit_auto_wait,
+                env_file=PROJECT_ROOT / ".env",
+            )
+        except Exception as e:
+            return RunOutcome(
+                status="blocked",
+                run_id="none",
+                selected_span=(start_at, stop_after),
+                current_phase="cli_validation",
+                error_code="config_validation_error",
+                error_message=str(e),
+                exit_code=3,
+            )
 
         try:
             config = OrchestratorConfig(
@@ -1022,6 +1125,11 @@ def run_orchestrate(args: argparse.Namespace) -> Any:
                 ),
                 global_model=effective_global_model,
                 translation_model=effective_translation_model,
+                escalation_model=effective_escalation_model,
+                seed_chapters=effective_seed_chapters,
+                quota_floor_5h=effective_floor_5h,
+                quota_floor_weekly=effective_floor_weekly,
+                quota_auto_wait_5h=effective_auto_wait_5h,
             )
         except Exception as e:
             return RunOutcome(
