@@ -1,0 +1,314 @@
+from __future__ import annotations
+
+from datetime import UTC, datetime
+
+from dich_truyen_agent.orchestrator import session_budget as sb
+from dich_truyen_agent.orchestrator.quota import QuotaBucketStatus, QuotaSnapshot
+from dich_truyen_agent.orchestrator.session_budget import (
+    BASE_SESSION_FIXED_TOKENS,
+    CJK_TOKEN_WEIGHT,
+    FIXED_TURN_FRAMING_TOKENS,
+    MAX_UNPROBED_WALL_SECONDS,
+    TARGET_SESSION_CONTEXT_TOKENS,
+    TIGHT_QUOTA_HEADROOM,
+    AdaptiveSessionController,
+    compute_base_session_overhead,
+    count_cjk_chars,
+    estimate_chapter_cost,
+    should_probe_quota_mid_session,
+)
+
+
+def test_estimate_chapter_cost_and_overhead_scale_with_text_and_framing() -> None:
+    assert count_cjk_chars("Chương 1: 李天命 hello 卫婧") == 5
+    assert count_cjk_chars("") == 0
+    assert compute_base_session_overhead(0) == BASE_SESSION_FIXED_TOKENS
+    assert compute_base_session_overhead(-100) == BASE_SESSION_FIXED_TOKENS
+    assert compute_base_session_overhead(3000) == BASE_SESSION_FIXED_TOKENS + 1000
+    assert estimate_chapter_cost(0) == FIXED_TURN_FRAMING_TOKENS
+    assert estimate_chapter_cost(-50) == FIXED_TURN_FRAMING_TOKENS
+    assert estimate_chapter_cost(1000) == FIXED_TURN_FRAMING_TOKENS + int(
+        1000 * CJK_TOKEN_WEIGHT
+    )
+
+
+def test_adaptive_controller_handles_tiny_chapters_and_mega_chapters() -> None:
+    ctrl = AdaptiveSessionController(target_budget=TARGET_SESSION_CONTEXT_TOKENS)
+    ctrl.reset(glossary_chars=6000)  # 16,000 base tokens
+
+    # Tiny 50-CJK author notes still pay 2,200 + 140 = 2,340 framing tokens per chapter
+    assert not ctrl.should_rotate_before_next(50)
+    ctrl.record_turn(50)
+    assert ctrl.session_turns == 1
+
+    # Single mega-chapter > budget runs cleanly as Turn 1 (never rotates when turns == 0)
+    mega = AdaptiveSessionController(target_budget=TARGET_SESSION_CONTEXT_TOKENS)
+    mega.reset(glossary_chars=0)
+    assert not mega.should_rotate_before_next(50_000)
+    mega.record_turn(50_000)
+    assert mega.session_turns == 1
+    assert mega.should_rotate_before_next(2_000) is True
+
+
+def test_adaptive_controller_uses_per_turn_telemetry_without_permanent_spike() -> None:
+    ctrl = AdaptiveSessionController(target_budget=120_000)
+    ctrl.reset(glossary_chars=0)
+
+    # Turn 1: high-step turn spikes cache_read temporarily; next normal turn recalculates cleanly
+    ctrl.record_turn(
+        3_000,
+        usage={"input_tokens": 30_000, "cache_read_tokens": 240_000},
+        step_count=13,
+    )
+    # rounds = max(2, round(13/3)) = 4 -> depth = 270_000 // 4 = 67_500
+    assert ctrl.effective_context_tokens == 67_500
+
+    # Turn 2 returns to normal step_count=9 (rounds=3) and lower depth=42_000
+    # est_cumulative = 14_000 + 2 * (2_200 + 8_400) = 35_200 -> drops back cleanly
+    ctrl.record_turn(
+        3_000,
+        usage={"input_tokens": 15_000, "cache_read_tokens": 111_000},
+        step_count=9,
+    )
+    assert ctrl.effective_context_tokens == 42_000
+
+
+def test_adaptive_controller_step_count_and_usage_edge_cases() -> None:
+    ctrl = AdaptiveSessionController(target_budget=120_000)
+    ctrl.reset(glossary_chars=0)
+
+    # step_count=None and step_count=0 default to (9 / 3) = 3 rounds
+    ctrl.record_turn(
+        1_000,
+        usage={"input_tokens": 9_000, "cache_read_tokens": 60_000},
+        step_count=None,
+    )
+    assert ctrl.effective_context_tokens == 23_000
+
+    ctrl.reset(glossary_chars=0)
+    ctrl.record_turn(
+        1_000,
+        usage={"input_tokens": 9_000, "cache_read_tokens": 60_000},
+        step_count=0,
+    )
+    assert ctrl.effective_context_tokens == 23_000
+
+    # step_count=1 clamps rounds to minimum 2
+    ctrl.reset(glossary_chars=0)
+    ctrl.record_turn(
+        1_000,
+        usage={"input_tokens": 10_000, "cache_read_tokens": 50_000},
+        step_count=1,
+    )
+    assert ctrl.effective_context_tokens == 30_000
+
+    # cache_read_tokens=None or <= 0 does not corrupt depth calculation
+    ctrl.reset(glossary_chars=0)
+    ctrl.record_turn(
+        1_000,
+        usage={"input_tokens": 60_000, "cache_read_tokens": None},
+        step_count=9,
+    )
+    assert ctrl.effective_context_tokens == 20_000
+
+    ctrl.reset(glossary_chars=0)
+    ctrl.record_turn(
+        1_000,
+        usage={"input_tokens": 60_000, "cache_read_tokens": -5_000},
+        step_count=9,
+    )
+    assert ctrl.effective_context_tokens == 20_000
+
+    # Zero / empty usage falls back cleanly to est_cumulative
+    ctrl.reset(glossary_chars=0)
+    ctrl.record_turn(
+        1_000,
+        usage={"input_tokens": 0, "cache_read_tokens": 0},
+        step_count=9,
+    )
+    assert (
+        ctrl.effective_context_tokens
+        == BASE_SESSION_FIXED_TOKENS + estimate_chapter_cost(1_000)
+    )
+
+
+def test_adaptive_controller_reset_and_adjust_base_glossary() -> None:
+    ctrl = AdaptiveSessionController(target_budget=120_000)
+    ctrl.adjust_base_glossary(3_000)
+    assert ctrl.est_cumulative_tokens == BASE_SESSION_FIXED_TOKENS + 1_000
+    assert ctrl.effective_context_tokens == BASE_SESSION_FIXED_TOKENS + 1_000
+
+    ctrl.record_turn(
+        2_000, usage={"input_tokens": 10_000, "cache_read_tokens": 80_000}, step_count=9
+    )
+    assert ctrl.session_turns == 1
+
+    # adjust_base_glossary is ignored once turns > 0
+    prev_est = ctrl.est_cumulative_tokens
+    ctrl.adjust_base_glossary(9_000)
+    assert ctrl.est_cumulative_tokens == prev_est
+
+    # reset() clears all per-session state cleanly
+    ctrl.reset()
+    assert ctrl.session_turns == 0
+    assert ctrl.est_cumulative_tokens == BASE_SESSION_FIXED_TOKENS
+    assert ctrl.effective_context_tokens == BASE_SESSION_FIXED_TOKENS
+
+
+def test_adaptive_controller_reads_patched_default_budget() -> None:
+    orig_target = sb.TARGET_SESSION_CONTEXT_TOKENS
+    sb.TARGET_SESSION_CONTEXT_TOKENS = 40_000
+    try:
+        ctrl = AdaptiveSessionController()
+        assert ctrl.target_budget == 40_000
+        ctrl.reset(glossary_chars=0)
+        ctrl.record_turn(6_000)  # 14_000 + 2_200 + 16_800 = 33_000
+        assert ctrl.should_rotate_before_next(6_000) is True
+    finally:
+        sb.TARGET_SESSION_CONTEXT_TOKENS = orig_target
+
+
+def test_adaptive_controller_explicit_batch_size_and_window_planning() -> None:
+    ctrl = AdaptiveSessionController(target_budget=120_000)
+    ctrl.reset()
+    assert not ctrl.should_rotate_before_next(3_000, explicit_batch_size=2)
+    ctrl.record_turn(3_000)
+    assert not ctrl.should_rotate_before_next(3_000, explicit_batch_size=2)
+    ctrl.record_turn(3_000)
+    assert ctrl.should_rotate_before_next(3_000, explicit_batch_size=2) is True
+
+    # Empty upcoming list returns []
+    assert ctrl.plan_session_window([]) == []
+
+    # Single mega-chapter exceeding budget always allows Turn 1 -> window of 1
+    assert ctrl.plan_session_window([(99, 50_000), (100, 1_000)], glossary_chars=0) == [
+        99
+    ]
+
+    # Plan lookahead window on ~13,600-CJK mega chapters -> 2 chapters fit cleanly inside 120k
+    mega_window = ctrl.plan_session_window(
+        [(10, 13_600), (11, 13_600), (12, 13_600)],
+        glossary_chars=6_000,
+    )
+    assert mega_window == [10, 11]
+
+    # Plan lookahead window with explicit fixed cap
+    capped = ctrl.plan_session_window(
+        [(1, 2_000), (2, 2_000), (3, 2_000), (4, 2_000)],
+        explicit_batch_size=2,
+    )
+    assert capped == [1, 2]
+
+
+def test_mid_session_quota_probe_triggers() -> None:
+    now = datetime.now(UTC)
+
+    # snapshot=None or raw_available=False only trigger when wall time expires
+    assert (
+        should_probe_quota_mid_session(
+            None,
+            last_probe_mono=100.0,
+            now_mono=100.0 + MAX_UNPROBED_WALL_SECONDS - 1.0,
+            floor_5h=0.10,
+            floor_weekly=0.10,
+        )
+        is False
+    )
+    assert (
+        should_probe_quota_mid_session(
+            None,
+            last_probe_mono=100.0,
+            now_mono=100.0 + MAX_UNPROBED_WALL_SECONDS,
+            floor_5h=0.10,
+            floor_weekly=0.10,
+        )
+        is True
+    )
+    unavailable = QuotaSnapshot(captured_at=now, raw_available=False)
+    assert (
+        should_probe_quota_mid_session(
+            unavailable,
+            last_probe_mono=100.0,
+            now_mono=110.0,
+            floor_5h=0.10,
+            floor_weekly=0.10,
+        )
+        is False
+    )
+
+    comfortable = QuotaSnapshot(
+        captured_at=now,
+        five_hour=QuotaBucketStatus(
+            bucket_id="gemini-5h", window="5h", remaining_fraction=0.50
+        ),
+        weekly=QuotaBucketStatus(
+            bucket_id="gemini-weekly", window="weekly", remaining_fraction=0.50
+        ),
+        raw_available=True,
+    )
+    assert (
+        should_probe_quota_mid_session(
+            comfortable,
+            last_probe_mono=100.0,
+            now_mono=100.0 + MAX_UNPROBED_WALL_SECONDS - 10.0,
+            floor_5h=0.10,
+            floor_weekly=0.10,
+        )
+        is False
+    )
+    assert (
+        should_probe_quota_mid_session(
+            comfortable,
+            last_probe_mono=100.0,
+            now_mono=100.0 + MAX_UNPROBED_WALL_SECONDS,
+            floor_5h=0.10,
+            floor_weekly=0.10,
+        )
+        is True
+    )
+
+    tight_5h = QuotaSnapshot(
+        captured_at=now,
+        five_hour=QuotaBucketStatus(
+            bucket_id="gemini-5h",
+            window="5h",
+            remaining_fraction=0.10 + TIGHT_QUOTA_HEADROOM - 0.01,
+        ),
+        weekly=QuotaBucketStatus(
+            bucket_id="gemini-weekly", window="weekly", remaining_fraction=0.50
+        ),
+        raw_available=True,
+    )
+    assert (
+        should_probe_quota_mid_session(
+            tight_5h,
+            last_probe_mono=100.0,
+            now_mono=110.0,
+            floor_5h=0.10,
+            floor_weekly=0.10,
+        )
+        is True
+    )
+
+    tight_weekly = QuotaSnapshot(
+        captured_at=now,
+        five_hour=QuotaBucketStatus(
+            bucket_id="gemini-5h", window="5h", remaining_fraction=0.80
+        ),
+        weekly=QuotaBucketStatus(
+            bucket_id="gemini-weekly",
+            window="weekly",
+            remaining_fraction=0.10 + TIGHT_QUOTA_HEADROOM - 0.01,
+        ),
+        raw_available=True,
+    )
+    assert (
+        should_probe_quota_mid_session(
+            tight_weekly,
+            last_probe_mono=100.0,
+            now_mono=110.0,
+            floor_5h=0.10,
+            floor_weekly=0.10,
+        )
+        is True
+    )
