@@ -47,12 +47,24 @@ def resolve_model_for_phase(
     *,
     global_model: str | None,
     translation_model: str | None,
+    escalation_model: str | None = None,
+    chapter_id: int | None = None,
+    attempt: int = 1,
+    seed_chapters: int = 3,
 ) -> str | None:
-    """Resolve the effective model slug for a given orchestrator phase.
-
-    Global model applies to metadata, profile repair, and translation.
-    Translation override changes chapter translation only.
-    """
+    """Resolve the effective model slug for a given orchestrator phase."""
+    if phase == "profile_repair":
+        return global_model
+    if phase in ("metadata", "metadata_translation"):
+        if escalation_model is not None:
+            return escalation_model
+        return global_model if global_model is not None else translation_model
     if phase in ("translate", "chapter_translation"):
+        is_retry = attempt >= 2
+        is_seed = (
+            chapter_id is not None and seed_chapters > 0 and chapter_id <= seed_chapters
+        )
+        if (is_retry or is_seed) and escalation_model is not None:
+            return escalation_model
         return translation_model if translation_model is not None else global_model
     return global_model

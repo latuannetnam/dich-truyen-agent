@@ -13,6 +13,28 @@ VALID_START_AT = ("auto", "crawl", "translate", "qa", "export")
 VALID_STOP_AFTER = ("crawl", "translate", "qa", "export")
 
 
+def _read_env_value(key: str, env_file: Path | None = None) -> str | None:
+    """Read an environment setting with OS env taking precedence over a .env file."""
+    env_val = os.environ.get(key)
+    if env_val is not None and env_val.strip():
+        return env_val.strip()
+
+    if env_file and env_file.is_file():
+        prefix = f"{key}="
+        try:
+            for line in env_file.read_text(encoding="utf-8").splitlines():
+                stripped = line.strip()
+                if not stripped or stripped.startswith("#"):
+                    continue
+                if stripped.startswith(prefix):
+                    val = stripped.split("=", 1)[1].strip().strip('"').strip("'")
+                    if val:
+                        return val
+        except Exception:
+            pass
+    return None
+
+
 class OrchestratorConfig(BaseModel):
     """Configuration for an orchestrator run, validating CLI arguments, env vars, and defaults."""
 
@@ -40,6 +62,11 @@ class OrchestratorConfig(BaseModel):
     allow_harness_permission_bypass: bool = False
     global_model: str | None = None
     translation_model: str | None = None
+    escalation_model: str | None = None
+    seed_chapters: int = Field(default=3, ge=0)
+    quota_floor_5h: float = Field(default=0.10, ge=0.0, lt=1.0)
+    quota_floor_weekly: float = Field(default=0.10, ge=0.0, lt=1.0)
+    quota_auto_wait_5h: bool = True
     effective_model: str = "unknown"
 
     @field_validator("run_id")
@@ -137,41 +164,88 @@ class OrchestratorConfig(BaseModel):
         """Resolve (global_model, translation_model) with cascade precedence:
         CLI explicit -> OS environment variable -> .env file -> fallback defaults.
         """
-        resolved_global = "gemini-3.8-flash-high"
-        resolved_translation = "gemini-3.8-flash-medium"
-
-        if env_file and env_file.is_file():
-            try:
-                for line in env_file.read_text(encoding="utf-8").splitlines():
-                    line = line.strip()
-                    if line.startswith("#") or not line:
-                        continue
-                    if line.startswith("DICH_TRUYEN_GLOBAL_MODEL="):
-                        val = line.split("=", 1)[1].strip().strip('"').strip("'")
-                        if val:
-                            resolved_global = val
-                    elif line.startswith("DICH_TRUYEN_TRANSLATION_MODEL="):
-                        val = line.split("=", 1)[1].strip().strip('"').strip("'")
-                        if val:
-                            resolved_translation = val
-            except Exception:
-                pass
-
-        env_g = os.environ.get("DICH_TRUYEN_GLOBAL_MODEL")
-        if env_g and env_g.strip():
-            resolved_global = env_g.strip()
-
-        env_t = os.environ.get("DICH_TRUYEN_TRANSLATION_MODEL")
-        if env_t and env_t.strip():
-            resolved_translation = env_t.strip()
-
-        if explicit_global is not None and explicit_global.strip():
-            resolved_global = explicit_global.strip()
-
-        if explicit_translation is not None and explicit_translation.strip():
-            resolved_translation = explicit_translation.strip()
-
+        resolved_global = (
+            explicit_global.strip()
+            if explicit_global is not None and explicit_global.strip()
+            else _read_env_value("DICH_TRUYEN_GLOBAL_MODEL", env_file)
+            or "gemini-4-neon-high"
+        )
+        resolved_translation = (
+            explicit_translation.strip()
+            if explicit_translation is not None and explicit_translation.strip()
+            else _read_env_value("DICH_TRUYEN_TRANSLATION_MODEL", env_file)
+            or "gemini-4-hydrogen-low"
+        )
         return resolved_global, resolved_translation
+
+    @classmethod
+    def resolve_escalation_model(
+        cls,
+        explicit_escalation: str | None = None,
+        env_file: Path | None = None,
+    ) -> str:
+        """Resolve escalation/seed model with CLI -> env -> .env -> default precedence."""
+        if explicit_escalation is not None and explicit_escalation.strip():
+            return explicit_escalation.strip()
+        val = _read_env_value("DICH_TRUYEN_SEED_MODEL", env_file)
+        return val if val else "gemini-4-neon-medium"
+
+    @classmethod
+    def resolve_seed_chapters(
+        cls,
+        explicit_seed_chapters: int | None = None,
+        env_file: Path | None = None,
+    ) -> int:
+        """Resolve number of leading chapters routed to the escalation model."""
+        if explicit_seed_chapters is not None:
+            if explicit_seed_chapters < 0:
+                raise ValueError(
+                    f"seed_chapters must be >= 0: {explicit_seed_chapters}"
+                )
+            return explicit_seed_chapters
+        val = _read_env_value("DICH_TRUYEN_SEED_CHAPTERS", env_file)
+        if val is not None:
+            parsed = int(val)
+            if parsed < 0:
+                raise ValueError(f"DICH_TRUYEN_SEED_CHAPTERS must be >= 0: {parsed}")
+            return parsed
+        return 3
+
+    @classmethod
+    def resolve_quota_settings(
+        cls,
+        *,
+        explicit_floor_5h: float | None = None,
+        explicit_floor_weekly: float | None = None,
+        explicit_auto_wait_5h: bool | None = None,
+        env_file: Path | None = None,
+    ) -> tuple[float, float, bool]:
+        """Resolve (quota_floor_5h, quota_floor_weekly, quota_auto_wait_5h)."""
+
+        def _parse_float(key: str, default: float) -> float:
+            raw = _read_env_value(key, env_file)
+            return float(raw) if raw is not None else default
+
+        f5h = (
+            explicit_floor_5h
+            if explicit_floor_5h is not None
+            else _parse_float("DICH_TRUYEN_QUOTA_FLOOR_5H", 0.10)
+        )
+        fwk = (
+            explicit_floor_weekly
+            if explicit_floor_weekly is not None
+            else _parse_float("DICH_TRUYEN_QUOTA_FLOOR_WEEKLY", 0.10)
+        )
+        if explicit_auto_wait_5h is not None:
+            wait = explicit_auto_wait_5h
+        else:
+            raw_w = _read_env_value("DICH_TRUYEN_QUOTA_AUTO_WAIT_5H", env_file)
+            wait = (
+                raw_w.strip().lower() not in {"0", "false", "no", "off"}
+                if raw_w is not None
+                else True
+            )
+        return f5h, fwk, wait
 
 
 class RunPolicy(BaseModel):
@@ -191,6 +265,11 @@ class RunPolicy(BaseModel):
     max_chapter_attempts: int = 3
     global_model: str | None = None
     translation_model: str | None = None
+    escalation_model: str | None = None
+    seed_chapters: int = 3
+    quota_floor_5h: float = 0.10
+    quota_floor_weekly: float = 0.10
+    quota_auto_wait_5h: bool = True
     allow_harness_permission_bypass: bool = False
 
     @classmethod
@@ -210,6 +289,11 @@ class RunPolicy(BaseModel):
             max_chapter_attempts=config.max_chapter_attempts,
             global_model=config.global_model,
             translation_model=config.translation_model,
+            escalation_model=config.escalation_model,
+            seed_chapters=config.seed_chapters,
+            quota_floor_5h=config.quota_floor_5h,
+            quota_floor_weekly=config.quota_floor_weekly,
+            quota_auto_wait_5h=config.quota_auto_wait_5h,
             allow_harness_permission_bypass=config.allow_harness_permission_bypass,
         )
 
@@ -242,6 +326,10 @@ class RunSummary(BaseModel):
     error_message: str | None = None
     invocations: list[dict[str, Any]] = Field(default_factory=list)
     report_paths: list[str] = Field(default_factory=list)
+    total_usage: dict[str, int] = Field(default_factory=dict)
+    cache_hit_ratio: float = 0.0
+    quota_snapshots: list[dict[str, Any]] = Field(default_factory=list)
+    quota_wait_events: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class RunOutcome(BaseModel):

@@ -10,6 +10,8 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from dich_truyen_agent import __version__
+
 
 class PersistedModel(BaseModel):
     model_config = ConfigDict(
@@ -149,7 +151,7 @@ class CrawlSettings(BaseSettings):
     max_attempts: int = Field(default=3, gt=0)
     backoff_seconds: float = Field(default=1.0, ge=0)
     timeout_seconds: float = Field(default=30.0, gt=0)
-    user_agent: str = "dich-truyen-agent/0.1"
+    user_agent: str = f"dich-truyen-agent/{__version__}"
 
 
 class TranslationSettings(BaseSettings):
@@ -159,6 +161,7 @@ class TranslationSettings(BaseSettings):
     )
 
     batch_size: int = Field(default=5, ge=1)
+    glossary_snapshot_interval: int = Field(default=50, ge=0)
 
 
 class CrawlIndexProfile(PersistedModel):

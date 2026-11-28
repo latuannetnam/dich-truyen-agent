@@ -10,8 +10,8 @@ def test_resolve_models_defaults(monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     non_existent_env = tmp_path / "non_existent.env"
 
     g_model, t_model = OrchestratorConfig.resolve_models(env_file=non_existent_env)
-    assert g_model == "gemini-3.8-flash-high"
-    assert t_model == "gemini-3.8-flash-medium"
+    assert g_model == "gemini-4-neon-high"
+    assert t_model == "gemini-4-hydrogen-low"
 
 
 def test_resolve_models_from_env_file(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
@@ -71,8 +71,8 @@ def test_resolve_models_cli_overrides_all(
 
 
 def test_resolve_model_for_phase_routing():
-    g = "gemini-3.8-flash-high"
-    t = "gemini-3.8-flash-medium"
+    g = "gemini-4-neon-high"
+    t = "gemini-4-hydrogen-low"
 
     assert (
         resolve_model_for_phase(
@@ -95,4 +95,138 @@ def test_resolve_model_for_phase_routing():
     )
     assert (
         resolve_model_for_phase("init_book", global_model=g, translation_model=t) == g
+    )
+
+
+def test_resolve_escalation_seed_and_quota_settings(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    for var in (
+        "DICH_TRUYEN_SEED_MODEL",
+        "DICH_TRUYEN_SEED_CHAPTERS",
+        "DICH_TRUYEN_QUOTA_FLOOR_5H",
+        "DICH_TRUYEN_QUOTA_FLOOR_WEEKLY",
+        "DICH_TRUYEN_QUOTA_AUTO_WAIT_5H",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "DICH_TRUYEN_SEED_MODEL=gemini-4-neon-high\n"
+        "DICH_TRUYEN_SEED_CHAPTERS=2\n"
+        "DICH_TRUYEN_QUOTA_FLOOR_5H=0.15\n"
+        "DICH_TRUYEN_QUOTA_FLOOR_WEEKLY=0.05\n"
+        "DICH_TRUYEN_QUOTA_AUTO_WAIT_5H=false\n",
+        encoding="utf-8",
+    )
+
+    assert (
+        OrchestratorConfig.resolve_escalation_model(env_file=tmp_path / "none.env")
+        == "gemini-4-neon-medium"
+    )
+    assert (
+        OrchestratorConfig.resolve_escalation_model(env_file=env_file)
+        == "gemini-4-neon-high"
+    )
+    assert (
+        OrchestratorConfig.resolve_escalation_model(
+            explicit_escalation="cli-esc", env_file=env_file
+        )
+        == "cli-esc"
+    )
+
+    assert OrchestratorConfig.resolve_seed_chapters(env_file=tmp_path / "none.env") == 3
+    assert OrchestratorConfig.resolve_seed_chapters(env_file=env_file) == 2
+    assert (
+        OrchestratorConfig.resolve_seed_chapters(
+            explicit_seed_chapters=0, env_file=env_file
+        )
+        == 0
+    )
+
+    f5h, fwk, wait = OrchestratorConfig.resolve_quota_settings(env_file=env_file)
+    assert f5h == 0.15
+    assert fwk == 0.05
+    assert wait is False
+
+
+def test_resolve_model_for_phase_tiered_routing():
+    g = "gemini-4-neon-high"
+    e = "gemini-4-neon-medium"
+    t = "gemini-4-hydrogen-low"
+
+    assert (
+        resolve_model_for_phase(
+            "profile_repair", global_model=g, translation_model=t, escalation_model=e
+        )
+        == g
+    )
+    assert (
+        resolve_model_for_phase(
+            "metadata_translation",
+            global_model=g,
+            translation_model=t,
+            escalation_model=e,
+        )
+        == e
+    )
+    assert (
+        resolve_model_for_phase(
+            "chapter_translation",
+            global_model=g,
+            translation_model=t,
+            escalation_model=e,
+            chapter_id=1,
+            attempt=1,
+            seed_chapters=3,
+        )
+        == e
+    )
+    assert (
+        resolve_model_for_phase(
+            "chapter_translation",
+            global_model=g,
+            translation_model=t,
+            escalation_model=e,
+            chapter_id=3,
+            attempt=1,
+            seed_chapters=3,
+        )
+        == e
+    )
+    assert (
+        resolve_model_for_phase(
+            "chapter_translation",
+            global_model=g,
+            translation_model=t,
+            escalation_model=e,
+            chapter_id=4,
+            attempt=1,
+            seed_chapters=3,
+        )
+        == t
+    )
+    assert (
+        resolve_model_for_phase(
+            "chapter_translation",
+            global_model=g,
+            translation_model=t,
+            escalation_model=e,
+            chapter_id=10,
+            attempt=2,
+            seed_chapters=3,
+        )
+        == e
+    )
+    assert (
+        resolve_model_for_phase(
+            "chapter_translation",
+            global_model=g,
+            translation_model=t,
+            escalation_model=e,
+            chapter_id=1,
+            attempt=1,
+            seed_chapters=0,
+        )
+        == t
     )
