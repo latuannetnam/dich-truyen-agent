@@ -27,7 +27,7 @@ def test_no_cowork_adapter_tree_generated():
     assert not (ROOT / ".cowork").exists()
     for folder in [
         ROOT / ".claude" / "skills",
-        ROOT / ".agent" / "skills",
+        ROOT / ".agents" / "skills",
         ROOT / ".codex" / "skills",
     ]:
         if not folder.exists():

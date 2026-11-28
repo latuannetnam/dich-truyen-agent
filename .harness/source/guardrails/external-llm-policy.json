@@ -17,6 +17,7 @@
     "openai",
     "anthropic",
     "google.generativeai",
+    "google.genai",
     "openrouter"
   ],
   "message": "Use the native harness translator subagent instead of external LLM APIs."

@@ -8,7 +8,7 @@ import pytest
 RETIRED_OC_TRANSLATOR = (
     Path(__file__).parent.parent / ".opencode" / "agent" / "oc-translator.md"
 )
-AG_TRANSLATOR = Path(__file__).parent.parent / ".agent" / "agents" / "ag_translator.md"
+AG_TRANSLATOR = Path(__file__).parent.parent / ".agents" / "agents" / "ag_translator.md"
 
 
 def test_oc_translator_retired():
@@ -38,11 +38,19 @@ def test_ag_translator_name(ag_frontmatter):
 
 def test_ag_translator_tools(ag_frontmatter):
     assert re.search(
-        r"^tools:\s*Read, Write, Glob, Grep", ag_frontmatter, re.MULTILINE
-    ), "tools must be 'Read, Write, Glob, Grep'"
+        r"^tools:\n\s+-\s+view_file\n\s+-\s+write_to_file\b",
+        ag_frontmatter,
+        re.MULTILINE,
+    ), "tools must be a YAML array of [view_file, write_to_file]"
 
 
 def test_ag_translator_model(ag_frontmatter):
     assert re.search(r"^model:\s*inherit", ag_frontmatter, re.MULTILINE), (
         "model must be 'inherit'"
     )
+
+
+def test_ag_translator_execution_policy(ag_frontmatter):
+    assert re.search(r"^subagent:\s*true", ag_frontmatter, re.MULTILINE)
+    assert re.search(r"^mainAgent:\s*true", ag_frontmatter, re.MULTILINE)
+    assert re.search(r"^commandExecutionPolicy:\s*off", ag_frontmatter, re.MULTILINE)

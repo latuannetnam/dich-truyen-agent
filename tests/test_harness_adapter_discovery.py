@@ -17,7 +17,7 @@ PIPELINE_SKILLS = [
 @pytest.mark.parametrize(
     ("folder", "prefix"),
     [
-        (ROOT / ".agent" / "skills", "ag-"),
+        (ROOT / ".agents" / "skills", "ag-"),
         (ROOT / ".claude" / "skills", "cc-"),
         (ROOT / ".opencode" / "skill", "oc-"),
         (ROOT / ".codex" / "skills", "codex-"),
@@ -36,7 +36,14 @@ def test_pipeline_skill_directories_are_prefixed(folder: Path, prefix: str):
 
 @pytest.mark.parametrize("legacy", PIPELINE_SKILLS)
 def test_antigravity_legacy_skill_removed(legacy):
+    assert not (ROOT / ".agents" / "skills" / legacy).exists()
     assert not (ROOT / ".agent" / "skills" / legacy).exists()
+
+
+def test_legacy_dot_agent_directory_removed():
+    assert not (ROOT / ".agent" / "skills").exists()
+    assert not (ROOT / ".agent" / "agents").exists()
+    assert not (ROOT / ".agent").exists()
 
 
 @pytest.mark.parametrize("legacy", PIPELINE_SKILLS)
@@ -47,8 +54,8 @@ def test_claude_legacy_skill_removed(legacy):
 @pytest.mark.parametrize(
     "path",
     [
-        ROOT / ".agent" / "agents" / "ag_translator.md",
-        ROOT / ".agent" / "agents" / "ag_metadata_translator.md",
+        ROOT / ".agents" / "agents" / "ag_translator.md",
+        ROOT / ".agents" / "agents" / "ag_metadata_translator.md",
     ],
 )
 def test_expected_agent_adapter_exists(path):
@@ -59,7 +66,10 @@ def test_expected_agent_adapter_exists(path):
 @pytest.mark.parametrize(
     "path",
     [
+        ROOT / ".agents" / "agents" / "ag_coordinator.md",
         ROOT / ".agent" / "agents" / "ag_coordinator.md",
+        ROOT / ".agent" / "agents" / "ag_translator.md",
+        ROOT / ".agent" / "agents" / "ag_metadata_translator.md",
         ROOT / ".claude" / "agents" / "cc_translator.md",
         ROOT / ".claude" / "agents" / "cc_metadata_translator.md",
         ROOT / ".claude" / "agents" / "cc_coordinator.md",

@@ -344,7 +344,7 @@ def test_c05_skill_mapping() -> None:
     orchestrate-book supports arbitrary valid spans. None contains direct approval/promotion/coordinator.
     """
     harnesses = {
-        "ag": ROOT / ".agent" / "skills",
+        "ag": ROOT / ".agents" / "skills",
         "cc": ROOT / ".claude" / "skills",
         "oc": ROOT / ".opencode" / "skill",
         "codex": ROOT / ".codex" / "skills",
@@ -413,7 +413,7 @@ def test_c06_generated_tree(tmp_path: Path) -> None:
     assert "all generated adapters are current" in res.stdout
 
     # 2. Stale/obsolete detection check
-    stray_file = ROOT / ".agent" / "agents" / "ag_coordinator.md"
+    stray_file = ROOT / ".agents" / "agents" / "ag_coordinator.md"
     stray_file.parent.mkdir(parents=True, exist_ok=True)
     stray_file.write_text("obsolete content", encoding="utf-8")
     try:
@@ -437,7 +437,7 @@ def test_c06_generated_tree(tmp_path: Path) -> None:
 
 def test_c07_agent_definitions() -> None:
     """C07: Only ag_translator and ag_metadata_translator remain discoverable."""
-    agent_dir = ROOT / ".agent" / "agents"
+    agent_dir = ROOT / ".agents" / "agents"
     assert agent_dir.is_dir()
 
     expected_agents = {"ag_translator.md", "ag_metadata_translator.md"}
@@ -446,8 +446,10 @@ def test_c07_agent_definitions() -> None:
         f"Unexpected agents in {agent_dir}: {actual_agents}"
     )
 
-    # Ensure retired coordinators do not exist anywhere in harness trees
+    # Ensure retired coordinators and legacy .agent directory do not exist
     forbidden = [
+        ROOT / ".agent",
+        ROOT / ".agents" / "agents" / "ag_coordinator.md",
         ROOT / ".agent" / "agents" / "ag_coordinator.md",
         ROOT / ".claude" / "agents" / "cc_coordinator.md",
         ROOT / ".claude" / "agents" / "cc_translator.md",

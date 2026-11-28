@@ -27,16 +27,16 @@ def test_sync_check_mode_reports_clean_tree():
 
 def test_generated_skill_and_agent_frontmatter_starts_at_byte_zero():
     generated_paths = [
-        ROOT / ".agent" / "skills" / "ag-orchestrate-book" / "SKILL.md",
-        ROOT / ".agent" / "skills" / "ag-crawl-book" / "SKILL.md",
+        ROOT / ".agents" / "skills" / "ag-orchestrate-book" / "SKILL.md",
+        ROOT / ".agents" / "skills" / "ag-crawl-book" / "SKILL.md",
         ROOT / ".claude" / "skills" / "cc-orchestrate-book" / "SKILL.md",
         ROOT / ".claude" / "skills" / "cc-crawl-book" / "SKILL.md",
         ROOT / ".opencode" / "skill" / "oc-orchestrate-book" / "SKILL.md",
         ROOT / ".opencode" / "skill" / "oc-crawl-book" / "SKILL.md",
         ROOT / ".codex" / "skills" / "codex-orchestrate-book" / "SKILL.md",
         ROOT / ".codex" / "skills" / "codex-crawl-book" / "SKILL.md",
-        ROOT / ".agent" / "agents" / "ag_translator.md",
-        ROOT / ".agent" / "agents" / "ag_metadata_translator.md",
+        ROOT / ".agents" / "agents" / "ag_translator.md",
+        ROOT / ".agents" / "agents" / "ag_metadata_translator.md",
     ]
     for path in generated_paths:
         assert path.read_text(encoding="utf-8").startswith("---"), path
@@ -53,7 +53,7 @@ def test_opencode_translate_adapter_uses_embedded_loop_not_coordinator():
 
 def test_generated_translate_adapters_map_to_orchestrator():
     generated_paths = [
-        ROOT / ".agent" / "skills" / "ag-translate-book" / "SKILL.md",
+        ROOT / ".agents" / "skills" / "ag-translate-book" / "SKILL.md",
         ROOT / ".claude" / "skills" / "cc-translate-book" / "SKILL.md",
         ROOT / ".opencode" / "skill" / "oc-translate-book" / "SKILL.md",
         ROOT / ".codex" / "skills" / "codex-translate-book" / "SKILL.md",

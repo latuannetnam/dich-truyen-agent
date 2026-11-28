@@ -1,8 +1,13 @@
 ---
 name: ag_metadata_translator
 description: Generated metadata-translator agent for ag.
-tools: Read, Write, Glob, Grep
+tools:
+  - view_file
+  - write_to_file
+subagent: true
+mainAgent: true
 model: inherit
+commandExecutionPolicy: off
 ---
 
 <!-- GENERATED from .harness/source by tools/sync_harness_adapters.py. Do not edit directly. -->

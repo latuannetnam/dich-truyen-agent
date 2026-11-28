@@ -119,12 +119,17 @@ In non-TTY environments, when `--json` is supplied, or when running unattended:
    ```
 On resume, runtime policy options (start/stop phase, models, scope, timeouts) are locked to the values recorded in `run_summary.json` and overrides are rejected.
 
-### Model Selection Flags
+### Model Selection & Quota Protection Flags
 
-- `--agy-model <slug>`: Sets the default model for all agent invocations.
-- `--agy-translation-model <slug>`: Overrides model selection for chapter translation only.
+- `--agy-model <slug>`: Global / profile-repair model slug (default `gemini-4-neon-high`).
+- `--agy-escalation-model <slug>`: Model slug for metadata translation, seed chapters, and retry escalations (default `gemini-4-neon-medium`).
+- `--agy-translation-model <slug>`: Bulk chapter translation model slug (default `gemini-4-hydrogen-low`).
+- `--seed-chapters <int>`: Initial chapters translated with `--agy-escalation-model` before switching to `--agy-translation-model` (default `3`; `0` disables seed routing).
+- `--quota-floor-5h <float>`: 5-hour quota floor fraction (default `0.10`). When reached, the orchestrator releases its workspace lock, sleeps outside the graph until reset, and resumes automatically unless `--no-quota-wait` is set.
+- `--quota-floor-weekly <float>`: Weekly quota floor fraction (default `0.10`). When reached, the orchestrator pauses safely (`exit code 2`) for `--resume` once quota refreshes.
+- `--no-quota-wait`: Disables automatic 5-hour quota sleep and pauses immediately (`exit code 2`) when the 5-hour floor is reached.
 
-Model slugs are preflight-checked on the target `agy` installation before launch and pinned on resume.
+Model slugs are preflight-checked on the target `agy` installation before launch and pinned on resume. Every `agy` session enforces `"useG1Credits": false` so quota exhaustion never incurs paid AI Credits.
 
 ### Status and Exit Codes
 

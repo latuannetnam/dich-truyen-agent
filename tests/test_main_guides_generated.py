@@ -39,6 +39,14 @@ def test_guides_share_core_guardrails():
         "Chapters must be translated strictly in order",
         "External LLM API",
         "PYTHONUTF8=1",
+        "--agy-escalation-model",
+        "--seed-chapters",
+        "--quota-floor-5h",
+        "--quota-floor-weekly",
+        "--no-quota-wait",
+        "gemini-4-neon-high",
+        "gemini-4-neon-medium",
+        "gemini-4-hydrogen-low",
     ]:
         assert phrase in agents
         assert phrase in claude

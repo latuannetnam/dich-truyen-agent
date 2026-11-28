@@ -10,17 +10,28 @@ ROOT = Path(__file__).resolve().parent.parent
 SOURCE = ROOT / ".harness" / "source"
 
 OBSOLETE_GENERATED_PATHS = [
-    # Legacy unprefixed skill folders
+    # Legacy .agent/ adapter paths (migrated to .agents/)
     ROOT / ".agent" / "skills" / "crawl-book",
     ROOT / ".agent" / "skills" / "translate-book",
     ROOT / ".agent" / "skills" / "check-translation",
     ROOT / ".agent" / "skills" / "export-book",
+    ROOT / ".agent" / "skills" / "ag-orchestrate-book",
+    ROOT / ".agent" / "skills" / "ag-crawl-book",
+    ROOT / ".agent" / "skills" / "ag-translate-book",
+    ROOT / ".agent" / "skills" / "ag-check-translation",
+    ROOT / ".agent" / "skills" / "ag-export-book",
+    ROOT / ".agent" / "agents" / "ag_coordinator.md",
+    ROOT / ".agent" / "agents" / "ag_translator.md",
+    ROOT / ".agent" / "agents" / "ag_metadata_translator.md",
+    ROOT / ".agent" / "skills",
+    ROOT / ".agent" / "agents",
+    ROOT / ".agent",
     ROOT / ".claude" / "skills" / "crawl-book",
     ROOT / ".claude" / "skills" / "translate-book",
     ROOT / ".claude" / "skills" / "check-translation",
     ROOT / ".claude" / "skills" / "export-book",
     # Retired agent and workflow adapters
-    ROOT / ".agent" / "agents" / "ag_coordinator.md",
+    ROOT / ".agents" / "agents" / "ag_coordinator.md",
     ROOT / ".claude" / "agents" / "cc_coordinator.md",
     ROOT / ".claude" / "agents" / "cc_metadata_translator.md",
     ROOT / ".claude" / "agents" / "cc_translator.md",
@@ -102,7 +113,7 @@ def render_skill(manifest: dict, harness: str, skill: str) -> RenderedFile:
         + "\n"
     )
     path = {
-        "ag": ROOT / ".agent" / "skills" / f"ag-{skill}" / "SKILL.md",
+        "ag": ROOT / ".agents" / "skills" / f"ag-{skill}" / "SKILL.md",
         "cc": ROOT / ".claude" / "skills" / f"cc-{skill}" / "SKILL.md",
         "oc": ROOT / ".opencode" / "skill" / f"oc-{skill}" / "SKILL.md",
         "codex": ROOT / ".codex" / "skills" / f"codex-{skill}" / "SKILL.md",
@@ -112,13 +123,17 @@ def render_skill(manifest: dict, harness: str, skill: str) -> RenderedFile:
 
 def agent_frontmatter(harness: str, agent: str) -> str:
     agent_name = f"{harness}_{agent.replace('-', '_')}"
-    tools = "Read, Write, Glob, Grep"
     return (
         "---\n"
         f"name: {agent_name}\n"
         f"description: Generated {agent} agent for {harness}.\n"
-        f"tools: {tools}\n"
+        "tools:\n"
+        "  - view_file\n"
+        "  - write_to_file\n"
+        "subagent: true\n"
+        "mainAgent: true\n"
         "model: inherit\n"
+        "commandExecutionPolicy: off\n"
         "---\n\n"
     )
 
@@ -128,7 +143,7 @@ def render_agent(manifest: dict, harness: str, agent: str) -> RenderedFile | Non
         return None
     body = read_text(SOURCE / "agents" / f"{agent}.md")
     agent_file = f"ag_{agent.replace('-', '_')}.md"
-    path = ROOT / ".agent" / "agents" / agent_file
+    path = ROOT / ".agents" / "agents" / agent_file
     content = (
         agent_frontmatter("ag", agent)
         + generated_header(manifest)
@@ -208,9 +223,154 @@ def render_opencode_json(manifest: dict) -> RenderedFile:
     return RenderedFile(ROOT / "opencode.json", json.dumps(cfg, indent=2) + "\n")
 
 
+def render_antigravity_hooks_json() -> RenderedFile:
+    cfg = {
+        "external-llm-guardrail": {
+            "PreToolUse": [
+                {
+                    "matcher": "run_command",
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": "python ./hooks/check_external_llm.py",
+                        }
+                    ],
+                }
+            ]
+        }
+    }
+    return RenderedFile(
+        ROOT / ".agents" / "hooks.json",
+        json.dumps(cfg, indent=2) + "\n",
+    )
+
+
+def _format_py_list(items: list[str]) -> str:
+    lines = ["["]
+    for item in items:
+        lines.append(f"    {json.dumps(item)},")
+    lines.append("]")
+    return "\n".join(lines)
+
+
 def render_antigravity_hook(manifest: dict) -> RenderedFile:
-    current = read_text(ROOT / ".agents" / "hooks" / "check_external_llm.py")
-    body = strip_existing_generated_header(current, manifest)
+    policy = read_json(SOURCE / "guardrails" / "external-llm-policy.json")
+    env_vars_py = _format_py_list(policy["env_vars"])
+    imports_py = _format_py_list(policy["imports"])
+    endpoints_py = _format_py_list(policy["endpoints"])
+    body = f"""import json
+import os
+from pathlib import Path
+import re
+import sys
+
+BANNED_ENV_VARS = {env_vars_py}
+BANNED_IMPORTS = {imports_py}
+BANNED_ENDPOINTS = {endpoints_py}
+
+
+def _matches_banned_import(imp: str, content: str) -> bool:
+    pattern = r"(?:^|\\s)(?:import|from)\\s+" + re.escape(imp) + r"\\b"
+    if re.search(pattern, content):
+        return True
+    if "." in imp:
+        pkg, sub = imp.rsplit(".", 1)
+        from_pattern = (
+            r"(?:^|\\s)from\\s+"
+            + re.escape(pkg)
+            + r"\\s+import\\s+[^#\\n]*\\b"
+            + re.escape(sub)
+            + r"\\b"
+        )
+        if re.search(from_pattern, content):
+            return True
+    return False
+
+
+def main():
+    try:
+        payload = json.loads(sys.stdin.read())
+        tool_call = payload.get("toolCall", {{}})
+        tool_name = tool_call.get("name")
+        arguments = tool_call.get("args") or tool_call.get("arguments") or {{}}
+
+        if tool_name != "run_command":
+            allow()
+            return
+
+        command_line = arguments.get("CommandLine", "")
+        cwd = payload.get("cwd") or arguments.get("Cwd", "") or os.getcwd()
+
+        # Check command line direct string matches
+        for env in BANNED_ENV_VARS:
+            if env in command_line:
+                deny(f"Prohibited env variable '{{env}}' detected in command.")
+                return
+
+        for endpoint in BANNED_ENDPOINTS:
+            if endpoint in command_line:
+                deny(
+                    f"Prohibited external API endpoint '{{endpoint}}' detected in command."
+                )
+                return
+
+        # Parse python file scripts
+        py_files = re.findall(r"[\\w\\-./\\\\]+\\.py\\b", command_line)
+        for py_file in py_files:
+            normalized = py_file.replace("\\\\", "/").lower()
+            if (
+                "/.agents/hooks/" in normalized
+                or "/.claude/hooks/" in normalized
+                or normalized.startswith(".agents/hooks/")
+                or normalized.startswith(".claude/hooks/")
+                or "/tests/" in normalized
+                or normalized.startswith("tests/")
+            ):
+                continue
+            file_path = Path(cwd) / py_file
+            if file_path.exists() and file_path.is_file():
+                content = file_path.read_text(encoding="utf-8", errors="ignore")
+
+                # Check for imports
+                for imp in BANNED_IMPORTS:
+                    if _matches_banned_import(imp, content):
+                        deny(f"Banned library import '{{imp}}' detected in {{py_file}}.")
+                        return
+
+                # Check for endpoints referenced inside file
+                for endpoint in BANNED_ENDPOINTS:
+                    if endpoint in content:
+                        deny(
+                            f"Banned API endpoint '{{endpoint}}' referenced in code of {{py_file}}."
+                        )
+                        return
+
+        allow()
+    except Exception:
+        allow()
+
+
+def allow():
+    print(json.dumps({{"decision": "allow"}}))
+
+
+def deny(reason):
+    print(
+        json.dumps(
+            {{
+                "decision": "deny",
+                "reason": (
+                    f"[Antigravity Guardrail] Command blocked: {{reason}} "
+                    "Please use native 'invoke_subagent' instead."
+                ),
+            }}
+        )
+    )
+
+
+if __name__ == "__main__":
+    main()
+"""
     content = python_generated_header(manifest) + body.rstrip() + "\n"
     return RenderedFile(ROOT / ".agents" / "hooks" / "check_external_llm.py", content)
 
@@ -234,6 +394,7 @@ def render_all() -> list[RenderedFile]:
             rendered.append(agent_file)
     rendered.extend(render_guides(manifest))
     rendered.append(render_opencode_json(manifest))
+    rendered.append(render_antigravity_hooks_json())
     rendered.append(render_antigravity_hook(manifest))
     rendered.append(render_claude_hook(manifest))
     return rendered

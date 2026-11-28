@@ -18,6 +18,7 @@ Output (stdout, JSON):
 The hook fails OPEN: any unexpected exception allows the call, so a buggy hook
 cannot wedge the agent. The guardrail is best-effort, not a security boundary.
 """
+
 import sys
 import os
 import json
@@ -35,6 +36,7 @@ BANNED_IMPORTS = [
     "openai",
     "anthropic",
     "google.generativeai",
+    "google.genai",
     "openrouter",
 ]
 BANNED_ENDPOINTS = [
@@ -58,16 +60,20 @@ def allow():
 
 
 def deny(reason: str):
-    print(json.dumps({
-        "hookSpecificOutput": {
-            "hookEventName": "PreToolUse",
-            "permissionDecision": "deny",
-            "permissionDecisionReason": (
-                f"[Translation Guardrail] Command blocked: {reason} "
-                f"Use the native translator subagent (Agent tool with subagent_type=\"translator\") instead."
-            ),
-        }
-    }))
+    print(
+        json.dumps(
+            {
+                "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "permissionDecision": "deny",
+                    "permissionDecisionReason": (
+                        f"[Translation Guardrail] Command blocked: {reason} "
+                        f'Use the native translator subagent (Agent tool with subagent_type="translator") instead.'
+                    ),
+                }
+            }
+        )
+    )
 
 
 def main():
@@ -95,7 +101,9 @@ def main():
 
         for endpoint in BANNED_ENDPOINTS:
             if endpoint in command_line:
-                deny(f"Prohibited external API endpoint '{endpoint}' detected in command.")
+                deny(
+                    f"Prohibited external API endpoint '{endpoint}' detected in command."
+                )
                 return
 
         # 2) Scan any .py files referenced by the command.
@@ -106,10 +114,14 @@ def main():
         py_files = re.findall(r"[\w\-./\\]+\.py\b", command_line)
         for py_file in py_files:
             normalized = py_file.replace("\\", "/").lower()
-            if "/.claude/hooks/" in normalized or "/.agents/hooks/" in normalized \
-                    or normalized.startswith(".claude/hooks/") \
-                    or normalized.startswith(".agents/hooks/") \
-                    or "/tests/" in normalized or normalized.startswith("tests/"):
+            if (
+                "/.claude/hooks/" in normalized
+                or "/.agents/hooks/" in normalized
+                or normalized.startswith(".claude/hooks/")
+                or normalized.startswith(".agents/hooks/")
+                or "/tests/" in normalized
+                or normalized.startswith("tests/")
+            ):
                 continue
             file_path = Path(cwd) / py_file
             try:
@@ -127,7 +139,9 @@ def main():
 
             for endpoint in BANNED_ENDPOINTS:
                 if endpoint in content:
-                    deny(f"Banned API endpoint '{endpoint}' referenced in code of {py_file}.")
+                    deny(
+                        f"Banned API endpoint '{endpoint}' referenced in code of {py_file}."
+                    )
                     return
 
         allow()

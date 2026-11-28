@@ -78,6 +78,17 @@ def test_orchestrate_skill_source_exists():
     assert "--auto-approve" in text
     assert "--resume" in text
     assert "0" in text and "2" in text and "3" in text and "1" in text
+    for marker in [
+        "gemini-4-neon-high",
+        "gemini-4-neon-medium",
+        "gemini-4-hydrogen-low",
+        "--agy-escalation-model",
+        "--seed-chapters",
+        "--quota-floor-5h",
+        "--quota-floor-weekly",
+        "--no-quota-wait",
+    ]:
+        assert marker in text, f"Missing {marker!r} in orchestrate-book.md"
 
 
 @pytest.mark.parametrize("agent", EXPECTED_AGENTS)
@@ -109,6 +120,7 @@ def test_guardrail_policy_source_exists():
     assert "OPENAI_API_KEY" in policy["env_vars"]
     assert "api.openai.com" in policy["endpoints"]
     assert "openai" in policy["imports"]
+    assert "google.genai" in policy["imports"]
 
 
 def test_crawl_skill_describes_profile_driven_browser_settings() -> None:
@@ -135,6 +147,13 @@ def test_translator_prompt_has_emotional_craft_and_no_ascii_rule() -> None:
     # Isolation contract preserved
     assert "external LLM" in text
     assert "single chapter" in text.lower() or "Single chapter" in text
+    # 2-turn lean execution contract
+    assert "prev_tail_path" in text
+    assert "glossary_context_path" in text
+    assert "glossary_path" not in text
+    assert "Step 9 - Self-review" not in text
+    assert "view_file" in text
+    assert "write_to_file" in text
 
 
 def test_setup_guide_describes_genre_profile_recommendation() -> None:
@@ -143,6 +162,18 @@ def test_setup_guide_describes_genre_profile_recommendation() -> None:
     assert "genre" in text.lower()
     assert "mat_the" in text
     assert "recommend" in text.lower()
+    for marker in [
+        "gemini-4-neon-high",
+        "gemini-4-neon-medium",
+        "gemini-4-hydrogen-low",
+        "--agy-escalation-model",
+        "--seed-chapters",
+        "--quota-floor-5h",
+        "--quota-floor-weekly",
+        "--no-quota-wait",
+        "quota",
+    ]:
+        assert marker in text, f"Missing {marker!r} in shared-main-agent.md"
 
 
 def test_manifest_declares_cowork_guide_profile():

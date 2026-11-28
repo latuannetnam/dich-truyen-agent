@@ -87,7 +87,7 @@ def test_init_book_resume_uses_workspace_style_snapshot(tmp_path: Path) -> None:
 
 
 def test_skill_skeletons_are_honest_phase_one_contracts() -> None:
-    skills_root = Path(".agent") / "skills"
+    skills_root = Path(".agents") / "skills"
     for skill_name in (
         "ag-translate-book",
         "ag-check-translation",
@@ -100,7 +100,6 @@ def test_skill_skeletons_are_honest_phase_one_contracts() -> None:
         assert "short-description:" in text
         assert "books/<book-slug>" in text
         assert "checkpoint" in text.lower()
-
 
 
 def test_cli_help_lists_phase_two_commands(capsys) -> None:
@@ -128,7 +127,12 @@ def test_compact_translation_commands_accept_json_flag(tmp_path: Path) -> None:
     parser = build_parser()
 
     next_args = parser.parse_args(
-        ["next-translation-work-item", "--workspace", str(tmp_path / "books" / "demo"), "--json"]
+        [
+            "next-translation-work-item",
+            "--workspace",
+            str(tmp_path / "books" / "demo"),
+            "--json",
+        ]
     )
     verify_args = parser.parse_args(
         [
@@ -188,17 +192,18 @@ def test_cli_validate_crawl_profile(tmp_path: Path) -> None:
     workspace = tmp_path / "books" / "demo-book"
     workspace.mkdir(parents=True)
     (workspace / "reports" / "results").mkdir(parents=True)
-    
+
     # Write metadata
     from dich_truyen_agent.models import BookMetadata
     from dich_truyen_agent.storage import atomic_write_yaml
+
     metadata = BookMetadata(
         book_slug="demo-book",
         source_url="https://www.piaotia.com/html/8/8717/index.html",
         title="Demo Book",
     )
     atomic_write_yaml(workspace / "book.yaml", metadata)
-    
+
     # Write crawl profile
     profile_path = tmp_path / "profile.yaml"
     profile_path.write_text(
@@ -217,16 +222,18 @@ def test_cli_validate_crawl_profile(tmp_path: Path) -> None:
         "  chapter: gbk\n"
         "validation:\n"
         "  min_chapter_characters: 10\n",
-        encoding="utf-8"
+        encoding="utf-8",
     )
-    
-    args = build_parser().parse_args([
-        "validate-crawl-profile",
-        "--workspace",
-        str(workspace),
-        "--profile",
-        str(profile_path),
-    ])
+
+    args = build_parser().parse_args(
+        [
+            "validate-crawl-profile",
+            "--workspace",
+            str(workspace),
+            "--profile",
+            str(profile_path),
+        ]
+    )
     res = run_command(args)
     assert res.status is OperationStatus.OK
     assert "is valid" in res.reason
@@ -247,7 +254,7 @@ def test_update_book_metadata_cli(tmp_path: Path) -> None:
         ]
     )
     run_command(args)
-    
+
     update_args = build_parser().parse_args(
         [
             "update-book-metadata",
@@ -261,8 +268,9 @@ def test_update_book_metadata_cli(tmp_path: Path) -> None:
     )
     result = run_command(update_args)
     assert result.status is OperationStatus.OK
-    
+
     from dich_truyen_agent.models import BookMetadata
+
     metadata = load_yaml_model(tmp_path / "books" / "demo" / "book.yaml", BookMetadata)
     assert metadata.translated_title == "Tiêu đề đã dịch"
     assert metadata.translated_author == "Tác giả đã dịch"
