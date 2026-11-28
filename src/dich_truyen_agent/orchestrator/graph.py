@@ -286,6 +286,21 @@ def _compute_qa_evidence_hashes(
     return hashes
 
 
+def _combine_error_text(res: Any, res_data: dict[str, Any] | None = None) -> str:
+    """Join non-empty runner failure_detail and JSON error strings for quota/error detection."""
+    data = (
+        res_data
+        if isinstance(res_data, dict)
+        else (res.data if isinstance(getattr(res, "data", None), dict) else {})
+    )
+    parts = [
+        str(part).strip()
+        for part in (getattr(res, "failure_detail", None), data.get("error"))
+        if part is not None and str(part).strip()
+    ]
+    return "\n".join(parts)
+
+
 def build_orchestrator_graph(
     ops: WorkspaceOps,
     runner: HarnessRunner,
@@ -548,7 +563,7 @@ def build_orchestrator_graph(
         )
 
         res_data = res.data if isinstance(getattr(res, "data", None), dict) else {}
-        err_text = getattr(res, "failure_detail", None) or res_data.get("error") or ""
+        err_text = _combine_error_text(res, res_data)
         is_failed = (
             getattr(res, "timed_out", False)
             or getattr(res, "cancelled", False)
@@ -871,9 +886,7 @@ def build_orchestrator_graph(
                 timeout_seconds=600,
             )
             res_data = res.data if isinstance(getattr(res, "data", None), dict) else {}
-            err_text = (
-                getattr(res, "failure_detail", None) or res_data.get("error") or ""
-            )
+            err_text = _combine_error_text(res, res_data)
             is_failed = (
                 getattr(res, "timed_out", False)
                 or getattr(res, "cancelled", False)
@@ -1144,11 +1157,7 @@ def build_orchestrator_graph(
                     res_data = (
                         res.data if isinstance(getattr(res, "data", None), dict) else {}
                     )
-                    err_text = (
-                        getattr(res, "failure_detail", None)
-                        or res_data.get("error")
-                        or ""
-                    )
+                    err_text = _combine_error_text(res, res_data)
                     is_failed_turn = (
                         getattr(res, "timed_out", False)
                         or getattr(res, "cancelled", False)

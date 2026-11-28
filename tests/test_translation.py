@@ -770,3 +770,38 @@ def test_promote_normalizes_cjk_punctuation_and_respects_snapshot_interval(
     assert not staged_txt.exists()
     assert not staged_yaml.exists()
     assert not prior_attempt_txt.exists()
+
+
+def test_normalize_cjk_punctuation_preserves_numbers_urls_and_quotes() -> None:
+    from dich_truyen_agent.text_norm import normalize_cjk_punctuation
+
+    assert (
+        normalize_cjk_punctuation(
+            "Lúc 10:30, tỉ lệ 1.5 và 100.000 người, 『Xin chào！』"
+        )
+        == "Lúc 10:30, tỉ lệ 1.5 và 100.000 người, ‘Xin chào!’"
+    )
+    assert normalize_cjk_punctuation("https://example.com") == "https://example.com"
+    assert (
+        normalize_cjk_punctuation("Tham khảo https://example.com/chuong-1?a=1.5 nhé.")
+        == "Tham khảo https://example.com/chuong-1?a=1.5 nhé."
+    )
+    assert (
+        normalize_cjk_punctuation("Link：https://example.com/a.html")
+        == "Link: https://example.com/a.html"
+    )
+    assert (
+        normalize_cjk_punctuation("Ngươi làm sao vậy？Hắn hỏi.")
+        == "Ngươi làm sao vậy? Hắn hỏi."
+    )
+    assert normalize_cjk_punctuation("1,000 đồng") == "1,000 đồng"
+    assert (
+        normalize_cjk_punctuation("Tỉ lệ là 1.5.Hắn bước đi.")
+        == "Tỉ lệ là 1.5. Hắn bước đi."
+    )
+    assert (
+        normalize_cjk_punctuation("『Ngươi làm sao vậy？』") == "‘Ngươi làm sao vậy?’"
+    )
+    assert (
+        normalize_cjk_punctuation("Hắn nói；nàng gật đầu.") == "Hắn nói; nàng gật đầu."
+    )

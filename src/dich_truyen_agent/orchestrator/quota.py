@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from datetime import UTC, datetime
 import json
+import math
 import re
 import subprocess
 import threading
@@ -40,8 +41,8 @@ class QuotaDecision(BaseModel):
     snapshot: QuotaSnapshot | None = None
 
 
-def _parse_iso_dt(value: str | None) -> datetime | None:
-    if not value:
+def _parse_iso_dt(value: Any) -> datetime | None:
+    if not isinstance(value, str) or not value:
         return None
     try:
         dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
@@ -57,23 +58,48 @@ def parse_usage_payload(raw_stdout: str) -> QuotaSnapshot:
         return QuotaSnapshot(captured_at=now, raw_available=False)
     start = text.find("{")
     end = text.rfind("}")
-    if start == -1 or end == -1:
+    if start == -1 or end == -1 or end < start:
         return QuotaSnapshot(captured_at=now, raw_available=False)
     try:
         data = json.loads(text[start : end + 1])
     except json.JSONDecodeError:
         return QuotaSnapshot(captured_at=now, raw_available=False)
 
-    groups = ((data.get("command") or {}).get("data") or {}).get("groups") or []
-    gemini_group = next((g for g in groups if g.get("name") == "Gemini Models"), None)
-    if not gemini_group:
+    if not isinstance(data, dict):
+        return QuotaSnapshot(captured_at=now, raw_available=False)
+
+    cmd = data.get("command")
+    cmd_data = cmd.get("data") if isinstance(cmd, dict) else None
+    groups = cmd_data.get("groups") if isinstance(cmd_data, dict) else None
+    if not isinstance(groups, list):
+        return QuotaSnapshot(captured_at=now, raw_available=False)
+
+    gemini_group = next(
+        (g for g in groups if isinstance(g, dict) and g.get("name") == "Gemini Models"),
+        None,
+    )
+    if not isinstance(gemini_group, dict):
+        return QuotaSnapshot(captured_at=now, raw_available=False)
+
+    buckets = gemini_group.get("buckets")
+    if not isinstance(buckets, list):
         return QuotaSnapshot(captured_at=now, raw_available=False)
 
     five_h = None
     weekly = None
-    for b in gemini_group.get("buckets") or []:
+    for b in buckets:
+        if not isinstance(b, dict):
+            continue
         bid = str(b.get("id", ""))
-        frac = float(b.get("remaining_fraction", 1.0))
+        raw_frac = b.get("remaining_fraction", 1.0)
+        if isinstance(raw_frac, bool):
+            continue
+        try:
+            frac = float(raw_frac)
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(frac):
+            continue
         frac = max(0.0, min(1.0, frac))
         status = QuotaBucketStatus(
             bucket_id=bid,

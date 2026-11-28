@@ -43,7 +43,9 @@ class AttemptJournal:
         current = run_records.get(str(item_id), 0)
 
         if current >= limit:
-            raise RuntimeError(f"attempt limit {limit} reached for {item_id} in run {run_id}")
+            raise RuntimeError(
+                f"attempt limit {limit} reached for {item_id} in run {run_id}"
+            )
 
         next_attempt = current + 1
         run_records[str(item_id)] = next_attempt

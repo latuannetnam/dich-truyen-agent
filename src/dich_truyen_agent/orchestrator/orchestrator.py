@@ -993,8 +993,8 @@ class BookOrchestrator:
                     continue
 
                 status = summary.get("status")
-                # Never prune active or paused runs
-                if status in ("running", "paused"):
+                # Never prune active, paused, or quota-wait runs
+                if status in ("running", "paused", "quota_wait_5h"):
                     continue
 
                 # For terminal runs, check age

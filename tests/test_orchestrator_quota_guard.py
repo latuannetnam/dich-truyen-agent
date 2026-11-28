@@ -124,6 +124,72 @@ def test_graceful_degradation_when_buckets_absent() -> None:
     assert decision.action == "proceed"
 
 
+def test_parse_usage_payload_defensive_type_guards(monkeypatch) -> None:
+    # Non-dict JSON payloads
+    for raw in ("[]", '"bad"', "null"):
+        snap = parse_usage_payload(raw)
+        assert snap.raw_available is False
+
+    # Even if json.loads returns a non-dict (e.g. list) from extracted slice
+    monkeypatch.setattr(json, "loads", lambda _s: ["not-a-dict"])
+    assert parse_usage_payload("{}").raw_available is False
+    monkeypatch.undo()
+
+    # Non-dict command / data / non-list groups / non-dict group / non-list buckets
+    for payload in (
+        {"command": "bad"},
+        {"command": {"data": ["bad"]}},
+        {"command": {"data": {"groups": "bad"}}},
+        {
+            "command": {
+                "data": {
+                    "groups": [None, "bad", {"name": "Gemini Models", "buckets": "bad"}]
+                }
+            }
+        },
+        {
+            "command": {
+                "data": {
+                    "groups": [{"name": "Gemini Models", "buckets": [None, "bad"]}]
+                }
+            }
+        },
+    ):
+        snap = parse_usage_payload(json.dumps(payload))
+        assert snap.raw_available is False
+
+    # Invalid remaining_fraction values (null, "NaN", "abc") are safely skipped
+    for bad_frac in (None, "NaN", "abc"):
+        payload = {
+            "command": {
+                "data": {
+                    "groups": [
+                        {
+                            "name": "Gemini Models",
+                            "buckets": [
+                                {
+                                    "id": "gemini-5h",
+                                    "window": "5h",
+                                    "remaining_fraction": bad_frac,
+                                },
+                                {
+                                    "id": "gemini-weekly",
+                                    "window": "weekly",
+                                    "remaining_fraction": 0.42,
+                                },
+                            ],
+                        }
+                    ]
+                }
+            }
+        }
+        snap = parse_usage_payload(json.dumps(payload))
+        assert snap.five_hour is None
+        assert snap.weekly is not None
+        assert snap.weekly.remaining_fraction == 0.42
+        assert snap.raw_available is True
+
+
 def test_is_quota_exhaustion_error() -> None:
     assert (
         is_quota_exhaustion_error("HTTP 429 RESOURCE_EXHAUSTED: quota exceeded") is True

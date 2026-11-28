@@ -751,3 +751,42 @@ def test_qa_accepts_natural_vietnamese_cjk_expansion_ratio(qa_workspace: Path) -
     ]
     assert length_findings == []
     assert report.summary["passed"] is True
+
+
+def test_qa_accepts_chapters_ending_with_single_closing_quotes(
+    qa_workspace: Path,
+) -> None:
+    paths = workspace_paths(qa_workspace.parent, qa_workspace.name)
+
+    (paths.raw / "0001-c1.txt").write_text("Raw 1", encoding="utf-8")
+    (paths.raw / "0002-c2.txt").write_text("Raw 2", encoding="utf-8")
+    (paths.translations / "0001-c1.txt").write_text(
+        "‘Ngươi làm sao vậy?’", encoding="utf-8"
+    )
+    (paths.translations / "0002-c2.txt").write_text("'Thật sao?'", encoding="utf-8")
+
+    book_state = BookState(
+        chapters=[
+            ChapterState(
+                chapter_id=1,
+                translation={
+                    "status": StageStatus.COMPLETED,
+                    "canonical_path": "translations/0001-c1.txt",
+                    "sha256": "dummy1",
+                },
+            ),
+            ChapterState(
+                chapter_id=2,
+                translation={
+                    "status": StageStatus.COMPLETED,
+                    "canonical_path": "translations/0002-c2.txt",
+                    "sha256": "dummy2",
+                },
+            ),
+        ]
+    )
+    atomic_write_yaml(paths.state, book_state)
+
+    report = run_qa_check(qa_workspace)
+    assert report.summary["passed"] is True
+    assert report.summary["warning_count"] == 0

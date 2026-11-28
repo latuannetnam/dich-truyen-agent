@@ -573,3 +573,44 @@ def test_translate_node_quota_fault_mid_batch_releases_attempt_and_closes_sessio
     assert sessions[0].closed is True
     # Chapter 2 attempt budget must NOT be consumed by the quota break!
     assert gr.journal.get_attempts(config.run_id, "chapter_2") == 0
+
+
+def test_translate_node_detects_quota_exhaustion_in_data_error_despite_stderr_detail(
+    tmp_path: Path,
+) -> None:
+    from datetime import UTC, datetime
+    from dich_truyen_agent.orchestrator.runners.base import HarnessRunResult
+
+    fix = TranslationGraphFixture(tmp_path, chapter_count=1)
+    now = datetime.now(UTC)
+    log_dir = fix.wf.root / "reports" / "harness"
+    log_dir.mkdir(parents=True, exist_ok=True)
+
+    runner = MockRunner(
+        scripted_outcomes=[
+            HarnessRunResult(
+                exit_code=1,
+                started_at=now,
+                ended_at=now,
+                stdout_path=log_dir / "out.ndjson",
+                stderr_path=log_dir / "err.log",
+                failure_detail="DeprecationWarning: unrelated stderr noise",
+                data={"status": "ERROR", "error": "429 RESOURCE_EXHAUSTED"},
+            )
+        ]
+    )
+
+    config = OrchestratorConfig(
+        workspace_root=fix.wf.root,
+        start_at="translate",
+        stop_after="translate",
+        batch_size=1,
+        quota_auto_wait_5h=False,
+    )
+    gr = GraphRunner(fix.ops, runner, config)
+    outcome = gr.run()
+
+    assert outcome.status == "paused"
+    assert outcome.exit_code == 2
+    assert outcome.error_code == "quota_5h_floor"
+    assert gr.journal.get_attempts(config.run_id, "chapter_1") == 0

@@ -27,7 +27,9 @@ def mock_runner() -> MockRunner:
     return MockRunner()
 
 
-def test_normal_crawl_makes_no_agent_calls(tmp_path: Path, mock_runner: MockRunner) -> None:
+def test_normal_crawl_makes_no_agent_calls(
+    tmp_path: Path, mock_runner: MockRunner
+) -> None:
     wf = build_initialized_workspace(tmp_path / "ws", chapter_count=2)
     ops = WorkspaceOps()
 
@@ -66,7 +68,9 @@ def test_normal_crawl_makes_no_agent_calls(tmp_path: Path, mock_runner: MockRunn
     assert outcome.status == "completed"
 
 
-def test_nonempty_complete_raw_skips_download_and_goes_to_report(tmp_path: Path, mock_runner: MockRunner) -> None:
+def test_nonempty_complete_raw_skips_download_and_goes_to_report(
+    tmp_path: Path, mock_runner: MockRunner
+) -> None:
     wf = build_crawl_approved_workspace(tmp_path / "ws", chapter_count=2)
     # Remove approval to test re-entering crawl
     (wf.root / "checkpoints" / "crawl-approved.yaml").unlink()
@@ -95,7 +99,9 @@ def test_nonempty_complete_raw_skips_download_and_goes_to_report(tmp_path: Path,
     assert outcome.status == "completed"
 
 
-def test_profile_failure_triggers_automatic_repair_and_retry(tmp_path: Path, mock_runner: MockRunner) -> None:
+def test_profile_failure_triggers_automatic_repair_and_retry(
+    tmp_path: Path, mock_runner: MockRunner
+) -> None:
     wf = build_initialized_workspace(tmp_path / "ws", chapter_count=2)
     ops = WorkspaceOps()
 
@@ -122,7 +128,9 @@ def test_profile_failure_triggers_automatic_repair_and_retry(tmp_path: Path, moc
             active_profile_source="shared",
         )
         atomic_write_yaml(wf.report, rep)
-        return OperationResult(status=OperationStatus.OK, reason="crawl succeeded after repair")
+        return OperationResult(
+            status=OperationStatus.OK, reason="crawl succeeded after repair"
+        )
 
     ops.run_crawl = fake_crawl
 
@@ -154,9 +162,12 @@ def test_profile_failure_triggers_automatic_repair_and_retry(tmp_path: Path, moc
     # Mock probe to return OK for the candidate
     import dich_truyen_agent.crawl_probe as probe_module
     import dich_truyen_agent.orchestrator.graph as graph_module
+
     orig_probe_graph = graph_module.probe_crawl_profile
     orig_probe_module = probe_module.probe_crawl_profile
-    mock_probe = MagicMock(return_value=OperationResult(status=OperationStatus.OK, reason="probe passed"))
+    mock_probe = MagicMock(
+        return_value=OperationResult(status=OperationStatus.OK, reason="probe passed")
+    )
     graph_module.probe_crawl_profile = mock_probe
     probe_module.probe_crawl_profile = mock_probe
 
@@ -181,7 +192,9 @@ def test_profile_failure_triggers_automatic_repair_and_retry(tmp_path: Path, moc
         probe_module.probe_crawl_profile = orig_probe_module
 
 
-def test_repair_budget_exhaustion_stops_at_blocked(tmp_path: Path, mock_runner: MockRunner) -> None:
+def test_repair_budget_exhaustion_stops_at_blocked(
+    tmp_path: Path, mock_runner: MockRunner
+) -> None:
     wf = build_initialized_workspace(tmp_path / "ws", chapter_count=2)
     ops = WorkspaceOps()
 
@@ -205,7 +218,9 @@ def test_repair_budget_exhaustion_stops_at_blocked(tmp_path: Path, mock_runner: 
     assert outcome.status == "blocked"
 
 
-def test_unauthorized_workspace_mutation_by_repair_agent_blocks(tmp_path: Path, mock_runner: MockRunner) -> None:
+def test_unauthorized_workspace_mutation_by_repair_agent_blocks(
+    tmp_path: Path, mock_runner: MockRunner
+) -> None:
     wf = build_initialized_workspace(tmp_path / "ws", chapter_count=2)
     ops = WorkspaceOps()
     ops.run_crawl = lambda *args, **kwargs: OperationResult(
@@ -235,3 +250,49 @@ def test_unauthorized_workspace_mutation_by_repair_agent_blocks(tmp_path: Path, 
 
     assert outcome.status == "blocked"
     assert "unauthorized workspace mutation" in (outcome.error_message or "").lower()
+
+
+def test_profile_repair_detects_quota_exhaustion_in_data_error_despite_stderr_detail(
+    tmp_path: Path,
+) -> None:
+    from datetime import UTC, datetime
+    from dich_truyen_agent.orchestrator.runners.base import HarnessRunResult
+
+    wf = build_initialized_workspace(tmp_path / "ws_quota", chapter_count=1)
+    ops = WorkspaceOps()
+    ops.run_crawl = lambda *args, **kwargs: OperationResult(
+        status=OperationStatus.BLOCKED,
+        reason="profile selector broken",
+    )
+
+    now = datetime.now(UTC)
+    log_dir = wf.root / "reports" / "harness"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    runner = MockRunner(
+        scripted_outcomes=[
+            HarnessRunResult(
+                exit_code=1,
+                started_at=now,
+                ended_at=now,
+                stdout_path=log_dir / "out.ndjson",
+                stderr_path=log_dir / "err.log",
+                failure_detail="DeprecationWarning: unrelated stderr noise",
+                data={"status": "ERROR", "error": "429 RESOURCE_EXHAUSTED"},
+            )
+        ]
+    )
+
+    config = OrchestratorConfig(
+        workspace_root=wf.root,
+        start_at="crawl",
+        stop_after="crawl",
+        auto_approve=True,
+        quota_auto_wait_5h=False,
+    )
+    gr = GraphRunner(ops, runner, config)
+    outcome = gr.run()
+
+    assert outcome.status == "paused"
+    assert outcome.exit_code == 2
+    assert outcome.error_code == "quota_5h_floor"
+    assert gr.journal.get_attempts(config.run_id, "profile_repair") == 0

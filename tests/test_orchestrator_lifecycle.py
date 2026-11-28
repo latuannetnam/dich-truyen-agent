@@ -264,3 +264,32 @@ def test_retention_prunes_terminal_run_but_preserves_paused(
     pruned_wf2 = orchestrator.prune_terminal_runs(wf2.root, max_age_days=30)
     assert paused_run.run_id not in pruned_wf2
     assert paused_db.is_file()  # Paused run DB never pruned
+
+
+def test_retention_preserves_stale_quota_wait_5h_run(
+    mock_runner: MockRunner,
+    tmp_path: Path,
+) -> None:
+    wf = build_qa_approved_workspace(tmp_path / "ws_quota_wait")
+    orchestrator = BookOrchestrator(runner=mock_runner, ops=WorkspaceOps())
+
+    run_id = "run-quota-wait-5h"
+    run_dir = wf.root / "reports" / "runs" / run_id
+    run_dir.mkdir(parents=True, exist_ok=True)
+    db_file = run_dir / "checkpoint.sqlite"
+    db_file.write_text("sqlite-placeholder", encoding="utf-8")
+    summary_file = run_dir / "run_summary.json"
+    summary_file.write_text(
+        json.dumps(
+            {
+                "run_id": run_id,
+                "status": "quota_wait_5h",
+                "started_at": "2026-08-01T00:00:00Z",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    pruned = orchestrator.prune_terminal_runs(wf.root, max_age_days=30)
+    assert run_id not in pruned
+    assert db_file.is_file()

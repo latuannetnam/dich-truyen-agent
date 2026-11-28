@@ -7,7 +7,7 @@ from pathlib import PurePosixPath
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from dich_truyen_agent import __version__
@@ -161,7 +161,15 @@ class TranslationSettings(BaseSettings):
     )
 
     batch_size: int = Field(default=5, ge=1)
-    glossary_snapshot_interval: int = Field(default=50, ge=0)
+    glossary_snapshot_interval: int = Field(
+        default=50,
+        ge=0,
+        validation_alias=AliasChoices(
+            "glossary_snapshot_interval",
+            "DICH_TRUYEN_GLOSSARY_SNAPSHOT_INTERVAL",
+            "DICH_TRUYEN_TRANSLATION_GLOSSARY_SNAPSHOT_INTERVAL",
+        ),
+    )
 
 
 class CrawlIndexProfile(PersistedModel):

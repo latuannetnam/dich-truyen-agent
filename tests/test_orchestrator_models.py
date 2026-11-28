@@ -160,3 +160,61 @@ def test_package_version_and_quota_validation(tmp_path: Path) -> None:
         OrchestratorConfig(workspace_root=tmp_path, quota_floor_weekly=-0.1)
     with pytest.raises(ValueError):
         OrchestratorConfig(workspace_root=tmp_path, seed_chapters=-1)
+
+
+def test_translation_settings_glossary_snapshot_interval_env_and_dotenv(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pydantic import ValidationError
+    from dich_truyen_agent.models import TranslationSettings
+
+    monkeypatch.delenv("DICH_TRUYEN_GLOSSARY_SNAPSHOT_INTERVAL", raising=False)
+    monkeypatch.delenv(
+        "DICH_TRUYEN_TRANSLATION_GLOSSARY_SNAPSHOT_INTERVAL", raising=False
+    )
+
+    assert TranslationSettings(_env_file=None).glossary_snapshot_interval == 50
+    assert (
+        TranslationSettings(
+            _env_file=None, glossary_snapshot_interval=7
+        ).glossary_snapshot_interval
+        == 7
+    )
+
+    # Unprefixed documented env var in OS environment
+    monkeypatch.setenv("DICH_TRUYEN_GLOSSARY_SNAPSHOT_INTERVAL", "12")
+    assert TranslationSettings(_env_file=None).glossary_snapshot_interval == 12
+    monkeypatch.delenv("DICH_TRUYEN_GLOSSARY_SNAPSHOT_INTERVAL", raising=False)
+
+    # Prefixed env var in OS environment
+    monkeypatch.setenv("DICH_TRUYEN_TRANSLATION_GLOSSARY_SNAPSHOT_INTERVAL", "25")
+    assert TranslationSettings(_env_file=None).glossary_snapshot_interval == 25
+    monkeypatch.delenv(
+        "DICH_TRUYEN_TRANSLATION_GLOSSARY_SNAPSHOT_INTERVAL", raising=False
+    )
+
+    # Unprefixed documented env var in .env
+    dotenv_unprefixed = tmp_path / "unprefixed.env"
+    dotenv_unprefixed.write_text(
+        "DICH_TRUYEN_GLOSSARY_SNAPSHOT_INTERVAL=15\n", encoding="utf-8"
+    )
+    assert (
+        TranslationSettings(_env_file=dotenv_unprefixed).glossary_snapshot_interval
+        == 15
+    )
+
+    # Prefixed env var in .env
+    dotenv_prefixed = tmp_path / "prefixed.env"
+    dotenv_prefixed.write_text(
+        "DICH_TRUYEN_TRANSLATION_GLOSSARY_SNAPSHOT_INTERVAL=30\n", encoding="utf-8"
+    )
+    assert (
+        TranslationSettings(_env_file=dotenv_prefixed).glossary_snapshot_interval == 30
+    )
+
+    # Zero is permitted (disables periodic snapshots), negative is rejected
+    monkeypatch.setenv("DICH_TRUYEN_GLOSSARY_SNAPSHOT_INTERVAL", "0")
+    assert TranslationSettings(_env_file=None).glossary_snapshot_interval == 0
+    monkeypatch.setenv("DICH_TRUYEN_GLOSSARY_SNAPSHOT_INTERVAL", "-1")
+    with pytest.raises(ValidationError):
+        TranslationSettings(_env_file=None)

@@ -193,3 +193,56 @@ def test_metadata_node_embeds_persona_instructions_and_uses_escalation_model(
     assert "Do NOT alter any other fields in `book.yaml`" in meta_prompt
     meta_call = next(c for c in runner.calls if c.phase == "metadata_translation")
     assert meta_call.model == "gemini-4-neon-medium"
+
+
+def test_metadata_node_detects_quota_exhaustion_in_data_error_despite_stderr_detail(
+    tmp_path: Path,
+) -> None:
+    from datetime import UTC, datetime
+    from dich_truyen_agent.orchestrator.runners.base import HarnessRunResult
+
+    wf = build_crawl_approved_workspace(tmp_path / "ws_meta_quota", chapter_count=1)
+    ops = WorkspaceOps()
+
+    meta = load_yaml_model(wf.book, BookMetadata)
+    atomic_write_yaml(
+        wf.book,
+        meta.model_copy(
+            update={
+                "author": "长亭空省",
+                "translated_title": None,
+                "translated_author": None,
+            }
+        ),
+    )
+
+    now = datetime.now(UTC)
+    log_dir = wf.root / "reports" / "harness"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    runner = MockRunner(
+        scripted_outcomes=[
+            HarnessRunResult(
+                exit_code=1,
+                started_at=now,
+                ended_at=now,
+                stdout_path=log_dir / "out.ndjson",
+                stderr_path=log_dir / "err.log",
+                failure_detail="DeprecationWarning: unrelated stderr noise",
+                data={"status": "ERROR", "error": "429 RESOURCE_EXHAUSTED"},
+            )
+        ]
+    )
+
+    config = OrchestratorConfig(
+        workspace_root=wf.root,
+        start_at="translate",
+        stop_after="translate",
+        batch_size=1,
+        quota_auto_wait_5h=False,
+    )
+    gr = GraphRunner(ops, runner, config)
+    outcome = gr.run()
+
+    assert outcome.status == "paused"
+    assert outcome.exit_code == 2
+    assert outcome.error_code == "quota_5h_floor"
