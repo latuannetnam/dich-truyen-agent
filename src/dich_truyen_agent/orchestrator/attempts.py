@@ -50,6 +50,20 @@ class AttemptJournal:
         self._save(records)
         return next_attempt
 
+    def release(self, run_id: str, item_id: int | str) -> None:
+        """Release the most recently reserved attempt when an infrastructure/quota fault occurs."""
+        records = self._load()
+        run_records = records.get(run_id)
+        if not run_records:
+            return
+        key = str(item_id)
+        current = run_records.get(key, 0)
+        if current <= 1:
+            run_records.pop(key, None)
+        else:
+            run_records[key] = current - 1
+        self._save(records)
+
     def clear_run(self, run_id: str) -> None:
         records = self._load()
         if run_id in records:

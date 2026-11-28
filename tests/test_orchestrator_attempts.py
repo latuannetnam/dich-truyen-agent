@@ -40,3 +40,14 @@ def test_profile_repair_attempt_tracking(tmp_path: Path) -> None:
     assert journal.reserve("run-x", "profile_repair", limit=3) == 1
     assert journal.reserve("run-x", "profile_repair", limit=3) == 2
     assert journal.get_attempts("run-x", "profile_repair") == 2
+
+
+def test_attempt_release_restores_budget(tmp_path: Path) -> None:
+    journal = AttemptJournal(tmp_path / "attempts.json")
+    assert journal.reserve("run-q", "chapter_3", limit=3) == 1
+    assert journal.reserve("run-q", "chapter_3", limit=3) == 2
+    journal.release("run-q", "chapter_3")
+    assert journal.get_attempts("run-q", "chapter_3") == 1
+    # Releasing at 0 stays at 0 safely
+    journal.release("run-q", "chapter_99")
+    assert journal.get_attempts("run-q", "chapter_99") == 0
