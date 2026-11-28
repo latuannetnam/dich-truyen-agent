@@ -805,3 +805,19 @@ def test_normalize_cjk_punctuation_preserves_numbers_urls_and_quotes() -> None:
     assert (
         normalize_cjk_punctuation("Hắn nói；nàng gật đầu.") == "Hắn nói; nàng gật đầu."
     )
+    assert (
+        normalize_cjk_punctuation(
+            "Công pháp 《Âm Cốt Quyết》 và 〈Hồn Dẫn〉 【Phụ lục】〖Ghi chú〗〔Tác giả〕～\u3000hết."
+        )
+        == "Công pháp “Âm Cốt Quyết” và ‘Hồn Dẫn’ [Phụ lục][Ghi chú](Tác giả)~ hết."
+    )
+    from dich_truyen_agent.qa import CJK_REGEX
+
+    assert (
+        CJK_REGEX.findall(
+            normalize_cjk_punctuation(
+                "《Tiên Công Khai Vật》〈A〉【B】〖C〗〔D〕～\u3000"
+            )
+        )
+        == []
+    )

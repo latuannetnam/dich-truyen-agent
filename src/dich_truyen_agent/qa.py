@@ -186,7 +186,17 @@ def run_qa_check(workspace_root: Path) -> QAReport:
 
         # E. Completeness: missing terminal punctuation
         content = vi_text.strip()
-        while content and content[-1] in ('"', "”", "’", "'", "」", "』", ")", "}"):
+        while content and content[-1] in (
+            '"',
+            "”",
+            "’",
+            "'",
+            "」",
+            "』",
+            ")",
+            "]",
+            "}",
+        ):
             content = content[:-1].strip()
 
         if content and content[-1] not in (".", "!", "?", "…"):
