@@ -54,24 +54,27 @@ Call `view_file` simultaneously on `style_path` (when provided on Turn 1), `raw_
      - **Show, don't report:** prefer concrete, embodied, sensory phrasing over flat narration.
 4. **Consistency:**
    - Apply every mapping from `glossary_context_path` exactly. NEVER use any term listed under `rejected_aliases`.
+   - Treat `narrator_pronoun` (third-person narration pronoun for `他/她/它`) and `dialogue_pronouns` (speech address pairs for `我/你`) on any entry in `glossary_context_path` as binding rules across chapters and batches. Only fall back to the `style.yaml` pronoun matrix and `prev_tail_path` when those fields are absent (`null`).
    - Match the pronoun style and narrative voice of `prev_tail_path` for continuity.
 5. **Mental self-check (internal only - do NOT call `view_file` on `staged_txt`):**
    - Line 1 starts with `# Chương <chapter_id>: <Title Vi>` and line 2 is blank.
    - Full Vietnamese diacritics throughout (no ASCII-only or diacritic-stripped words, except deliberate slurred-speech rendering).
    - Zero Chinese residue (no CJK ideographs, bilingual annotations, or translator notes in `staged_txt`).
    - Zero leaked English helper words (the, and, but, of, with, here, now, okay, etc.).
-   - Register, emotional fidelity, prose rhythm, and natural dialogue voice match `style.yaml`.
+   - Register, emotional fidelity, prose rhythm, and natural dialogue voice match `style.yaml` (never leak modern pronouns such as `tôi`, `chúng tôi`, `anh ấy`, `cô ấy`, `anh ta`, `cô ta` in archaic/xianxia stories).
    - Zero `rejected_aliases` used; length proportional to raw source.
 6. **Parallel Write:**
    - Call `write_to_file` to write `staged_txt`.
-   - In the same turn, call `write_to_file` to write `staged_yaml` ONLY if you coined new Chinese names / factions / items / cultivation terms not in `glossary_context_path`:
+   - In the same turn, call `write_to_file` to write `staged_yaml` if you coined new Chinese names / factions / items / cultivation terms not in `glossary_context_path`, OR if an existing `character` entry in `glossary_context_path` lacks `narrator_pronoun` or `dialogue_pronouns` and now appears or speaks directly in this chapter (keep its exact `translation` from `glossary_context_path` and backfill `narrator_pronoun` / `dialogue_pronouns` cleanly):
      ```yaml
      [Chinese Term]:
        translation: "[Vietnamese Mapping]"
        category: "[character|sect|location|item|cultivation|other]"
+       narrator_pronoun: "[Required when category=character: e.g. hắn | ông ta | lão | nàng | nó]"
+       dialogue_pronouns: "[Recommended when character speaks: e.g. với <Chính>: ta - ngươi]"
        note: "[Optional context]"
      ```
-     If there are zero new proposals, **do not** create `staged_yaml`.
+     If there are zero new proposals or pronoun backfills, **do not** create `staged_yaml`.
 7. **Return JSON immediately:**
 
 **On success - return ONLY this JSON block, nothing before or after:**

@@ -14,7 +14,18 @@ guidelines:
   hoặc đảo ngữ để tăng tính cổ điển.
 - Lưu ý chuyển nghĩa các danh từ riêng, địa danh, tên pháp bảo theo hướng phiên âm
   hoặc dịch nghĩa phù hợp với ngữ cảnh cổ trang.
-- Dùng "hắn" thay cho "chàng" hoặc "anh ta".   
+- Dùng "hắn" thay cho "chàng" hoặc "anh ta".
+- Tuân thủ nghiêm ngặt `narrator_pronoun` và `dialogue_pronouns` trong `glossary_context_path` (nếu đã khóa cho nhân vật); chỉ tự suy luận khi chưa có quy ước.
+- >-
+  Ma trận đại từ ngôi kể chuẩn cổ trang cho nhân vật chưa có trong glossary:
+  nam chính "hắn", nữ trẻ/đồng bối "nàng", nam phụ đồng bối/đối thủ trẻ "gã" hoặc "y";
+  trưởng bối nam uy nghiêm/chính diện (phụ thân, trưởng lão, minh chủ) thống nhất "ông" hoặc "ông ta",
+  trưởng bối nam phản diện/âm ngoan dùng "lão", trưởng bối nữ dùng "bà" hoặc "phu nhân";
+  linh thú chưa hóa hình dùng "nó" (hoặc đại từ riêng ghi trong glossary);
+  vợ chồng cổ trang xưng hô "ta / thiếp - chàng / phu quân / đương gia".
+- >-
+  TUYỆT ĐỐI CẤM đại từ hiện đại trong văn tiên hiệp: "tôi", "chúng tôi",
+  "anh ấy", "cô ấy", "anh ta", "cô ta", "cậu ta", và cặp "ông - tôi" giữa vợ chồng.
 vocabulary:
   修炼: tu luyện
   灵气: linh khí

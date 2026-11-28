@@ -230,7 +230,8 @@ The chapter translator receives these paths:
 - `glossary_context_path`: a chapter-specific glossary context file (`< 2 KB`).
 - `prev_tail_path`: a bounded excerpt (`staging/chuong-NNNN-prev-tail.txt`) containing
   line 1 plus trailing lines of promoted Vietnamese chapter `N-1` up to `1,800`
-  characters, or `null` for chapter 1.
+  characters on warm batch turns (expanded to `3,000` characters on cold-start /
+  batch-opening turns), or `null` for chapter 1.
 
 While `next-translation-work-item` retains `glossary_path` and `prev_translation_path`
 for CLI/test backward compatibility, the orchestrator omits global `glossary.yaml` and
@@ -510,15 +511,18 @@ ask the agent to lock canonical translations for important terms.
 
 During translation, `prepare-translation-context` writes a bounded
 `staging/chuong-NNNN-glossary-context.yaml` file for the next chapter. It lists
-glossary terms found in that raw chapter and any rejected aliases from unresolved
+glossary terms found in that raw chapter—including optional character pronoun anchors
+(`narrator_pronoun` and `dialogue_pronouns`)—and any rejected aliases from unresolved
 conflict records.
 
 `promote-chapter` normalizes fullwidth CJK punctuation (`normalize_cjk_punctuation`)
 before computing hashes, blocks before writing to `translations/` if the staged draft
-proposes a conflicting mapping or uses a rejected alias, and compares existing vs
+proposes a conflicting mapping or uses a rejected alias, compares existing vs
 proposed translations using `normalize_glossary_translation()` (case- and
 whitespace-insensitive) so minor capitalization differences reuse the existing
-canonical entry without raising false conflicts. Periodic glossary snapshots
+canonical entry without raising false conflicts, and backfills missing `note`,
+`narrator_pronoun`, or `dialogue_pronouns` metadata when a character later speaks or
+acts directly. Periodic glossary snapshots
 (`checkpoints/glossary-snapshots/chapter-NNNN.yaml`) are written forward-only at
 Chapter 1 and every `glossary_snapshot_interval` chapters (default `50` via
 `TranslationSettings`), and per-chapter staging/attempt artifacts are cleaned up

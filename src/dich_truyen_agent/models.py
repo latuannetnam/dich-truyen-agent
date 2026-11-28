@@ -7,7 +7,14 @@ from pathlib import PurePosixPath
 from pathlib import Path
 from typing import Literal
 
-from pydantic import AliasChoices, BaseModel, ConfigDict, Field, model_validator
+from pydantic import (
+    AliasChoices,
+    BaseModel,
+    ConfigDict,
+    Field,
+    field_validator,
+    model_validator,
+)
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from dich_truyen_agent import __version__
@@ -462,6 +469,16 @@ class CrawlReport(PersistedModel):
     scope_summary: str | None = None
 
 
+def _normalize_optional_bounded_text(value: object, *, max_len: int) -> str | None:
+    """Normalize optional metadata strings and clamp overly verbose model output."""
+    if value is None:
+        return None
+    cleaned = " ".join(str(value).split())
+    if not cleaned:
+        return None
+    return cleaned[:max_len]
+
+
 class GlossaryTerm(PersistedModel):
     translation: str = Field(min_length=1)
     category: str = Field(
@@ -470,6 +487,18 @@ class GlossaryTerm(PersistedModel):
     source: str = Field(min_length=1)  # manual, initial_generation, chapter_N_proposal
     is_canonical: bool = Field(default=False)
     note: str | None = None
+    narrator_pronoun: str | None = None
+    dialogue_pronouns: str | None = None
+
+    @field_validator("narrator_pronoun", mode="before")
+    @classmethod
+    def _clean_narrator_pronoun(cls, value: object) -> str | None:
+        return _normalize_optional_bounded_text(value, max_len=80)
+
+    @field_validator("dialogue_pronouns", mode="before")
+    @classmethod
+    def _clean_dialogue_pronouns(cls, value: object) -> str | None:
+        return _normalize_optional_bounded_text(value, max_len=240)
 
 
 class BookGlossary(PersistedModel):
@@ -485,7 +514,19 @@ class GlossaryContextTerm(PersistedModel):
     source: str = Field(min_length=1)
     is_canonical: bool = Field(default=False)
     note: str | None = None
+    narrator_pronoun: str | None = None
+    dialogue_pronouns: str | None = None
     rejected_aliases: list[str] = Field(default_factory=list)
+
+    @field_validator("narrator_pronoun", mode="before")
+    @classmethod
+    def _clean_narrator_pronoun(cls, value: object) -> str | None:
+        return _normalize_optional_bounded_text(value, max_len=80)
+
+    @field_validator("dialogue_pronouns", mode="before")
+    @classmethod
+    def _clean_dialogue_pronouns(cls, value: object) -> str | None:
+        return _normalize_optional_bounded_text(value, max_len=240)
 
 
 class GlossaryContext(PersistedModel):
@@ -513,6 +554,7 @@ class QAFindingType(str, Enum):
     RESIDUE = "residue"
     LENGTH = "length"
     GLOSSARY = "glossary"
+    STYLE = "style"
 
 
 class QAFinding(PersistedModel):

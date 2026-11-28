@@ -17,6 +17,7 @@ from dich_truyen_agent.models import (
     QAFindingType,
     QAReport,
     StageStatus,
+    TranslationStyle,
 )
 from dich_truyen_agent.paths import workspace_paths
 from dich_truyen_agent.storage import load_yaml_model
@@ -27,6 +28,29 @@ logger = logging.getLogger(__name__)
 # \u4e00-\u9fff: CJK Unified Ideographs
 # \u3000-\u303f: CJK Symbols and Punctuation (e.g. 。, ，, 、; 「, 」)
 CJK_REGEX = re.compile(r"[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]")
+
+_MODERN_PRONOUN_MULTI_RE = re.compile(
+    r"(?<!\w)(?:anh ấy|cô ấy|chị ấy|cậu ấy|anh ta|cô ta|cậu ta|chúng tôi|bọn tôi|tụi tôi)(?!\w)",
+    re.IGNORECASE,
+)
+_MODERN_PRONOUN_INITIAL_TOI_RE = re.compile(
+    r"(?:^|[“\"‘'(\n—-])\s*(Tôi)\s+(?!(?:luyện|tớ|vôi|thép|đòi)(?!\w))"
+)
+
+
+def _find_archaic_modern_pronoun_hits(vi_text: str) -> list[tuple[int, str, str]]:
+    """Detect unambiguous modern Vietnamese pronouns inside archaic chapter prose."""
+    hits: list[tuple[int, str, str]] = []
+    for line_idx, line in enumerate(vi_text.splitlines()[1:], start=2):
+        for match in _MODERN_PRONOUN_MULTI_RE.finditer(line):
+            start = max(0, match.start() - 15)
+            end = min(len(line), match.end() + 15)
+            hits.append((line_idx, match.group(0), f"...{line[start:end]}..."))
+        for match in _MODERN_PRONOUN_INITIAL_TOI_RE.finditer(line):
+            start = max(0, match.start(1) - 15)
+            end = min(len(line), match.end(1) + 15)
+            hits.append((line_idx, match.group(1), f"...{line[start:end]}..."))
+    return hits
 
 
 def run_qa_check(workspace_root: Path) -> QAReport:
@@ -46,6 +70,13 @@ def run_qa_check(workspace_root: Path) -> QAReport:
     if paths.state.is_file():
         book_state = load_yaml_model(paths.state, BookState)
     state_map = {c.chapter_id: c for c in book_state.chapters} if book_state else {}
+
+    style: TranslationStyle | None = None
+    if paths.style.is_file():
+        try:
+            style = load_yaml_model(paths.style, TranslationStyle)
+        except Exception:
+            style = None
 
     # 2. Sequential order & gap verification
     chapter_ids = [entry.chapter_id for entry in catalog.chapters]
@@ -280,6 +311,29 @@ def run_qa_check(workspace_root: Path) -> QAReport:
                         finding_type=QAFindingType.GLOSSARY,
                         severity="warning",
                         message=f"Failed to build glossary context for alias check: {e}",
+                    )
+                )
+
+        # G2. Style guardrail: modern pronouns inside archaic/xianxia prose
+        if style is not None and style.tone == "archaic":
+            pronoun_hits = _find_archaic_modern_pronoun_hits(vi_text)
+            if pronoun_hits:
+                first_line, first_token, first_snippet = pronoun_hits[0]
+                findings.append(
+                    QAFinding(
+                        chapter_id=cid,
+                        finding_type=QAFindingType.STYLE,
+                        severity="warning",
+                        message=(
+                            f"Modern pronoun usage in archaic style ({len(pronoun_hits)} match(es), "
+                            f"first '{first_token}' at line {first_line})."
+                        ),
+                        details={
+                            "count": len(pronoun_hits),
+                            "first_line": first_line,
+                            "first_token": first_token,
+                            "snippet": first_snippet,
+                        },
                     )
                 )
 

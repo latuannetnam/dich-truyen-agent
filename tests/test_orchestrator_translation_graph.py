@@ -614,3 +614,95 @@ def test_translate_node_detects_quota_exhaustion_in_data_error_despite_stderr_de
     assert outcome.exit_code == 2
     assert outcome.error_code == "quota_5h_floor"
     assert gr.journal.get_attempts(config.run_id, "chapter_1") == 0
+
+
+def test_translate_node_adaptive_prev_tail_cold_vs_warm_turns(tmp_path: Path) -> None:
+    from datetime import UTC, datetime
+    from dich_truyen_agent.orchestrator.runners.base import HarnessRunResult
+
+    fix = TranslationGraphFixture(tmp_path, chapter_count=3)
+    now = datetime.now(UTC)
+    seen_tail_lengths: list[tuple[int, int]] = []
+
+    class FakeSession:
+        def __init__(self) -> None:
+            self.closed = False
+
+        def send_turn(
+            self, prompt: str, *, timeout_seconds: int = 1800
+        ) -> HarnessRunResult:
+            del timeout_seconds
+            ch_id = int(
+                next(
+                    line.split(":", 1)[1].strip()
+                    for line in prompt.splitlines()
+                    if line.startswith("chapter_id:")
+                )
+            )
+            tail_str = next(
+                line.split(":", 1)[1].strip()
+                for line in prompt.splitlines()
+                if line.startswith("prev_tail_path:")
+            )
+            staged_txt = Path(
+                next(
+                    line.split(":", 1)[1].strip()
+                    for line in prompt.splitlines()
+                    if line.startswith("staged_txt:")
+                )
+            )
+            if tail_str != "null":
+                seen_tail_lengths.append(
+                    (ch_id, len(Path(tail_str).read_text(encoding="utf-8")))
+                )
+            # Write long prose (~2,700 chars across multiple lines) so 1800 vs 3000 differs clearly
+            lines = [f"# Chương {ch_id}: Tiêu đề {ch_id}", ""] + [
+                f"Đoạn văn thứ {i} dài đủ để kiểm tra độ dài prev-tail khi chuyển batch."
+                for i in range(40)
+            ]
+            staged_txt.parent.mkdir(parents=True, exist_ok=True)
+            staged_txt.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            log_dir = fix.wf.root / "reports" / "harness"
+            log_dir.mkdir(parents=True, exist_ok=True)
+            return HarnessRunResult(
+                exit_code=0,
+                started_at=now,
+                ended_at=now,
+                stdout_path=log_dir / f"s_{ch_id}.ndjson",
+                stderr_path=log_dir / f"s_{ch_id}.log",
+                conversation_id="sess-adaptive",
+                step_count=2,
+                data={
+                    "status": "success",
+                    "chapter_id": ch_id,
+                    "title_vi": f"Tiêu đề {ch_id}",
+                    "character_count": 2000,
+                    "proposals_count": 0,
+                },
+            )
+
+        def close(self, *, timeout_seconds: float = 5.0) -> None:
+            del timeout_seconds
+            self.closed = True
+
+    class FakeStreamRunner(MockRunner):
+        def open_translation_session(self, **kwargs):
+            del kwargs
+            return FakeSession()
+
+    # Batch 1 translates Ch.1..2 (warm session: Ch.2 uses session_turns=1 <= 1800 chars).
+    # Batch 2 translates Ch.3 (cold start: session_turns=0 expands prev-tail up to 3000 chars).
+    config = OrchestratorConfig(
+        workspace_root=fix.wf.root,
+        start_at="translate",
+        stop_after="translate",
+        batch_size=2,
+        seed_chapters=0,
+    )
+    gr = GraphRunner(fix.ops, FakeStreamRunner(), config)
+    outcome = gr.run()
+    assert outcome.status == "completed"
+    # Ch.2 (warm in Batch 1) stayed bounded near <= 1900 chars; Ch.3 (cold start of Batch 2) > 2200 chars
+    len_by_ch = dict(seen_tail_lengths)
+    assert len_by_ch[2] <= 1900
+    assert len_by_ch[3] > 2200

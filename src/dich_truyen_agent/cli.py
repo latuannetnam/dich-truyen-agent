@@ -415,6 +415,12 @@ def run_command(args: argparse.Namespace) -> OperationResult:
                         source=f"chapter_{args.chapter_id}_proposal",
                         is_canonical=False,
                         note=data.get("note"),
+                        narrator_pronoun=(
+                            data.get("narrator_pronoun") or data.get("pronoun")
+                        ),
+                        dialogue_pronouns=(
+                            data.get("dialogue_pronouns") or data.get("address")
+                        ),
                     )
                 result = merge_glossary_proposals(
                     args.workspace, args.chapter_id, proposals

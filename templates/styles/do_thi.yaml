@@ -23,6 +23,7 @@ emotion_guidelines:
 voice_guidelines:
 - Lời thoại tự nhiên, đúng vai vế và quan hệ (sếp–nhân viên, bạn bè, người yêu).
 - Mỗi nhân vật một giọng riêng; giữ nét hóm hỉnh hay lạnh lùng bằng tiếng Việt đời thường.
+- Tuân thủ nhất quán `narrator_pronoun` và `dialogue_pronouns` từ `glossary_context_path` xuyên suốt các chương và batch.
 rhythm_guidelines:
 - Đối thoại nhịp nhanh, gọn; đoạn miêu tả nội tâm nhịp chậm hơn, mềm mại.
 - Tránh để mọi câu cùng độ dài; tạo nhịp điệu theo mạch cảm xúc của cảnh.

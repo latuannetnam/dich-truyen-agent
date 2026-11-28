@@ -152,6 +152,13 @@ def test_tien_hiep_profile_has_register_and_craft() -> None:
     # existing archaic content preserved
     assert style.tone == "archaic"
     assert "修炼" in style.vocabulary
+    joined = "\n".join(style.guidelines)
+    assert "narrator_pronoun" in joined
+    assert "TUYỆT ĐỐI CẤM" in joined
+
+    for profile_name in ("do_thi", "mat_the", "general"):
+        other = load_style(Path.cwd() / "templates" / "styles" / f"{profile_name}.yaml")
+        assert any("narrator_pronoun" in line for line in other.voice_guidelines)
 
 
 def test_snapshot_isolated_from_template_changes(tmp_path: Path) -> None:

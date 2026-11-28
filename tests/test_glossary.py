@@ -472,3 +472,90 @@ def test_case_insensitive_glossary_proposal_does_not_conflict(
 
     glossary = load_yaml_model(paths.glossary, BookGlossary)
     assert glossary.terms["听幽祖师"].translation == "Thính U Tổ sư"
+
+
+def test_glossary_pronoun_fields_validation_context_and_backfill(
+    tmp_path: Path,
+) -> None:
+    from dich_truyen_agent.glossary import (
+        build_chapter_glossary_context,
+        initialize_glossary_file,
+        merge_glossary_proposals,
+        prepare_glossary_merge,
+    )
+
+    workspace = tmp_path / "books" / "pronoun-demo"
+    paths = workspace_paths(workspace.parent, workspace.name)
+    paths.staging.mkdir(parents=True, exist_ok=True)
+    paths.glossary_snapshots.mkdir(parents=True, exist_ok=True)
+
+    # Validation normalizes whitespace and safely truncates long text
+    long_term = GlossaryTerm(
+        translation="Lý Viêm Phong",
+        category="character",
+        source="ch1",
+        narrator_pronoun="  ông   ta  " + ("x" * 100),
+        dialogue_pronouns="   " + ("a " * 200),
+    )
+    assert long_term.narrator_pronoun is not None
+    assert len(long_term.narrator_pronoun) == 80
+    assert long_term.narrator_pronoun.startswith("ông ta ")
+    assert long_term.dialogue_pronouns is not None
+    assert len(long_term.dialogue_pronouns) == 240
+
+    blank_term = GlossaryTerm(
+        translation="Lý Thiên Mệnh",
+        category="character",
+        source="ch1",
+        narrator_pronoun="   ",
+        dialogue_pronouns="",
+    )
+    assert blank_term.narrator_pronoun is None
+    assert blank_term.dialogue_pronouns is None
+
+    # Initial glossary stores Lý Viêm Phong without pronouns
+    initialize_glossary_file(
+        workspace,
+        {
+            "李炎枫": {
+                "translation": "Lý Viêm Phong",
+                "category": "character",
+                "note": "Thành chủ",
+            }
+        },
+    )
+
+    # Chapter 3 backfills pronouns without overwriting existing note
+    backfill = {
+        "李炎枫": GlossaryTerm(
+            translation="Lý Viêm Phong",
+            category="character",
+            source="chapter_3_proposal",
+            note="Ghi chú mới không được ghi đè",
+            narrator_pronoun="ông ta",
+            dialogue_pronouns="với Lý Thiên Mệnh: ta - con",
+        )
+    }
+    prepared, _ = prepare_glossary_merge(workspace, 3, backfill)
+    assert prepared.terms["李炎枫"].note == "Thành chủ"
+    assert prepared.terms["李炎枫"].narrator_pronoun == "ông ta"
+    assert prepared.terms["李炎枫"].dialogue_pronouns == "với Lý Thiên Mệnh: ta - con"
+
+    merge_res = merge_glossary_proposals(workspace, 3, backfill)
+    assert merge_res.status is OperationStatus.OK
+
+    # Later chapter tries overwriting existing narrator_pronoun -> preserved!
+    later = {
+        "李炎枫": GlossaryTerm(
+            translation="Lý Viêm Phong",
+            category="character",
+            source="chapter_11_proposal",
+            narrator_pronoun="hắn ta",
+            dialogue_pronouns="khác",
+        )
+    }
+    merge_glossary_proposals(workspace, 11, later)
+
+    ctx = build_chapter_glossary_context(workspace, 11, "李炎枫 bước ra.")
+    assert ctx.terms["李炎枫"].narrator_pronoun == "ông ta"
+    assert ctx.terms["李炎枫"].dialogue_pronouns == "với Lý Thiên Mệnh: ta - con"

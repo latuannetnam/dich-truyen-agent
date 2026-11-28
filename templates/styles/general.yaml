@@ -22,6 +22,7 @@ voice_guidelines:
 - >-
   Mỗi nhân vật có giọng riêng; giữ nét tinh nghịch, do dự, nóng nảy bằng phương tiện
   tiếng Việt tự nhiên.
+- Tuân thủ nhất quán `narrator_pronoun` và `dialogue_pronouns` từ `glossary_context_path` xuyên suốt các chương và batch.
 rhythm_guidelines:
 - >-
   Thay đổi độ dài câu theo nhịp cảnh: câu ngắn, dồn dập trong cảnh hành động; câu dài,

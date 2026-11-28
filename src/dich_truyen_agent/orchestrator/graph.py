@@ -50,6 +50,7 @@ from dich_truyen_agent.orchestrator.workspace_ops import WorkspaceOps
 from dich_truyen_agent.paths import find_project_root, workspace_paths
 from dich_truyen_agent.storage import atomic_write_yaml, load_yaml_model, sha256_file
 from dich_truyen_agent.workspace import (
+    _write_prev_tail_excerpt,
     get_staging_paths,
     next_translation_work_item,
     promote_chapter_translation,
@@ -1114,6 +1115,14 @@ def build_orchestrator_graph(
                             )
                             session_model = model
                             session_turns = 0
+                        prev_path_val = work_data.get("prev_translation_path")
+                        if chapter_id > 1 and session_turns == 0 and prev_path_val:
+                            _write_prev_tail_excerpt(
+                                paths,
+                                chapter_id,
+                                Path(prev_path_val),
+                                max_chars=3000,
+                            )
                         prompt = _build_translation_prompt(
                             project_root,
                             chapter_id,
@@ -1126,6 +1135,14 @@ def build_orchestrator_graph(
                         res = session.send_turn(prompt, timeout_seconds=timeout)
                         session_turns += 1
                     else:
+                        prev_path_val = work_data.get("prev_translation_path")
+                        if chapter_id > 1 and prev_path_val:
+                            _write_prev_tail_excerpt(
+                                paths,
+                                chapter_id,
+                                Path(prev_path_val),
+                                max_chars=3000,
+                            )
                         prompt = _build_translation_prompt(
                             project_root,
                             chapter_id,

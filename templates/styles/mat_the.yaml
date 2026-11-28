@@ -26,6 +26,7 @@ emotion_guidelines:
 voice_guidelines:
 - Lời thoại lúc nguy cấp nên ngắn, gấp, có thể vụn vỡ; phản ánh cảm xúc tức thời.
 - Mỗi nhân vật một giọng; giữ nét hài, cộc cằn, ngây ngô bằng tiếng Việt đời thường.
+- Tuân thủ nhất quán `narrator_pronoun` và `dialogue_pronouns` từ `glossary_context_path` xuyên suốt các chương và batch.
 rhythm_guidelines:
 - Cảnh chiến đấu/chạy trốn dùng câu ngắn, dồn dập, ngắt nhịp nhanh để tăng độ căng.
 - Cảnh nghỉ, hồi tưởng dùng câu dài hơn, chậm lại; tạo tương phản nhịp điệu rõ rệt.

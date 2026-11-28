@@ -535,6 +535,12 @@ def promote_chapter_translation(
                             source=f"chapter_{chapter_id}_proposal",
                             is_canonical=False,
                             note=data.get("note"),
+                            narrator_pronoun=(
+                                data.get("narrator_pronoun") or data.get("pronoun")
+                            ),
+                            dialogue_pronouns=(
+                                data.get("dialogue_pronouns") or data.get("address")
+                            ),
                         )
             except Exception as e:
                 return OperationResult(

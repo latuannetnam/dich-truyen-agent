@@ -24,6 +24,19 @@ def normalize_glossary_translation(value: str) -> str:
     return " ".join(value.split()).casefold()
 
 
+def _backfill_glossary_metadata(
+    existing: GlossaryTerm,
+    proposed: GlossaryTerm,
+) -> None:
+    """Backfill unset descriptive and pronoun metadata without overwriting existing values."""
+    if proposed.note and not existing.note:
+        existing.note = proposed.note
+    if proposed.narrator_pronoun and not existing.narrator_pronoun:
+        existing.narrator_pronoun = proposed.narrator_pronoun
+    if proposed.dialogue_pronouns and not existing.dialogue_pronouns:
+        existing.dialogue_pronouns = proposed.dialogue_pronouns
+
+
 def _load_glossary(paths) -> BookGlossary:
     if paths.glossary.is_file():
         return load_yaml_model(paths.glossary, BookGlossary)
@@ -91,6 +104,8 @@ def build_chapter_glossary_context(
             source=glossary_term.source,
             is_canonical=glossary_term.is_canonical,
             note=glossary_term.note,
+            narrator_pronoun=glossary_term.narrator_pronoun,
+            dialogue_pronouns=glossary_term.dialogue_pronouns,
             rejected_aliases=aliases.get(term, []),
         )
 
@@ -258,6 +273,8 @@ def initialize_glossary_file(
                 source="initial_generation",
                 is_canonical=False,
                 note=data.get("note"),
+                narrator_pronoun=data.get("narrator_pronoun") or data.get("pronoun"),
+                dialogue_pronouns=data.get("dialogue_pronouns") or data.get("address"),
             )
             glossary_terms[term] = glossary_term
 
@@ -307,8 +324,7 @@ def prepare_glossary_merge(
             if normalize_glossary_translation(
                 existing_term.translation
             ) == normalize_glossary_translation(proposed_term.translation):
-                if proposed_term.note and not existing_term.note:
-                    existing_term.note = proposed_term.note
+                _backfill_glossary_metadata(existing_term, proposed_term)
             else:
                 conflict = GlossaryConflict(
                     term=term,
@@ -372,9 +388,8 @@ def merge_glossary_proposals(
                 if normalize_glossary_translation(
                     existing_term.translation
                 ) == normalize_glossary_translation(proposed_term.translation):
-                    # Duplicate identical term - skip, but can update note if present
-                    if proposed_term.note and not existing_term.note:
-                        existing_term.note = proposed_term.note
+                    # Duplicate identical term - preserve canonical text while backfilling missing metadata
+                    _backfill_glossary_metadata(existing_term, proposed_term)
                 else:
                     # Mismatching translation! Preserved existing (prioritizing is_canonical)
                     # Create conflict record

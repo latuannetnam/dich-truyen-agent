@@ -802,3 +802,68 @@ def test_qa_accepts_chapters_ending_with_single_closing_quotes(
     report = run_qa_check(qa_workspace)
     assert report.summary["passed"] is True
     assert report.summary["warning_count"] == 0
+
+
+def test_qa_flags_modern_pronouns_only_in_archaic_style(qa_workspace: Path) -> None:
+    paths = workspace_paths(qa_workspace.parent, qa_workspace.name)
+    archaic_style = TranslationStyle(
+        name="tien_hiep",
+        description="Archaic",
+        guidelines=[],
+        vocabulary={},
+        tone="archaic",
+        examples=[],
+    )
+    atomic_write_yaml(paths.style, archaic_style)
+
+    (paths.raw / "0001-c1.txt").write_text("Raw 1", encoding="utf-8")
+    (paths.raw / "0002-c2.txt").write_text("Raw 2", encoding="utf-8")
+    # Ch.1 uses modern pronouns ("anh ấy", utterance-initial "Tôi")
+    (paths.translations / "0001-c1.txt").write_text(
+        '# Chương 1: Trôi\n\nHắn nhìn anh ấy rồi đáp: "Tôi không đi đâu."',
+        encoding="utf-8",
+    )
+    # Ch.2 uses valid archaic Vietnamese idioms ("tôi luyện", "tôi tớ") -> must NOT trigger
+    (paths.translations / "0002-c2.txt").write_text(
+        "# Chương 2: Chuẩn\n\nMọi gian khổ đều là tôi luyện, đám tôi tớ đều kính sợ hắn.",
+        encoding="utf-8",
+    )
+
+    book_state = BookState(
+        chapters=[
+            ChapterState(
+                chapter_id=1,
+                translation={
+                    "status": StageStatus.COMPLETED,
+                    "canonical_path": "translations/0001-c1.txt",
+                    "sha256": "dummy1",
+                },
+            ),
+            ChapterState(
+                chapter_id=2,
+                translation={
+                    "status": StageStatus.COMPLETED,
+                    "canonical_path": "translations/0002-c2.txt",
+                    "sha256": "dummy2",
+                },
+            ),
+        ]
+    )
+    atomic_write_yaml(paths.state, book_state)
+
+    report = run_qa_check(qa_workspace)
+    style_findings = [
+        f for f in report.findings if f.finding_type == QAFindingType.STYLE
+    ]
+    assert len(style_findings) == 1
+    assert style_findings[0].chapter_id == 1
+    assert style_findings[0].severity == "warning"
+    assert style_findings[0].details["count"] == 2
+
+    # Non-archaic styles (e.g. modern-natural) must allow modern pronouns
+    modern_style = archaic_style.model_copy(update={"tone": "modern-natural"})
+    atomic_write_yaml(paths.style, modern_style)
+    report_modern = run_qa_check(qa_workspace)
+    assert [
+        f for f in report_modern.findings if f.finding_type == QAFindingType.STYLE
+    ] == []

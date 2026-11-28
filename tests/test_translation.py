@@ -821,3 +821,59 @@ def test_normalize_cjk_punctuation_preserves_numbers_urls_and_quotes() -> None:
         )
         == []
     )
+
+
+def test_promote_chapter_persists_and_backfills_pronouns(
+    test_workspace: Path,
+) -> None:
+    from dich_truyen_agent.glossary import build_chapter_glossary_context
+
+    paths = workspace_paths(test_workspace.parent, test_workspace.name)
+    (paths.raw / "0001-chuong-0001.txt").write_text(
+        "李天命 và 李炎枫", encoding="utf-8"
+    )
+    (paths.raw / "0002-chuong-0002.txt").write_text(
+        "李炎枫 nhìn 李天命", encoding="utf-8"
+    )
+
+    staged_txt_1 = paths.staging / "chuong-0001-staged.txt"
+    staged_yaml_1 = paths.staging / "chuong-0001-proposals.yaml"
+    staged_txt_1.write_text("# Chương 1: Khởi đầu\n\nHắn mở mắt.", encoding="utf-8")
+    staged_yaml_1.write_text(
+        "李天命:\n"
+        "  translation: Lý Thiên Mệnh\n"
+        "  category: character\n"
+        "  pronoun: hắn\n"
+        "  address: 'với Lý Viêm Phong: con - phụ thân'\n"
+        "李炎枫:\n"
+        "  translation: Lý Viêm Phong\n"
+        "  category: character\n"
+        "  note: Thành chủ\n",
+        encoding="utf-8",
+    )
+    res1 = promote_chapter_translation(test_workspace, 1)
+    assert res1.status is OperationStatus.OK
+
+    # Ch.2 backfills Lý Viêm Phong's pronouns without overwriting note
+    staged_txt_2 = paths.staging / "chuong-0002-staged.txt"
+    staged_yaml_2 = paths.staging / "chuong-0002-proposals.yaml"
+    staged_txt_2.write_text("# Chương 2: Phụ tử\n\nÔng ta nhìn con.", encoding="utf-8")
+    staged_yaml_2.write_text(
+        "李炎枫:\n"
+        "  translation: Lý Viêm Phong\n"
+        "  category: character\n"
+        "  narrator_pronoun: ông ta\n"
+        "  dialogue_pronouns: 'với Lý Thiên Mệnh: ta - con/nghịch tử'\n",
+        encoding="utf-8",
+    )
+    res2 = promote_chapter_translation(test_workspace, 2)
+    assert res2.status is OperationStatus.OK
+
+    ctx = build_chapter_glossary_context(test_workspace, 2, "李炎枫 và 李天命")
+    assert ctx.terms["李天命"].narrator_pronoun == "hắn"
+    assert ctx.terms["李天命"].dialogue_pronouns == "với Lý Viêm Phong: con - phụ thân"
+    assert ctx.terms["李炎枫"].narrator_pronoun == "ông ta"
+    assert (
+        ctx.terms["李炎枫"].dialogue_pronouns == "với Lý Thiên Mệnh: ta - con/nghịch tử"
+    )
+    assert ctx.terms["李炎枫"].note == "Thành chủ"
