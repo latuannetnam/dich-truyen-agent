@@ -36,6 +36,34 @@ _MODERN_PRONOUN_MULTI_RE = re.compile(
 _MODERN_PRONOUN_INITIAL_TOI_RE = re.compile(
     r"(?:^|[“\"‘'(\n—-])\s*(Tôi)\s+(?!(?:luyện|tớ|vôi|thép|đòi)(?!\w))"
 )
+_INTRAWORD_CURLY_APOSTROPHE_RE = re.compile(r"(?<=\w)’(?=\w)")
+_TERMINAL_WRAPPERS = (
+    '"',
+    "”",
+    "’",
+    "'",
+    "」",
+    "』",
+    "》",
+    "〉",
+    ")",
+    "]",
+    "}",
+    "）",
+    "】",
+    "〗",
+    "〕",
+)
+_VI_TERMINAL_PUNCT = (".", "!", "?", "…")
+_RAW_TERMINAL_PUNCT = (".", "!", "?", "…", "。", "！", "？", "~", "～")
+
+
+def _strip_terminal_wrappers(text: str) -> str:
+    """Strip trailing whitespace and closing quotes/brackets from text."""
+    stripped = text.strip()
+    while stripped and stripped[-1] in _TERMINAL_WRAPPERS:
+        stripped = stripped[:-1].strip()
+    return stripped
 
 
 def _find_archaic_modern_pronoun_hits(vi_text: str) -> list[tuple[int, str, str]]:
@@ -179,6 +207,31 @@ def run_qa_check(workspace_root: Path) -> QAReport:
                 )
             )
 
+        curly_double = vi_text.count("“") - vi_text.count("”")
+        if curly_double != 0:
+            findings.append(
+                QAFinding(
+                    chapter_id=cid,
+                    finding_type=QAFindingType.STRUCTURAL,
+                    severity="warning",
+                    message=f"Unbalanced curly double quotes (“ vs ”: difference is {curly_double}).",
+                    details={"difference": curly_double},
+                )
+            )
+
+        vi_sq_clean = _INTRAWORD_CURLY_APOSTROPHE_RE.sub("", vi_text)
+        curly_single = vi_sq_clean.count("‘") - vi_sq_clean.count("’")
+        if curly_single != 0:
+            findings.append(
+                QAFinding(
+                    chapter_id=cid,
+                    finding_type=QAFindingType.STRUCTURAL,
+                    severity="warning",
+                    message=f"Unbalanced curly single quotes (‘ vs ’: difference is {curly_single}).",
+                    details={"difference": curly_single},
+                )
+            )
+
         cjk_quotes_1 = vi_text.count("「") - vi_text.count("」")
         if cjk_quotes_1 != 0:
             findings.append(
@@ -215,33 +268,36 @@ def run_qa_check(workspace_root: Path) -> QAReport:
                 )
             )
 
-        # E. Completeness: missing terminal punctuation
-        content = vi_text.strip()
-        while content and content[-1] in (
-            '"',
-            "”",
-            "’",
-            "'",
-            "」",
-            "』",
-            ")",
-            "]",
-            "}",
-        ):
-            content = content[:-1].strip()
+        # E. Completeness: missing terminal punctuation (source-aware)
+        content = _strip_terminal_wrappers(vi_text)
+        raw_ends_with_punct = True
+        is_short_ratio = False
+        if raw_text is not None:
+            raw_content = _strip_terminal_wrappers(raw_text)
+            raw_ends_with_punct = bool(
+                raw_content and raw_content[-1] in _RAW_TERMINAL_PUNCT
+            )
+            raw_stripped_len = len(raw_text.strip())
+            if raw_stripped_len > 0:
+                cjk_n = len(re.findall(r"[\u4e00-\u9fff]", raw_text))
+                if cjk_n >= 100 and (len(vi_text.strip()) / raw_stripped_len) < 1.8:
+                    is_short_ratio = True
 
-        if content and content[-1] not in (".", "!", "?", "…"):
-            # Avoid duplicate warnings on short strings that end with custom elements
-            if not content.endswith("..."):
-                findings.append(
-                    QAFinding(
-                        chapter_id=cid,
-                        finding_type=QAFindingType.STRUCTURAL,
-                        severity="warning",
-                        message=f"Chapter translation is missing terminal punctuation (ends with '{content[-1]}').",
-                        details={"ending_char": content[-1]},
-                    )
+        if (
+            content
+            and content[-1] not in _VI_TERMINAL_PUNCT
+            and not content.endswith("...")
+            and (raw_ends_with_punct or is_short_ratio)
+        ):
+            findings.append(
+                QAFinding(
+                    chapter_id=cid,
+                    finding_type=QAFindingType.STRUCTURAL,
+                    severity="warning",
+                    message=f"Chapter translation is missing terminal punctuation (ends with '{content[-1]}').",
+                    details={"ending_char": content[-1]},
                 )
+            )
 
         # F. Chinese Residue Check
         lines = vi_text.splitlines()

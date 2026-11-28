@@ -18,6 +18,28 @@ from dich_truyen_agent.scope import load_source_scope, validate_scope_catalog
 from dich_truyen_agent.storage import load_yaml_model
 
 
+def _is_catalog_ordinal_note(message: str) -> bool:
+    """Return True for non-blocking catalog ordinal quirks."""
+    return (
+        message.startswith("duplicate chapter ordinal:")
+        or message.startswith("clear numeric chapter gaps:")
+        or message == "chapter ordinals are not strictly increasing"
+        or message.endswith("chapters do not have parsed ordinals")
+    )
+
+
+def _route_catalog_warnings(
+    raw_warnings: list[str],
+    warnings: list[str],
+    catalog_notes: list[str],
+) -> None:
+    """Route non-blocking ordinal quirks into catalog_notes and keep real warnings."""
+    for warning in raw_warnings:
+        target = catalog_notes if _is_catalog_ordinal_note(warning) else warnings
+        if warning not in target:
+            target.append(warning)
+
+
 def build_crawl_report(
     workspace_root: Path,
     active_profile: CrawlProfile,
@@ -42,6 +64,7 @@ def build_crawl_report(
     scope_summary: str | None = None
     blockers = []
     warnings = []
+    catalog_notes: list[str] = []
 
     if book_metadata is not None and book_metadata.scope_managed:
         if not paths.source_scope.is_file():
@@ -59,9 +82,11 @@ def build_crawl_report(
                 for b in full_source_val.get("blockers", []):
                     if b not in blockers:
                         blockers.append(f"source catalog blocker: {b}")
-                for w in full_source_val.get("warnings", []):
-                    if w not in warnings:
-                        warnings.append(w)
+                _route_catalog_warnings(
+                    full_source_val.get("warnings", []),
+                    warnings,
+                    catalog_notes,
+                )
 
                 source_discovered_count = scope_record.source_count
                 if scope_record.mode == "prefix":
@@ -117,7 +142,7 @@ def build_crawl_report(
 
     cat_val = validate_discovered_catalog(discovered_chapters)
     blockers.extend(cat_val["blockers"])
-    warnings.extend(cat_val["warnings"])
+    _route_catalog_warnings(cat_val["warnings"], warnings, catalog_notes)
 
     # 2. Check each target chapter's status and raw file
     for tc in target_chapters:
@@ -160,13 +185,6 @@ def build_crawl_report(
             char_len = len(text)
             chapter_lengths[str(tc.chapter_id)] = char_len
 
-            if char_len == 0:
-                blockers.append(f"Chapter {tc.chapter_id} raw file is empty")
-            elif char_len < 300:
-                warnings.append(
-                    f"Chapter {tc.chapter_id} raw body is unusually short ({char_len} chars)"
-                )
-
             # Check for suspicious residue (HTML tags, script leftovers, cloudflare garbage)
             residue = []
             if "<" in text and ">" in text:
@@ -181,6 +199,21 @@ def build_crawl_report(
                 warnings.append(
                     f"Chapter {tc.chapter_id} contains potential residue: {residue}"
                 )
+
+            if char_len == 0:
+                blockers.append(f"Chapter {tc.chapter_id} raw file is empty")
+            elif char_len < 300:
+                if (
+                    char_len >= active_profile.validation.min_chapter_characters
+                    and not residue
+                ):
+                    catalog_notes.append(
+                        f"Chapter {tc.chapter_id} short author note ({char_len} chars)"
+                    )
+                else:
+                    warnings.append(
+                        f"Chapter {tc.chapter_id} raw body is unusually short ({char_len} chars)"
+                    )
 
         elif raw_stage.status is StageStatus.ERROR:
             failed_count += 1
@@ -252,6 +285,7 @@ def build_crawl_report(
         active_profile_source=profile_source_str,
         blockers=blockers,
         warnings=warnings,
+        catalog_notes=catalog_notes,
         chapter_lengths=chapter_lengths,
         suspicious_residue_findings=residue_findings,
         excerpts=excerpts,

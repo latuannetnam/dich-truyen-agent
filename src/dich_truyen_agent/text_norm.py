@@ -35,11 +35,76 @@ _PUNCT_MAP = str.maketrans(
 )
 
 _SPACE_BEFORE_PUNCT_RE = re.compile(r"[ \t]+([,.;:!?])")
-_URL_RE = re.compile(r"https?://[^\s\"”’'<>()\[\]{}]+(?<![.,;:!?])")
+_URL_RE = re.compile(r"https?://[^\s\"”’<>()\[\]{}]+")
+_ELLIPSIS_RUN_RE = re.compile(r"(?:\.{3,}|…)+")
+_ELLIPSIS_AFTER_SPACE_RE = re.compile(r"…([^\s\n\r\"”’')\]}.,;!?])")
+_PUNCT_SPACING_RE = re.compile(
+    r"([;!?]|[,.:](?!\d)|(?<!\d)[,.:])(?!//)([^\s\n\r\"”’')\]}.,;!?])"
+)
+_INTRAWORD_APOSTROPHE_RE = re.compile(r"(?<=\w)'(?=\w)")
+_ORPHAN_TRAILER_LINE_RE = re.compile(r"^\s*(?:(?:[….\-*=~_—][ \t]*){2,}|…|\(\s*\))\s*$")
+
+
+def _convert_paired_quotes(
+    line: str, quote_char: str, open_quote: str, close_quote: str
+) -> str:
+    """Convert per-line even-count straight quotes into curly quotes."""
+    count = line.count(quote_char)
+    if count < 2 or count % 2 != 0:
+        return line
+    is_open = True
+    chars: list[str] = []
+    for ch in line:
+        if ch == quote_char:
+            chars.append(open_quote if is_open else close_quote)
+            is_open = not is_open
+        else:
+            chars.append(ch)
+    return "".join(chars)
+
+
+def _normalize_single_quotes_line(line: str) -> str:
+    """Convert balanced straight single quotes while protecting intra-word apostrophes."""
+    if "'" not in line:
+        return line
+    sentinel = "\x00APOS\x00"
+    while sentinel in line:
+        sentinel = f"\x00{sentinel}\x00"
+    protected = _INTRAWORD_APOSTROPHE_RE.sub(sentinel, line)
+    converted = _convert_paired_quotes(protected, "'", "‘", "’")
+    return converted.replace(sentinel, "'")
+
+
+def _strip_orphan_trailing_dividers(body_lines: list[str]) -> list[str]:
+    """Strip orphan divider lines (and trailing blank padding around them) only at chapter end."""
+    stripped_any_trailer = False
+    while len(body_lines) > 2:
+        last = body_lines[-1]
+        if _ORPHAN_TRAILER_LINE_RE.match(last):
+            body_lines.pop()
+            stripped_any_trailer = True
+        elif not last.strip():
+            # Peek past trailing blank lines to catch dividers followed by blank newlines.
+            idx_nonblank = len(body_lines) - 1
+            while idx_nonblank >= 2 and not body_lines[idx_nonblank].strip():
+                idx_nonblank -= 1
+            if idx_nonblank >= 2 and _ORPHAN_TRAILER_LINE_RE.match(
+                body_lines[idx_nonblank]
+            ):
+                del body_lines[idx_nonblank:]
+                stripped_any_trailer = True
+            else:
+                break
+        else:
+            break
+    if stripped_any_trailer:
+        while len(body_lines) > 2 and not body_lines[-1].strip():
+            body_lines.pop()
+    return body_lines
 
 
 def normalize_cjk_punctuation(text: str) -> str:
-    """Normalize fullwidth CJK punctuation into standard Vietnamese publishing punctuation."""
+    """Normalize fullwidth CJK punctuation and Kindle typography deterministically."""
     lines = text.splitlines(keepends=True)
     if not lines:
         return text
@@ -54,19 +119,35 @@ def normalize_cjk_punctuation(text: str) -> str:
         urls: list[tuple[str, str]] = []
 
         def _stash_url(match: re.Match[str]) -> str:
+            raw_url = match.group(0)
+            trailing = ""
+            while raw_url and (
+                raw_url[-1] in ".,;:!?"
+                or (raw_url[-1] == "'" and raw_url.count("'") % 2 == 1)
+            ):
+                trailing = raw_url[-1] + trailing
+                raw_url = raw_url[:-1]
+            if not raw_url or raw_url in ("http://", "https://"):
+                return match.group(0)
             token = f"\x00URL{len(urls)}\x00"
             while token in converted:
                 token = f"\x00{token}\x00"
-            urls.append((token, match.group(0)))
-            return token
+            urls.append((token, raw_url))
+            return token + trailing
 
         converted = _URL_RE.sub(_stash_url, converted)
-        converted = re.sub(
-            r"([;!?]|[,.:](?!\d)|(?<!\d)[,.:])(?!//)([^\s\n\r\"”’')\]}.,;!?])",
-            r"\1 \2",
-            converted,
-        )
+        # Convert straight quotes before punctuation spacing so colons before quotes stay idempotent.
+        converted = _convert_paired_quotes(converted, '"', "“", "”")
+        converted = _normalize_single_quotes_line(converted)
+        converted = _ELLIPSIS_RUN_RE.sub("…", converted)
+        converted = _ELLIPSIS_AFTER_SPACE_RE.sub(r"… \1", converted)
+        converted = _PUNCT_SPACING_RE.sub(r"\1 \2", converted)
         for token, url in urls:
             converted = converted.replace(token, url, 1)
         out.append(converted)
-    return "".join(out)
+
+    body_lines = _strip_orphan_trailing_dividers("".join(out).splitlines())
+    result = "\n".join(body_lines)
+    if text.endswith("\n"):
+        result += "\n"
+    return result

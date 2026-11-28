@@ -192,7 +192,7 @@ def test_qa_detects_incompleteness_unbalanced_brackets_missing_ends(
     paths = workspace_paths(qa_workspace.parent, qa_workspace.name)
 
     # Populate raw and incomplete translation
-    (paths.raw / "0001-c1.txt").write_text("Raw", encoding="utf-8")
+    (paths.raw / "0001-c1.txt").write_text("Raw.", encoding="utf-8")
     # Unbalanced quotes & parentheses, missing ending punctuation
     (paths.translations / "0001-c1.txt").write_text(
         '“Chào thế giới (tiểu thuyết " nói vậy', encoding="utf-8"
@@ -867,3 +867,128 @@ def test_qa_flags_modern_pronouns_only_in_archaic_style(qa_workspace: Path) -> N
     assert [
         f for f in report_modern.findings if f.finding_type == QAFindingType.STYLE
     ] == []
+
+
+def test_qa_source_aware_terminal_punctuation_and_curly_quote_balance(
+    qa_workspace: Path,
+) -> None:
+    paths = workspace_paths(qa_workspace.parent, qa_workspace.name)
+
+    # Ch.1: raw authentically ends without sentence punctuation (date/list) -> NO warning
+    (paths.raw / "0001-c1.txt").write_text(
+        "第1章 公告\n\n作者 22/4/2024", encoding="utf-8"
+    )
+    (paths.translations / "0001-c1.txt").write_text(
+        "# Chương 1: Thông báo\n\nTác giả 22/4/2024", encoding="utf-8"
+    )
+    # Ch.2: raw ends with period 。, translation is truncated without punctuation & has unbalanced “ -> warns!
+    (paths.raw / "0002-c2.txt").write_text("第2章 正文\n\n他说：好。", encoding="utf-8")
+    (paths.translations / "0002-c2.txt").write_text(
+        "# Chương 2: Chính văn\n\nHắn nói: “Tốt", encoding="utf-8"
+    )
+
+    book_state = BookState(
+        chapters=[
+            ChapterState(
+                chapter_id=1,
+                translation={
+                    "status": StageStatus.COMPLETED,
+                    "canonical_path": "translations/0001-c1.txt",
+                    "sha256": "d1",
+                },
+            ),
+            ChapterState(
+                chapter_id=2,
+                translation={
+                    "status": StageStatus.COMPLETED,
+                    "canonical_path": "translations/0002-c2.txt",
+                    "sha256": "d2",
+                },
+            ),
+        ]
+    )
+    atomic_write_yaml(paths.state, book_state)
+
+    report = run_qa_check(qa_workspace)
+    ch1_findings = [f for f in report.findings if f.chapter_id == 1]
+    assert ch1_findings == []
+    ch2_msgs = [f.message for f in report.findings if f.chapter_id == 2]
+    assert any("Unbalanced curly double quotes" in m for m in ch2_msgs)
+    assert any("missing terminal punctuation" in m for m in ch2_msgs)
+
+
+def test_qa_curly_single_quotes_apostrophes_and_wrapped_raw_punctuation(
+    qa_workspace: Path,
+) -> None:
+    paths = workspace_paths(qa_workspace.parent, qa_workspace.name)
+
+    # Ch.1: balanced curly single quotes + intraword curly apostrophes + full-length unpunctuated long raw -> clean
+    long_raw = (
+        "仙人指路炼气入体" * 13
+    ) + " 作者 2024"  # >= 100 CJK chars, ends without punct
+    long_vi = (
+        "# Chương 1: Thông báo\n\n"
+        + ("Đây là đoạn văn bản tiếng Việt dịch tự nhiên mạch lạc. " * 6)
+        + "‘O’Brien don’t move’ 2024"
+    )
+    (paths.raw / "0001-c1.txt").write_text(long_raw, encoding="utf-8")
+    (paths.translations / "0001-c1.txt").write_text(long_vi, encoding="utf-8")
+
+    # Ch.2: raw ends with wrapped punctuation 。” + unbalanced curly single quote (not intraword) -> warns both
+    (paths.raw / "0002-c2.txt").write_text("第2章\n\n他说：“走吧。”", encoding="utf-8")
+    (paths.translations / "0002-c2.txt").write_text(
+        "# Chương 2\n\nHắn nói: ‘don’t đi", encoding="utf-8"
+    )
+
+    # Ch.3: long raw without punctuation, BUT truncated short translation (ratio < 1.8) -> warns missing terminal punct
+    (paths.raw / "0003-c3.txt").write_text("仙人指路炼气入体" * 15, encoding="utf-8")
+    (paths.translations / "0003-c3.txt").write_text(
+        "# Chương 3\n\nBản dịch ngắn cụt", encoding="utf-8"
+    )
+
+    # Ch.4: raw missing (None), translation missing terminal punctuation -> still warns
+    (paths.translations / "0004-c4.txt").write_text(
+        "# Chương 4\n\nKhông có raw và thiếu dấu câu", encoding="utf-8"
+    )
+
+    catalog = ChapterCatalog(
+        chapters=[
+            ChapterCatalogEntry(
+                chapter_id=i,
+                slug=f"chuong-{i}",
+                source_url=f"https://example.com/c{i}",
+                original_title=f"Chuong {i}",
+                raw_filename=f"000{i}-c{i}.txt",
+                translation_filename=f"000{i}-c{i}.txt",
+            )
+            for i in range(1, 5)
+        ]
+    )
+    atomic_write_yaml(paths.chapters, catalog)
+    book_state = BookState(
+        chapters=[
+            ChapterState(
+                chapter_id=i,
+                translation={
+                    "status": StageStatus.COMPLETED,
+                    "canonical_path": f"translations/000{i}-c{i}.txt",
+                    "sha256": f"d{i}",
+                },
+            )
+            for i in range(1, 5)
+        ]
+    )
+    atomic_write_yaml(paths.state, book_state)
+
+    report = run_qa_check(qa_workspace)
+    assert [f for f in report.findings if f.chapter_id == 1] == []
+
+    ch2_msgs = [f.message for f in report.findings if f.chapter_id == 2]
+    assert any("Unbalanced curly single quotes" in m for m in ch2_msgs)
+    assert any("missing terminal punctuation" in m for m in ch2_msgs)
+
+    ch3_msgs = [f.message for f in report.findings if f.chapter_id == 3]
+    assert any("missing terminal punctuation" in m for m in ch3_msgs)
+
+    ch4_msgs = [f.message for f in report.findings if f.chapter_id == 4]
+    assert any("missing terminal punctuation" in m for m in ch4_msgs)

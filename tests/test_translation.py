@@ -898,3 +898,79 @@ def test_promote_chapter_cleans_session_and_delta_glossary_artifacts(
     assert res.status is OperationStatus.OK
     assert not sess_file.exists()
     assert not delta_file.exists()
+
+
+def test_normalize_cjk_punctuation_polishes_typography_and_trailing_dividers() -> None:
+    from dich_truyen_agent.text_norm import normalize_cjk_punctuation
+
+    src = (
+        "# Chương 1: Khởi Đầu...\n"
+        "\n"
+        "Hắn nói: \"Đi thôi... Đừng nhìn nữa!\" Nàng đáp: 'Vâng……'\n"
+        "Chiến mã O'Connor phi qua bản H'Mông, lời lẻ \"không đóng.\n"
+        "https://example.com/a...b?q='x'\n"
+        "---\n"
+        "Ở giữa vẫn giữ phân cảnh.\n"
+        "……\n"
+        "---\n"
+    )
+    norm = normalize_cjk_punctuation(src)
+    lines = norm.splitlines()
+    assert lines[0] == "# Chương 1: Khởi Đầu..."
+    assert lines[2] == "Hắn nói: “Đi thôi… Đừng nhìn nữa!” Nàng đáp: ‘Vâng…’"
+    assert lines[3] == "Chiến mã O'Connor phi qua bản H'Mông, lời lẻ \"không đóng."
+    assert lines[4] == "https://example.com/a...b?q='x'"
+    assert lines[5] == "---"  # internal divider preserved
+    assert lines[-1] == "Ở giữa vẫn giữ phân cảnh."  # orphan trailing dividers removed
+    assert normalize_cjk_punctuation(norm) == norm
+
+
+def test_normalize_cjk_punctuation_apostrophes_spacing_dividers_and_idempotency() -> (
+    None
+):
+    from dich_truyen_agent.text_norm import normalize_cjk_punctuation
+
+    samples = [
+        "don't",
+        "O'Brien và rock'n'roll, isn't it? Yes, n't.",
+        "He said 'don't move'",
+        "He said 'don't",
+        'Hắn nói:"Đi thôi...Đừng dừng."',
+        'Hắn nói: "Đi thôi... Đừng dừng."',
+        "Nàng đáp:'Vâng……' rồi đi.",
+        "Xem 'link': https://example.com/a...b?q='x' hoặc 'https://example.com.'",
+        (
+            "# Chương 2: Thử Nghiệm\n"
+            "\n"
+            "Đoạn một.\n"
+            "* * *\n"
+            "Đoạn hai vẫn còn.\n"
+            "\n"
+            "***\n"
+            "===\n"
+            "———\n"
+            "* * *\n"
+            "\n"
+        ),
+    ]
+
+    assert normalize_cjk_punctuation(samples[0]) == "don't"
+    assert normalize_cjk_punctuation(samples[1]) == samples[1]
+    assert normalize_cjk_punctuation(samples[2]) == "He said ‘don't move’"
+    assert normalize_cjk_punctuation(samples[3]) == "He said 'don't"
+    assert normalize_cjk_punctuation(samples[4]) == "Hắn nói: “Đi thôi… Đừng dừng.”"
+    assert normalize_cjk_punctuation(samples[5]) == "Hắn nói: “Đi thôi… Đừng dừng.”"
+    assert normalize_cjk_punctuation(samples[6]) == "Nàng đáp: ‘Vâng…’ rồi đi."
+    assert (
+        normalize_cjk_punctuation(samples[7])
+        == "Xem ‘link’: https://example.com/a...b?q='x' hoặc ‘https://example.com.’"
+    )
+    cleaned_body = normalize_cjk_punctuation(samples[8])
+    assert cleaned_body == (
+        "# Chương 2: Thử Nghiệm\n\nĐoạn một.\n* * *\nĐoạn hai vẫn còn.\n"
+    )
+
+    for sample in samples:
+        once = normalize_cjk_punctuation(sample)
+        twice = normalize_cjk_punctuation(once)
+        assert twice == once
