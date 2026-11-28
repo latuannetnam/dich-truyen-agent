@@ -44,7 +44,7 @@ def workspace_with_raw(books_root: Path, style) -> Path:
     )
     initialize_workspace(books_root, metadata, catalog, style)
     paths = workspace_paths(books_root, metadata.book_slug)
-    
+
     # Write a dummy raw file for chapter 1
     raw_file = paths.root / "raw" / "0001-c1.txt"
     raw_file.write_text(
@@ -53,7 +53,7 @@ def workspace_with_raw(books_root: Path, style) -> Path:
         "Adding even more characters to make sure it's long enough! Extra character check passed.",
         encoding="utf-8",
     )
-    
+
     # Mark state as complete
     state = BookState(
         chapters=[
@@ -63,12 +63,12 @@ def workspace_with_raw(books_root: Path, style) -> Path:
                     status=StageStatus.COMPLETED,
                     canonical_path="raw/0001-c1.txt",
                     sha256="dummyhash",
-                )
+                ),
             )
         ]
     )
     atomic_write_yaml(paths.state, state)
-    
+
     return paths.root
 
 
@@ -81,16 +81,16 @@ def test_build_crawl_report_success(workspace_with_raw: Path) -> None:
         validation=CrawlValidationProfile(min_chapter_characters=50),
     )
     settings = CrawlSettings(max_chapters=0)
-    
+
     report = build_crawl_report(workspace_with_raw, profile, settings)
-    
+
     assert report.discovered_count == 1
     assert report.completed_count == 1
     assert report.failed_count == 0
     assert not approval_blockers(report)
     assert "1" in report.chapter_lengths
     assert report.chapter_lengths["1"] > 200
-    
+
     # Check excerpt extraction
     assert "1" in report.excerpts
     assert "Title 1" in report.excerpts["1"]["beginning"]
@@ -100,8 +100,11 @@ def test_build_crawl_report_with_residue(workspace_with_raw: Path) -> None:
     # Inject script residue in the file
     paths = workspace_paths(workspace_with_raw.parent, workspace_with_raw.name)
     raw_file = paths.root / "raw" / "0001-c1.txt"
-    raw_file.write_text("Title 1\n\nSome text with <script>console.log('garbage')</script> and cloudflare blockers.", encoding="utf-8")
-    
+    raw_file.write_text(
+        "Title 1\n\nSome text with <script>console.log('garbage')</script> and cloudflare blockers.",
+        encoding="utf-8",
+    )
+
     profile = CrawlProfile(
         domain="www.piaotia.com",
         index=CrawlIndexProfile(chapter_link_selector=".chapters a"),
@@ -110,7 +113,7 @@ def test_build_crawl_report_with_residue(workspace_with_raw: Path) -> None:
         validation=CrawlValidationProfile(min_chapter_characters=10),
     )
     settings = CrawlSettings(max_chapters=0)
-    
+
     report = build_crawl_report(workspace_with_raw, profile, settings)
     assert "1" in report.suspicious_residue_findings
     assert "html_tags" in report.suspicious_residue_findings["1"]
@@ -139,4 +142,3 @@ def test_build_crawl_report_empty_catalog(books_root: Path, style) -> None:
     assert report.discovered_count == 0
     assert len(report.blockers) > 0
     assert any("no discovered chapters" in b for b in report.blockers)
-

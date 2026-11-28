@@ -390,7 +390,9 @@ def export_book(workspace_root: Path, formats: list[str]) -> OperationResult:
         epub_path = paths.exports / f"{book_metadata.book_slug}.epub"
 
         # We write to a temporary file in the same directory for atomic replace
-        temp_epub = epub_path.with_name(f".{epub_path.name}.{uuid.uuid4().hex}.tmp.epub")
+        temp_epub = epub_path.with_name(
+            f".{epub_path.name}.{uuid.uuid4().hex}.tmp.epub"
+        )
         temp_epub.write_bytes(epub_bytes)
 
         # 6. Run EPUBCheck on the generated temporary EPUB first (so we don't save a corrupt EPUB)
@@ -442,13 +444,17 @@ def export_book(workspace_root: Path, formats: list[str]) -> OperationResult:
                 txt_path = paths.exports / f"{book_metadata.book_slug}.txt"
                 lines = [f"{book_metadata.translated_title or book_metadata.title}\n"]
                 if book_metadata.translated_author or book_metadata.author:
-                    lines.append(f"Tác giả: {book_metadata.translated_author or book_metadata.author}\n\n")
+                    lines.append(
+                        f"Tác giả: {book_metadata.translated_author or book_metadata.author}\n\n"
+                    )
                 for entry in catalog.chapters:
                     ch_path = paths.translations / entry.translation_filename
                     if ch_path.is_file():
                         lines.append(ch_path.read_text(encoding="utf-8") + "\n\n")
                 atomic_write_text(txt_path, "".join(lines))
-                saved_reports.append(str(txt_path.relative_to(workspace_root).as_posix()))
+                saved_reports.append(
+                    str(txt_path.relative_to(workspace_root).as_posix())
+                )
             else:
                 warnings.append(f"Skipped unsupported format: {fmt}")
 

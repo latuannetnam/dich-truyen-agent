@@ -34,7 +34,9 @@ def test_catalog_round_trips() -> None:
     assert ChapterCatalog.model_validate(catalog.model_dump()) == catalog
 
 
-@pytest.mark.parametrize("field", ["chapter_id", "raw_filename", "translation_filename"])
+@pytest.mark.parametrize(
+    "field", ["chapter_id", "raw_filename", "translation_filename"]
+)
 def test_catalog_rejects_duplicate_identity_fields(field: str) -> None:
     first = catalog_entry()
     second = catalog_entry(2, "two")

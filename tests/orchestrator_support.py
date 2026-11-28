@@ -41,7 +41,9 @@ class WorkspaceFixture:
     def reload_catalog(self) -> ChapterCatalog:
         return load_yaml_model(self.catalog, ChapterCatalog)
 
-    def promote_first_translation(self, title: str = "Chương 1 Tiên Nhân Chỉ Lộ") -> None:
+    def promote_first_translation(
+        self, title: str = "Chương 1 Tiên Nhân Chỉ Lộ"
+    ) -> None:
         trans_path = self.translation_paths[0]
         content = f"# {title}\n\nĐạo khả đạo, phi thường đạo.\n"
         trans_path.write_text(content, encoding="utf-8")
@@ -126,7 +128,9 @@ def build_initialized_workspace(
 
     paths = workspace_paths(books_root, slug)
     raw_paths = [paths.raw / entry.raw_filename for entry in entries]
-    translation_paths = [paths.translations / entry.translation_filename for entry in entries]
+    translation_paths = [
+        paths.translations / entry.translation_filename for entry in entries
+    ]
     report_path = paths.reports / "crawl.yaml"
 
     return WorkspaceFixture(
@@ -196,7 +200,8 @@ def build_full_crawl_workspace(
     state = wf.reload_state()
     for i, raw_file in enumerate(wf.raw_paths, start=1):
         raw_file.write_text(
-            f"Raw content for chapter {i} with sufficient text to pass validation length check.\n" * 5,
+            f"Raw content for chapter {i} with sufficient text to pass validation length check.\n"
+            * 5,
             encoding="utf-8",
         )
         rel_raw = f"raw/{raw_file.name}"
@@ -227,14 +232,15 @@ def build_full_crawl_workspace(
     return wf
 
 
-
 def build_translated_workspace(
     tmp_path: Path,
     *,
     chapter_count: int = 2,
     slug: str = "test-book",
 ) -> WorkspaceFixture:
-    wf = build_crawl_approved_workspace(tmp_path, chapter_count=chapter_count, slug=slug)
+    wf = build_crawl_approved_workspace(
+        tmp_path, chapter_count=chapter_count, slug=slug
+    )
     state = wf.reload_state()
 
     for i, trans_file in enumerate(wf.translation_paths, start=1):
@@ -259,13 +265,19 @@ def build_qa_approved_workspace(
 ) -> WorkspaceFixture:
     from dich_truyen_agent.checkpoints import approve_current_qa
     from dich_truyen_agent.models import QAReport
+
     wf = build_translated_workspace(tmp_path, chapter_count=chapter_count, slug=slug)
     paths = workspace_paths(wf.root.parent, wf.root.name)
 
     qa_report = paths.reports / "qa-report.yaml"
     qa_report.parent.mkdir(parents=True, exist_ok=True)
     report = QAReport(
-        summary={"error_count": 0, "warning_count": 0, "findings_count": 0, "passed": True},
+        summary={
+            "error_count": 0,
+            "warning_count": 0,
+            "findings_count": 0,
+            "passed": True,
+        },
         findings=[],
     )
     atomic_write_yaml(qa_report, report)

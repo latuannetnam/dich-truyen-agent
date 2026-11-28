@@ -3,7 +3,12 @@ from __future__ import annotations
 from pathlib import Path
 from urllib.parse import urlparse
 
-from dich_truyen_agent.models import CrawlProfile, OperationResult, OperationStatus, ProfileSource
+from dich_truyen_agent.models import (
+    CrawlProfile,
+    OperationResult,
+    OperationStatus,
+    ProfileSource,
+)
 from dich_truyen_agent.storage import atomic_write_yaml, load_yaml_model
 
 
@@ -22,7 +27,9 @@ def _validate_domain(domain: str) -> str:
 def _source_host(source_url: str) -> str:
     parsed = urlparse(source_url)
     if parsed.scheme not in {"http", "https"} or not parsed.hostname:
-        raise ValueError(f"crawl source URL must use HTTP(S) with a host: {source_url!r}")
+        raise ValueError(
+            f"crawl source URL must use HTTP(S) with a host: {source_url!r}"
+        )
     return parsed.hostname.lower()
 
 
@@ -79,7 +86,9 @@ def promote_local_crawl_profile(project_root: Path, workspace_root: Path) -> Pat
     profile = load_crawl_profile(local_path)
     destination = shared_profile_path(project_root, profile.domain)
     if destination.exists():
-        _require_matching_domain(load_crawl_profile(destination), profile.domain.lower())
+        _require_matching_domain(
+            load_crawl_profile(destination), profile.domain.lower()
+        )
     atomic_write_yaml(destination, profile)
     return destination
 
@@ -91,6 +100,7 @@ def install_local_profile(
     """Validate candidate with probe and install only as the workspace local override."""
     try:
         from dich_truyen_agent.crawl_probe import probe_crawl_profile
+
         workspace_root = Path(workspace_root).resolve()
         candidate_path = Path(candidate_path).resolve()
         if not candidate_path.is_file():
@@ -116,4 +126,3 @@ def install_local_profile(
             status=OperationStatus.ERROR,
             reason=f"failed to install local crawl profile: {error}",
         )
-

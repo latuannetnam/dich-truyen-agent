@@ -27,6 +27,7 @@ class GraphApprovalFixture:
         self.calls: list[str] = []
 
         import dich_truyen_agent.orchestrator.graph as g_mod
+
         self.orig_approve = g_mod.approve_full_crawl
 
         def wrapped_approve(workspace_root, report):
@@ -37,9 +38,16 @@ class GraphApprovalFixture:
 
     def cleanup(self):
         import dich_truyen_agent.orchestrator.graph as g_mod
+
         g_mod.approve_full_crawl = self.orig_approve
 
-    def run(self, *, crawl_warning: bool = False, auto_approve: bool = False, stop_after: str = "crawl"):
+    def run(
+        self,
+        *,
+        crawl_warning: bool = False,
+        auto_approve: bool = False,
+        stop_after: str = "crawl",
+    ):
         # Setup crawl output
         for i, raw_p in enumerate(self.wf.raw_paths, start=1):
             raw_p.write_text(f"Raw body {i}\n" * 10, encoding="utf-8")
@@ -56,7 +64,9 @@ class GraphApprovalFixture:
         )
         atomic_write_yaml(self.wf.report, rep)
 
-        self.ops.run_crawl = MagicMock(return_value=OperationResult(status=OperationStatus.OK, reason="ok"))
+        self.ops.run_crawl = MagicMock(
+            return_value=OperationResult(status=OperationStatus.OK, reason="ok")
+        )
 
         config = OrchestratorConfig(
             workspace_root=self.wf.root,
@@ -77,20 +87,28 @@ def graph_fixture(tmp_path: Path):
 
 
 def test_crawl_warning_auto_policy_pauses(graph_fixture: GraphApprovalFixture) -> None:
-    outcome = graph_fixture.run(crawl_warning=True, auto_approve=True, stop_after="crawl")
+    outcome = graph_fixture.run(
+        crawl_warning=True, auto_approve=True, stop_after="crawl"
+    )
     assert outcome.status == "paused"
     assert graph_fixture.calls.count("approve_full_crawl") == 0
 
 
-def test_manual_approval_pauses_and_resumes_to_completion(graph_fixture: GraphApprovalFixture) -> None:
+def test_manual_approval_pauses_and_resumes_to_completion(
+    graph_fixture: GraphApprovalFixture,
+) -> None:
     # 1. First run without auto-approve pauses at interrupt
-    first_outcome = graph_fixture.run(crawl_warning=False, auto_approve=False, stop_after="crawl")
+    first_outcome = graph_fixture.run(
+        crawl_warning=False, auto_approve=False, stop_after="crawl"
+    )
     assert first_outcome.status == "paused"
     assert first_outcome.pending_approval == "crawl_approval"
     assert graph_fixture.calls.count("approve_full_crawl") == 0
 
     # 2. Resume with approval decision
-    resumed_outcome = graph_fixture.active_runner.run(resume_decision={"approved": True})
+    resumed_outcome = graph_fixture.active_runner.run(
+        resume_decision={"approved": True}
+    )
     assert resumed_outcome.status == "completed"
     assert graph_fixture.calls.count("approve_full_crawl") == 1
     # Verify crawl-approved checkpoint is written
@@ -98,24 +116,36 @@ def test_manual_approval_pauses_and_resumes_to_completion(graph_fixture: GraphAp
 
 
 def test_manual_approval_rejection_blocks(graph_fixture: GraphApprovalFixture) -> None:
-    first_outcome = graph_fixture.run(crawl_warning=False, auto_approve=False, stop_after="crawl")
+    first_outcome = graph_fixture.run(
+        crawl_warning=False, auto_approve=False, stop_after="crawl"
+    )
     assert first_outcome.status == "paused"
 
     # Resume with rejection
-    resumed_outcome = graph_fixture.active_runner.run(resume_decision={"approved": False})
+    resumed_outcome = graph_fixture.active_runner.run(
+        resume_decision={"approved": False}
+    )
     assert resumed_outcome.status == "blocked"
     assert graph_fixture.calls.count("approve_full_crawl") == 0
 
 
-def test_evidence_mutation_during_pause_forces_report_regeneration(graph_fixture: GraphApprovalFixture) -> None:
-    first_outcome = graph_fixture.run(crawl_warning=False, auto_approve=False, stop_after="crawl")
+def test_evidence_mutation_during_pause_forces_report_regeneration(
+    graph_fixture: GraphApprovalFixture,
+) -> None:
+    first_outcome = graph_fixture.run(
+        crawl_warning=False, auto_approve=False, stop_after="crawl"
+    )
     assert first_outcome.status == "paused"
 
     # Mutate a raw file while paused
-    graph_fixture.wf.raw_paths[0].write_text("Mutated raw text body during pause", encoding="utf-8")
+    graph_fixture.wf.raw_paths[0].write_text(
+        "Mutated raw text body during pause", encoding="utf-8"
+    )
 
     # Resume with approval
-    resumed_outcome = graph_fixture.active_runner.run(resume_decision={"approved": True})
+    resumed_outcome = graph_fixture.active_runner.run(
+        resume_decision={"approved": True}
+    )
     # Due to mutated evidence, approval did not write checkpoint directly
     assert graph_fixture.calls.count("approve_full_crawl") == 0
     assert resumed_outcome.status == "blocked"

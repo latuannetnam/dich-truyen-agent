@@ -135,6 +135,7 @@ def test_compile_epub_with_translated_metadata(export_workspace: Path) -> None:
 
     import zipfile
     import io
+
     with zipfile.ZipFile(io.BytesIO(epub_bytes)) as zf:
         opf_content = zf.read("EPUB/package.opf").decode("utf-8")
         assert "<dc:title>Tiêu đề đã dịch</dc:title>" in opf_content

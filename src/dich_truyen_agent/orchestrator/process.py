@@ -91,7 +91,9 @@ class WindowsJobObject:
         self._kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
         self.handle = self._kernel32.CreateJobObjectW(None, None)
         if not self.handle:
-            raise OSError(f"CreateJobObjectW failed with error {ctypes.get_last_error()}")
+            raise OSError(
+                f"CreateJobObjectW failed with error {ctypes.get_last_error()}"
+            )
 
         info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
         info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
@@ -154,7 +156,9 @@ def _drain_stream(
                     text_line = line.decode("utf-8", errors="replace").rstrip("\r")
                     scrubbed = scrub_sensitive_text(text_line)
                     try:
-                        on_event({"event": "stream", "stream": stream_name, "text": scrubbed})
+                        on_event(
+                            {"event": "stream", "stream": stream_name, "text": scrubbed}
+                        )
                     except Exception:
                         pass
 
@@ -239,7 +243,14 @@ def run_process(
 
     if on_event:
         try:
-            on_event({"event": "started", "pid": proc.pid, "argv": argv, "timestamp": started_at.isoformat()})
+            on_event(
+                {
+                    "event": "started",
+                    "pid": proc.pid,
+                    "argv": argv,
+                    "timestamp": started_at.isoformat(),
+                }
+            )
         except Exception:
             pass
 
@@ -337,13 +348,15 @@ def run_process(
 
     if on_event:
         try:
-            on_event({
-                "event": "finished",
-                "exit_code": exit_code,
-                "timed_out": timed_out,
-                "cancelled": cancelled,
-                "timestamp": finished_at.isoformat(),
-            })
+            on_event(
+                {
+                    "event": "finished",
+                    "exit_code": exit_code,
+                    "timed_out": timed_out,
+                    "cancelled": cancelled,
+                    "timestamp": finished_at.isoformat(),
+                }
+            )
         except Exception:
             pass
 

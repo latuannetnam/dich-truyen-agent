@@ -72,7 +72,9 @@ def probe_crawl_profile(
         # 2. Domain check
         source_host = (urlparse(metadata.source_url).hostname or "").lower()
         candidate_domain = candidate.domain.lower()
-        if candidate_domain != source_host and not source_host.endswith(f".{candidate_domain}"):
+        if candidate_domain != source_host and not source_host.endswith(
+            f".{candidate_domain}"
+        ):
             return OperationResult(
                 status=OperationStatus.BLOCKED,
                 reason=f"domain mismatch: candidate domain '{candidate.domain}' does not match source host '{source_host}'",
@@ -81,7 +83,9 @@ def probe_crawl_profile(
         # 3. Fetch index page
         close_client = False
         if client is None:
-            active_client = httpx.Client(headers=DEFAULT_PROBE_HEADERS, follow_redirects=True, timeout=15.0)
+            active_client = httpx.Client(
+                headers=DEFAULT_PROBE_HEADERS, follow_redirects=True, timeout=15.0
+            )
             close_client = True
         else:
             active_client = client
@@ -100,7 +104,9 @@ def probe_crawl_profile(
                 active_client.close()
 
         index_encoding = candidate.encoding.index if candidate.encoding else None
-        html_content, _, _ = decode_html(raw_bytes, explicit_encoding=index_encoding, http_charset=http_charset)
+        html_content, _, _ = decode_html(
+            raw_bytes, explicit_encoding=index_encoding, http_charset=http_charset
+        )
 
         # 4. Discover catalog
         discovered = discover_catalog(html_content, metadata.source_url, candidate)
@@ -158,10 +164,16 @@ def probe_crawl_profile(
                 seen_indices.add(i)
 
         if close_client:
-            active_client = httpx.Client(headers=DEFAULT_PROBE_HEADERS, follow_redirects=True, timeout=15.0)
+            active_client = httpx.Client(
+                headers=DEFAULT_PROBE_HEADERS, follow_redirects=True, timeout=15.0
+            )
 
         try:
-            min_chars = candidate.validation.min_chapter_characters if candidate.validation else 1
+            min_chars = (
+                candidate.validation.min_chapter_characters
+                if candidate.validation
+                else 1
+            )
             for sample in unique_samples:
                 ch_resp = active_client.get(sample.source_url)
                 if ch_resp.status_code >= 400:
@@ -171,7 +183,11 @@ def probe_crawl_profile(
                     )
                 ch_bytes = ch_resp.content
                 ch_encoding = candidate.encoding.chapter if candidate.encoding else None
-                ch_html, _, _ = decode_html(ch_bytes, explicit_encoding=ch_encoding, http_charset=ch_resp.encoding)
+                ch_html, _, _ = decode_html(
+                    ch_bytes,
+                    explicit_encoding=ch_encoding,
+                    http_charset=ch_resp.encoding,
+                )
                 try:
                     extracted = extract_chapter(ch_html, sample.source_url, candidate)
                 except ValueError as ve:

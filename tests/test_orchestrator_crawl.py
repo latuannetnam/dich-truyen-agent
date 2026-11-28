@@ -111,7 +111,9 @@ examples: []
 
 
 @pytest.mark.asyncio
-async def test_empty_catalog_enters_discovery(tmp_path: Path, mock_project: Path) -> None:
+async def test_empty_catalog_enters_discovery(
+    tmp_path: Path, mock_project: Path
+) -> None:
     books_root = tmp_path / "books"
     slug = "empty-catalog-book"
     source_url = "https://www.piaotia.com/html/1/123/index.html"
@@ -258,6 +260,7 @@ async def test_zero_discovered_chapters_returns_blocked(
 
     # Verify that a zero-chapter report cannot be approved
     from dich_truyen_agent.models import ApprovalScope
+
     dummy_report = CrawlReport(
         discovered_count=0,
         selected_count=0,
@@ -326,7 +329,9 @@ async def test_max_chapters_and_delay_configuration(
         delays.append(seconds)
 
     # 1. max_chapters = 0 (unlimited scope, downloads all 3 discovered chapters)
-    crawler = MockStaticCrawler(CrawlSettings(max_chapters=0, chapter_delay_seconds=4.5))
+    crawler = MockStaticCrawler(
+        CrawlSettings(max_chapters=0, chapter_delay_seconds=4.5)
+    )
     result = await crawl_book(
         books_root=books_root,
         book_slug=slug,

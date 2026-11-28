@@ -69,9 +69,13 @@ def test_setup(tmp_path: Path, mock_server: tuple[str, dict]):
         f'<a href="{base_url}/c1.html">第1章 Chương 1</a>'
         f'<a href="{base_url}/c2.html">第2章 Chương 2</a>'
         f'<a href="{base_url}/c3.html">第3章 Chương 3</a>'
-        '</div></body></html>'
+        "</div></body></html>"
     )
-    pages["/index.html"] = (200, {"Content-Type": "text/html; charset=utf-8"}, index_html.encode("utf-8"))
+    pages["/index.html"] = (
+        200,
+        {"Content-Type": "text/html; charset=utf-8"},
+        index_html.encode("utf-8"),
+    )
 
     # Set up chapter pages
     for i in range(1, 4):
@@ -80,7 +84,11 @@ def test_setup(tmp_path: Path, mock_server: tuple[str, dict]):
             f'<div id="content">Nội dung chương {i} dài đủ điều kiện để vượt qua ngưỡng ký tự tối thiểu.'
             " Thêm chữ để đạt độ dài cần thiết của bài kiểm tra validation threshold.</div></body></html>"
         )
-        pages[f"/c{i}.html"] = (200, {"Content-Type": "text/html; charset=utf-8"}, ch_html.encode("utf-8"))
+        pages[f"/c{i}.html"] = (
+            200,
+            {"Content-Type": "text/html; charset=utf-8"},
+            ch_html.encode("utf-8"),
+        )
 
     # Create workspace
     books_root = tmp_path / "books"
@@ -194,9 +202,13 @@ def test_probe_rejects_changed_catalog_order(test_setup) -> None:
         f'<a href="{base_url}/c3.html">第3章 Chương 3</a>'
         f'<a href="{base_url}/c2.html">第2章 Chương 2</a>'
         f'<a href="{base_url}/c1.html">第1章 Chương 1</a>'
-        '</div></body></html>'
+        "</div></body></html>"
     )
-    pages["/index.html"] = (200, {"Content-Type": "text/html; charset=utf-8"}, reversed_index.encode("utf-8"))
+    pages["/index.html"] = (
+        200,
+        {"Content-Type": "text/html; charset=utf-8"},
+        reversed_index.encode("utf-8"),
+    )
 
     result = probe_crawl_profile(paths.root, candidate_file)
     assert result.status is OperationStatus.BLOCKED

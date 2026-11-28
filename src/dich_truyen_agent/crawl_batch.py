@@ -122,7 +122,10 @@ def extract_catalog_intro(
     metadata_snippets = []
     for script in soup.find_all("script"):
         s_text = script.string or script.get_text() or ""
-        if any(k in s_text.lower() for k in ["author", "bookinfo", "articlename", "ld+json"]):
+        if any(
+            k in s_text.lower()
+            for k in ["author", "bookinfo", "articlename", "ld+json"]
+        ):
             if len(s_text.strip()) < 1500:
                 metadata_snippets.append(s_text.strip())
         script.decompose()

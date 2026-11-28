@@ -43,7 +43,9 @@ class FakePage:
         self.init_scripts.append(script)
 
     async def goto(self, url: str, *, wait_until: str, timeout: int) -> None:
-        self.goto_calls.append({"url": url, "wait_until": wait_until, "timeout": timeout})
+        self.goto_calls.append(
+            {"url": url, "wait_until": wait_until, "timeout": timeout}
+        )
 
     async def title(self) -> str:
         if len(self.title_values) > 1:

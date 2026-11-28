@@ -42,7 +42,9 @@ def test_decode_html_precedence() -> None:
     gbk_bytes = chinese_text.encode("gbk")
 
     # 1. Explicit profile override wins
-    text, enc, prov = decode_html(gbk_bytes, explicit_encoding="gbk", http_charset="utf-8")
+    text, enc, prov = decode_html(
+        gbk_bytes, explicit_encoding="gbk", http_charset="utf-8"
+    )
     assert text == chinese_text
     assert enc == "gbk"
     assert prov == "profile"
@@ -54,7 +56,9 @@ def test_decode_html_precedence() -> None:
     assert prov == "http_header"
 
     # 3. HTML meta charset wins over chardet
-    meta_html = f'<html><head><meta charset="gbk"></head><body>{chinese_text}</body></html>'
+    meta_html = (
+        f'<html><head><meta charset="gbk"></head><body>{chinese_text}</body></html>'
+    )
     meta_bytes = meta_html.encode("gbk")
     text, enc, prov = decode_html(meta_bytes)
     assert chinese_text in text
@@ -130,8 +134,20 @@ def test_discover_catalog(sample_profile: CrawlProfile) -> None:
 def test_validate_discovered_catalog() -> None:
     # 1. Perfectly valid catalog
     valid = [
-        DiscoveredChapter(position=1, source_id="c1", source_url="http://a/1", original_title="第一章", parsed_ordinal=1),
-        DiscoveredChapter(position=2, source_id="c2", source_url="http://a/2", original_title="第二章", parsed_ordinal=2),
+        DiscoveredChapter(
+            position=1,
+            source_id="c1",
+            source_url="http://a/1",
+            original_title="第一章",
+            parsed_ordinal=1,
+        ),
+        DiscoveredChapter(
+            position=2,
+            source_id="c2",
+            source_url="http://a/2",
+            original_title="第二章",
+            parsed_ordinal=2,
+        ),
     ]
     res = validate_discovered_catalog(valid)
     assert not res["blockers"]
@@ -139,24 +155,60 @@ def test_validate_discovered_catalog() -> None:
 
     # 2. Duplicate source URL / ID
     dup = [
-        DiscoveredChapter(position=1, source_id="c1", source_url="http://a/1", original_title="第一章", parsed_ordinal=1),
-        DiscoveredChapter(position=2, source_id="c1", source_url="http://a/1", original_title="第二章", parsed_ordinal=2),
+        DiscoveredChapter(
+            position=1,
+            source_id="c1",
+            source_url="http://a/1",
+            original_title="第一章",
+            parsed_ordinal=1,
+        ),
+        DiscoveredChapter(
+            position=2,
+            source_id="c1",
+            source_url="http://a/1",
+            original_title="第二章",
+            parsed_ordinal=2,
+        ),
     ]
     res = validate_discovered_catalog(dup)
     assert len(res["blockers"]) == 2  # duplicate url and duplicate ID
 
     # 3. Numeric gaps in ordinals
     gap = [
-        DiscoveredChapter(position=1, source_id="c1", source_url="http://a/1", original_title="第一章", parsed_ordinal=1),
-        DiscoveredChapter(position=2, source_id="c2", source_url="http://a/2", original_title="第三章", parsed_ordinal=3),
+        DiscoveredChapter(
+            position=1,
+            source_id="c1",
+            source_url="http://a/1",
+            original_title="第一章",
+            parsed_ordinal=1,
+        ),
+        DiscoveredChapter(
+            position=2,
+            source_id="c2",
+            source_url="http://a/2",
+            original_title="第三章",
+            parsed_ordinal=3,
+        ),
     ]
     res = validate_discovered_catalog(gap)
     assert any("gaps" in b for b in res["blockers"])
 
     # 4. Out of order warning
     unordered = [
-        DiscoveredChapter(position=1, source_id="c1", source_url="http://a/1", original_title="第二章", parsed_ordinal=2),
-        DiscoveredChapter(position=2, source_id="c2", source_url="http://a/2", original_title="第一章", parsed_ordinal=1),
+        DiscoveredChapter(
+            position=1,
+            source_id="c1",
+            source_url="http://a/1",
+            original_title="第二章",
+            parsed_ordinal=2,
+        ),
+        DiscoveredChapter(
+            position=2,
+            source_id="c2",
+            source_url="http://a/2",
+            original_title="第一章",
+            parsed_ordinal=1,
+        ),
     ]
     res = validate_discovered_catalog(unordered)
     assert not res["blockers"]
@@ -165,12 +217,20 @@ def test_validate_discovered_catalog() -> None:
 
 def test_to_chapter_catalog() -> None:
     chapters = [
-        DiscoveredChapter(position=1, source_id="c1", source_url="http://a/1", original_title="第一章 开启", parsed_ordinal=1),
+        DiscoveredChapter(
+            position=1,
+            source_id="c1",
+            source_url="http://a/1",
+            original_title="第一章 开启",
+            parsed_ordinal=1,
+        ),
     ]
     catalog = to_chapter_catalog(chapters)
     assert len(catalog.chapters) == 1
     assert catalog.chapters[0].chapter_id == 1
-    assert catalog.chapters[0].slug == "chuong-0001"  # ASCII fallback for "第一章 开启" is empty or slugified
+    assert (
+        catalog.chapters[0].slug == "chuong-0001"
+    )  # ASCII fallback for "第一章 开启" is empty or slugified
     assert catalog.chapters[0].raw_filename == "0001-chuong-0001.txt"
     assert catalog.chapters[0].translation_filename == "0001-chuong-0001.txt"
 

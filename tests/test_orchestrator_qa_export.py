@@ -32,7 +32,9 @@ from orchestrator_support import (
 class QAExportGraphFixture:
     def __init__(self, tmp_path: Path, *, approved: bool = True) -> None:
         if approved:
-            self.wf: WorkspaceFixture = build_qa_approved_workspace(tmp_path / "ws", chapter_count=2)
+            self.wf: WorkspaceFixture = build_qa_approved_workspace(
+                tmp_path / "ws", chapter_count=2
+            )
         else:
             self.wf = build_translated_workspace(tmp_path / "ws", chapter_count=2)
         self.ops = WorkspaceOps()
@@ -77,7 +79,9 @@ def qa_export_graph_fixture(tmp_path: Path, monkeypatch) -> QAExportGraphFixture
     return QAExportGraphFixture(tmp_path, approved=True)
 
 
-def test_export_only_never_starts_harness(qa_export_graph_fixture: QAExportGraphFixture) -> None:
+def test_export_only_never_starts_harness(
+    qa_export_graph_fixture: QAExportGraphFixture,
+) -> None:
     outcome = qa_export_graph_fixture.run(start_at="export", stop_after="export")
     assert outcome.status == "completed"
     assert qa_export_graph_fixture.runner.calls == []
@@ -89,8 +93,14 @@ def test_export_only_never_starts_harness(qa_export_graph_fixture: QAExportGraph
 
 
 def test_qa_reuse_without_report_rewrite(tmp_path: Path, monkeypatch) -> None:
-    monkeypatch.setattr("dich_truyen_agent.export.find_epubcheck", lambda: ("epubcheck", False))
-    monkeypatch.setattr(subprocess, "run", lambda *a, **kw: MagicMock(returncode=0, stdout="", stderr=""))
+    monkeypatch.setattr(
+        "dich_truyen_agent.export.find_epubcheck", lambda: ("epubcheck", False)
+    )
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *a, **kw: MagicMock(returncode=0, stdout="", stderr=""),
+    )
 
     fix = QAExportGraphFixture(tmp_path, approved=True)
     qa_report_path = fix.wf.root / "reports" / "qa-report.yaml"
@@ -104,11 +114,14 @@ def test_qa_reuse_without_report_rewrite(tmp_path: Path, monkeypatch) -> None:
         assert qa_report_path.stat().st_mtime == orig_mtime
 
 
-def test_qa_critical_errors_blocks_without_rerunning_translation(tmp_path: Path, monkeypatch) -> None:
+def test_qa_critical_errors_blocks_without_rerunning_translation(
+    tmp_path: Path, monkeypatch
+) -> None:
     fix = QAExportGraphFixture(tmp_path, approved=False)
 
     # Invalidate translations with an unresolved glossary conflict to trigger a QA critical error
     from dich_truyen_agent.models import GlossaryConflict, GlossaryConflictReport
+
     conflict_report = GlossaryConflictReport(
         conflicts=[
             GlossaryConflict(
@@ -121,7 +134,9 @@ def test_qa_critical_errors_blocks_without_rerunning_translation(tmp_path: Path,
             )
         ]
     )
-    atomic_write_yaml(fix.wf.root / "reports" / "glossary-conflicts.yaml", conflict_report)
+    atomic_write_yaml(
+        fix.wf.root / "reports" / "glossary-conflicts.yaml", conflict_report
+    )
 
     outcome = fix.run(start_at="qa", stop_after="qa")
     assert outcome.status == "blocked"
@@ -130,9 +145,17 @@ def test_qa_critical_errors_blocks_without_rerunning_translation(tmp_path: Path,
     assert fix.runner.calls == []
 
 
-def test_qa_warnings_pauses_for_manual_approval_even_with_auto_approve(tmp_path: Path, monkeypatch) -> None:
-    monkeypatch.setattr("dich_truyen_agent.export.find_epubcheck", lambda: ("epubcheck", False))
-    monkeypatch.setattr(subprocess, "run", lambda *a, **kw: MagicMock(returncode=0, stdout="", stderr=""))
+def test_qa_warnings_pauses_for_manual_approval_even_with_auto_approve(
+    tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setattr(
+        "dich_truyen_agent.export.find_epubcheck", lambda: ("epubcheck", False)
+    )
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *a, **kw: MagicMock(returncode=0, stdout="", stderr=""),
+    )
 
     fix = QAExportGraphFixture(tmp_path, approved=False)
 
@@ -151,6 +174,7 @@ def test_qa_warnings_pauses_for_manual_approval_even_with_auto_approve(tmp_path:
         )
 
     import dich_truyen_agent.orchestrator.graph as g_mod
+
     orig_run_qa = g_mod.run_qa_check
     g_mod.run_qa_check = mock_qa_with_warning
 
@@ -167,15 +191,23 @@ def test_qa_warnings_pauses_for_manual_approval_even_with_auto_approve(tmp_path:
         # Gate should be approved with PARTIAL scope due to warnings
         gate = check_orchestrator_gate(fix.wf.root, CheckpointType.QA_APPROVED)
         assert gate.status is OperationStatus.OK
-        record = load_yaml_model(fix.wf.root / "checkpoints" / "qa-approved.yaml", CheckpointRecord)
+        record = load_yaml_model(
+            fix.wf.root / "checkpoints" / "qa-approved.yaml", CheckpointRecord
+        )
         assert record.scope is ApprovalScope.PARTIAL
     finally:
         g_mod.run_qa_check = orig_run_qa
 
 
 def test_qa_zero_findings_auto_approves(tmp_path: Path, monkeypatch) -> None:
-    monkeypatch.setattr("dich_truyen_agent.export.find_epubcheck", lambda: ("epubcheck", False))
-    monkeypatch.setattr(subprocess, "run", lambda *a, **kw: MagicMock(returncode=0, stdout="", stderr=""))
+    monkeypatch.setattr(
+        "dich_truyen_agent.export.find_epubcheck", lambda: ("epubcheck", False)
+    )
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *a, **kw: MagicMock(returncode=0, stdout="", stderr=""),
+    )
 
     fix = QAExportGraphFixture(tmp_path, approved=False)
 
@@ -187,6 +219,7 @@ def test_qa_zero_findings_auto_approves(tmp_path: Path, monkeypatch) -> None:
         )
 
     import dich_truyen_agent.orchestrator.graph as g_mod
+
     orig_run_qa = g_mod.run_qa_check
     g_mod.run_qa_check = mock_clean_qa
 
@@ -194,7 +227,9 @@ def test_qa_zero_findings_auto_approves(tmp_path: Path, monkeypatch) -> None:
         outcome = fix.run(start_at="qa", stop_after="qa", auto_approve=True)
         assert outcome.status == "completed"
 
-        record = load_yaml_model(fix.wf.root / "checkpoints" / "qa-approved.yaml", CheckpointRecord)
+        record = load_yaml_model(
+            fix.wf.root / "checkpoints" / "qa-approved.yaml", CheckpointRecord
+        )
         assert record.scope is ApprovalScope.FULL
     finally:
         g_mod.run_qa_check = orig_run_qa
@@ -218,6 +253,7 @@ def test_qa_evidence_mutation_during_pause_blocks(tmp_path: Path, monkeypatch) -
         )
 
     import dich_truyen_agent.orchestrator.graph as g_mod
+
     orig_run_qa = g_mod.run_qa_check
     g_mod.run_qa_check = mock_qa_with_warning
 
@@ -238,31 +274,51 @@ def test_qa_evidence_mutation_during_pause_blocks(tmp_path: Path, monkeypatch) -
 
 def test_export_missing_epubcheck_blocks(tmp_path: Path, monkeypatch) -> None:
     fix = QAExportGraphFixture(tmp_path, approved=True)
-    monkeypatch.setattr("dich_truyen_agent.export.find_epubcheck", lambda: (None, False))
+    monkeypatch.setattr(
+        "dich_truyen_agent.export.find_epubcheck", lambda: (None, False)
+    )
 
     outcome = fix.run(start_at="export", stop_after="export")
     assert outcome.status == "blocked"
     assert "epubcheck" in (outcome.error_message or "").lower()
 
 
-def test_export_missing_calibre_for_requested_derivative_blocks(tmp_path: Path, monkeypatch) -> None:
+def test_export_missing_calibre_for_requested_derivative_blocks(
+    tmp_path: Path, monkeypatch
+) -> None:
     fix = QAExportGraphFixture(tmp_path, approved=True)
-    monkeypatch.setattr("dich_truyen_agent.export.find_epubcheck", lambda: ("epubcheck", False))
+    monkeypatch.setattr(
+        "dich_truyen_agent.export.find_epubcheck", lambda: ("epubcheck", False)
+    )
     monkeypatch.setattr("dich_truyen_agent.export.find_calibre", lambda: None)
-    monkeypatch.setattr(subprocess, "run", lambda *a, **kw: MagicMock(returncode=0, stdout="", stderr=""))
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *a, **kw: MagicMock(returncode=0, stdout="", stderr=""),
+    )
 
     outcome = fix.run(start_at="export", stop_after="export", formats=["epub", "azw3"])
     assert outcome.status == "blocked"
-    assert "calibre" in (outcome.error_message or "").lower() or "azw3" in (outcome.error_message or "").lower()
+    assert (
+        "calibre" in (outcome.error_message or "").lower()
+        or "azw3" in (outcome.error_message or "").lower()
+    )
 
 
 def test_export_output_file_missing_blocks(tmp_path: Path, monkeypatch) -> None:
     fix = QAExportGraphFixture(tmp_path, approved=True)
-    monkeypatch.setattr("dich_truyen_agent.export.find_epubcheck", lambda: ("epubcheck", False))
-    monkeypatch.setattr(subprocess, "run", lambda *a, **kw: MagicMock(returncode=0, stdout="", stderr=""))
+    monkeypatch.setattr(
+        "dich_truyen_agent.export.find_epubcheck", lambda: ("epubcheck", False)
+    )
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *a, **kw: MagicMock(returncode=0, stdout="", stderr=""),
+    )
 
     # Mock export_book to return OK but delete the output file
     import dich_truyen_agent.orchestrator.graph as g_mod
+
     orig_export = g_mod.export_book
 
     def mock_faulty_export(workspace_root, formats):
@@ -281,10 +337,18 @@ def test_export_output_file_missing_blocks(tmp_path: Path, monkeypatch) -> None:
     assert "missing or empty" in (outcome.error_message or "").lower()
 
 
-def test_export_rechecks_qa_gate_blocks_if_qa_stale(tmp_path: Path, monkeypatch) -> None:
+def test_export_rechecks_qa_gate_blocks_if_qa_stale(
+    tmp_path: Path, monkeypatch
+) -> None:
     fix = QAExportGraphFixture(tmp_path, approved=True)
-    monkeypatch.setattr("dich_truyen_agent.export.find_epubcheck", lambda: ("epubcheck", False))
-    monkeypatch.setattr(subprocess, "run", lambda *a, **kw: MagicMock(returncode=0, stdout="", stderr=""))
+    monkeypatch.setattr(
+        "dich_truyen_agent.export.find_epubcheck", lambda: ("epubcheck", False)
+    )
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *a, **kw: MagicMock(returncode=0, stdout="", stderr=""),
+    )
 
     # Invalidate QA gate by corrupting the qa-approved checkpoint file
     qa_ckpt = fix.wf.root / "checkpoints" / "qa-approved.yaml"
@@ -295,10 +359,18 @@ def test_export_rechecks_qa_gate_blocks_if_qa_stale(tmp_path: Path, monkeypatch)
     assert "qa" in (outcome.error_message or "").lower()
 
 
-def test_export_crash_and_resume_regenerates_requested_outputs(tmp_path: Path, monkeypatch) -> None:
+def test_export_crash_and_resume_regenerates_requested_outputs(
+    tmp_path: Path, monkeypatch
+) -> None:
     fix = QAExportGraphFixture(tmp_path, approved=True)
-    monkeypatch.setattr("dich_truyen_agent.export.find_epubcheck", lambda: ("epubcheck", False))
-    monkeypatch.setattr(subprocess, "run", lambda *a, **kw: MagicMock(returncode=0, stdout="", stderr=""))
+    monkeypatch.setattr(
+        "dich_truyen_agent.export.find_epubcheck", lambda: ("epubcheck", False)
+    )
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *a, **kw: MagicMock(returncode=0, stdout="", stderr=""),
+    )
 
     outcome = fix.run(start_at="export", stop_after="export", formats=["epub", "txt"])
     assert outcome.status == "completed"
@@ -306,4 +378,3 @@ def test_export_crash_and_resume_regenerates_requested_outputs(tmp_path: Path, m
     exports_dir = fix.wf.root / "exports"
     assert (exports_dir / f"{slug}.epub").is_file()
     assert (exports_dir / f"{slug}.txt").is_file()
-

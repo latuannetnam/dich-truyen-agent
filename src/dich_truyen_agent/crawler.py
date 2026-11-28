@@ -22,7 +22,9 @@ def detect_html_meta_charset(raw_bytes: bytes) -> str | None:
     """Scan the first 4KB of raw bytes for HTML meta charset declarations."""
     prefix = raw_bytes[:4096].decode("ascii", errors="ignore")
     # Match <meta charset="utf-8">
-    match = re.search(r'<meta\s+charset=["\']?([a-zA-Z0-9_-]+)["\']?', prefix, re.IGNORECASE)
+    match = re.search(
+        r'<meta\s+charset=["\']?([a-zA-Z0-9_-]+)["\']?', prefix, re.IGNORECASE
+    )
     if match:
         return match.group(1).lower()
     # Match <meta http-equiv="Content-Type" content="text/html; charset=utf-8">
@@ -42,12 +44,16 @@ def decode_html(
     http_charset: str | None = None,
 ) -> tuple[str, str, str]:
     """Decode raw bytes into a string using standard encoding precedence.
-    
+
     Returns (decoded_text, chosen_encoding, provenance).
     """
     if explicit_encoding:
         try:
-            return raw_bytes.decode(explicit_encoding), explicit_encoding.lower(), "profile"
+            return (
+                raw_bytes.decode(explicit_encoding),
+                explicit_encoding.lower(),
+                "profile",
+            )
         except (LookupError, UnicodeDecodeError):
             pass
 
@@ -84,8 +90,20 @@ def decode_html(
 
 
 CHINESE_NUMS = {
-    "零": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5,
-    "六": 6, "七": 7, "八": 8, "九": 9, "十": 10, "百": 100, "千": 1000
+    "零": 0,
+    "一": 1,
+    "二": 2,
+    "两": 2,
+    "三": 3,
+    "四": 4,
+    "五": 5,
+    "六": 6,
+    "七": 7,
+    "八": 8,
+    "九": 9,
+    "十": 10,
+    "百": 100,
+    "千": 1000,
 }
 
 
@@ -102,7 +120,7 @@ def parse_chinese_numeral(s: str) -> int | None:
         if val >= 10:
             if val == 10 and r == 0:
                 r = 1
-            total += (r * val)
+            total += r * val
             r = 0
         else:
             r = val
@@ -113,26 +131,28 @@ def parse_chinese_numeral(s: str) -> int | None:
 def parse_chapter_ordinal(title: str) -> int | None:
     """Extract a numeric chapter ordinal from title (both Arabic and Chinese numerals)."""
     # Try Arabic numerals first: e.g. "第123章", "第 123 章"
-    match = re.search(r'第\s*(\d+)\s*[章回]', title)
+    match = re.search(r"第\s*(\d+)\s*[章回]", title)
     if match:
         return int(match.group(1))
 
     # Try Chinese numerals: e.g. "第一百二十三章"
-    match = re.search(r'第\s*([零一二两三四五六七八九十百千]+)\s*[章回]', title)
+    match = re.search(r"第\s*([零一二两三四五六七八九十百千]+)\s*[章回]", title)
     if match:
         parsed = parse_chinese_numeral(match.group(1))
         if parsed is not None:
             return parsed
 
     # Simple start-of-title Arabic numeral match: e.g. "123. Chapter Title"
-    match = re.match(r'^\s*(\d+)\b', title)
+    match = re.match(r"^\s*(\d+)\b", title)
     if match:
         return int(match.group(1))
 
     return None
 
 
-def discover_catalog(html: str, base_url: str, profile: CrawlProfile) -> list[DiscoveredChapter]:
+def discover_catalog(
+    html: str, base_url: str, profile: CrawlProfile
+) -> list[DiscoveredChapter]:
     """Parse HTML and extract ordered DiscoveredChapters using profile index selectors."""
     soup = BeautifulSoup(html, "lxml")
     links = soup.select(profile.index.chapter_link_selector)
@@ -161,7 +181,9 @@ def discover_catalog(html: str, base_url: str, profile: CrawlProfile) -> list[Di
     return chapters
 
 
-def validate_discovered_catalog(chapters: list[DiscoveredChapter]) -> dict[str, list[str]]:
+def validate_discovered_catalog(
+    chapters: list[DiscoveredChapter],
+) -> dict[str, list[str]]:
     """Validate discovered catalog and return blockers and warnings."""
     blockers = []
     warnings = []
@@ -202,7 +224,9 @@ def validate_discovered_catalog(chapters: list[DiscoveredChapter]) -> dict[str, 
                 blockers.append(f"clear numeric chapter gaps: {sorted(list(gaps))}")
 
         # Check ordering
-        is_sorted = all(ordinals[i] <= ordinals[i+1] for i in range(len(ordinals)-1))
+        is_sorted = all(
+            ordinals[i] <= ordinals[i + 1] for i in range(len(ordinals) - 1)
+        )
         if not is_sorted:
             warnings.append("chapter ordinals are not strictly increasing")
 
@@ -245,13 +269,17 @@ def extract_chapter(
     # Title extraction
     title_elem = soup.select_one(profile.chapter.title_selector)
     if not title_elem:
-        raise ValueError(f"Title selector {profile.chapter.title_selector!r} not found or empty")
+        raise ValueError(
+            f"Title selector {profile.chapter.title_selector!r} not found or empty"
+        )
     title = title_elem.get_text().strip()
 
     # Content extraction
     content_elem = soup.select_one(profile.chapter.content_selector)
     if not content_elem:
-        raise ValueError(f"Content selector {profile.chapter.content_selector!r} not found")
+        raise ValueError(
+            f"Content selector {profile.chapter.content_selector!r} not found"
+        )
 
     # Remove script and unwanted tags
     for selector in profile.chapter.remove_selectors:
@@ -307,12 +335,12 @@ class StaticCrawler:
 
     async def fetch(self, url: str) -> tuple[bytes, str | None]:
         """Fetch bytes and headers from a URL.
-        
+
         Returns (raw_bytes, http_charset).
         """
         response = await self.client.get(url)
         response.raise_for_status()
-        
+
         # Determine charset from response headers
         http_charset = None
         content_type = response.headers.get("content-type", "")

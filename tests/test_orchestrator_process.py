@@ -96,26 +96,38 @@ def process_fixture(tmp_path: Path) -> ProcessFixture:
     )
 
 
-def test_quiet_child_uses_wall_clock_not_idle_timeout(process_fixture: ProcessFixture) -> None:
-    result = run_process(process_fixture.quiet_argv, timeout_seconds=2, **process_fixture.paths)
+def test_quiet_child_uses_wall_clock_not_idle_timeout(
+    process_fixture: ProcessFixture,
+) -> None:
+    result = run_process(
+        process_fixture.quiet_argv, timeout_seconds=2, **process_fixture.paths
+    )
     assert result.exit_code == 0
     assert result.timed_out is False
     assert result.cancelled is False
 
 
-def test_nonzero_child_reports_code_and_failure_detail(process_fixture: ProcessFixture) -> None:
+def test_nonzero_child_reports_code_and_failure_detail(
+    process_fixture: ProcessFixture,
+) -> None:
     result = run_process(process_fixture.nonzero_argv, **process_fixture.paths)
     assert result.exit_code == 42
     assert result.timed_out is False
     assert result.cancelled is False
     assert process_fixture.paths["stderr_path"].is_file()
-    assert "fatal: something failed spectacularly" in process_fixture.paths["stderr_path"].read_text(encoding="utf-8")
+    assert "fatal: something failed spectacularly" in process_fixture.paths[
+        "stderr_path"
+    ].read_text(encoding="utf-8")
     assert result.failure_detail is not None
     assert "something failed spectacularly" in result.failure_detail
 
 
-def test_fill_both_pipes_concurrently_without_deadlock(process_fixture: ProcessFixture) -> None:
-    result = run_process(process_fixture.pipes_argv, timeout_seconds=10, **process_fixture.paths)
+def test_fill_both_pipes_concurrently_without_deadlock(
+    process_fixture: ProcessFixture,
+) -> None:
+    result = run_process(
+        process_fixture.pipes_argv, timeout_seconds=10, **process_fixture.paths
+    )
     assert result.exit_code == 0
     assert result.timed_out is False
 
@@ -126,7 +138,9 @@ def test_fill_both_pipes_concurrently_without_deadlock(process_fixture: ProcessF
     assert len(stderr_bytes) >= 100000
 
 
-def test_timeout_kills_full_process_tree_including_grandchild(process_fixture: ProcessFixture) -> None:
+def test_timeout_kills_full_process_tree_including_grandchild(
+    process_fixture: ProcessFixture,
+) -> None:
     # Run grandchild script with short timeout
     result = run_process(
         process_fixture.grandchild_argv,
@@ -140,7 +154,9 @@ def test_timeout_kills_full_process_tree_including_grandchild(process_fixture: P
 
     # Verify grandchild was spawned and then killed
     assert process_fixture.grandchild_pid_file.is_file()
-    grandchild_pid = int(process_fixture.grandchild_pid_file.read_text(encoding="utf-8").strip())
+    grandchild_pid = int(
+        process_fixture.grandchild_pid_file.read_text(encoding="utf-8").strip()
+    )
 
     time.sleep(0.5)
     assert is_pid_alive(grandchild_pid) is False
@@ -170,7 +186,9 @@ def test_cancellation_kills_full_process_tree(process_fixture: ProcessFixture) -
 
     assert result.cancelled is True
     assert process_fixture.grandchild_pid_file.is_file()
-    grandchild_pid = int(process_fixture.grandchild_pid_file.read_text(encoding="utf-8").strip())
+    grandchild_pid = int(
+        process_fixture.grandchild_pid_file.read_text(encoding="utf-8").strip()
+    )
 
     time.sleep(0.5)
     assert is_pid_alive(grandchild_pid) is False

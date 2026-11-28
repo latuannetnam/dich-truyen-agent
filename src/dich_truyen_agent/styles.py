@@ -10,9 +10,7 @@ def load_style(path: Path) -> TranslationStyle:
     return load_yaml_model(path, TranslationStyle)
 
 
-def resolve_style_path(
-    project_root: Path, custom_style: Path | None = None
-) -> Path:
+def resolve_style_path(project_root: Path, custom_style: Path | None = None) -> Path:
     styles_dir = project_root / "templates" / "styles"
     if custom_style is None:
         return styles_dir / "general.yaml"

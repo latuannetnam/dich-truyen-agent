@@ -27,7 +27,9 @@ def metadata() -> BookMetadata:
     )
 
 
-@pytest.mark.parametrize("slug", ["", ".", "..", "../escape", "nested/book", r"nested\book"])
+@pytest.mark.parametrize(
+    "slug", ["", ".", "..", "../escape", "nested/book", r"nested\book"]
+)
 def test_validate_book_slug_rejects_unsafe_values(tmp_path: Path, slug: str) -> None:
     with pytest.raises(ValueError):
         validate_book_slug(tmp_path, slug)

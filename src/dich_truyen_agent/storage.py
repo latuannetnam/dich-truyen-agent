@@ -15,7 +15,9 @@ import time
 ModelT = TypeVar("ModelT", bound=BaseModel)
 
 
-def _replace_with_retry(src: Path | str, dst: Path | str, max_retries: int = 10, delay: float = 0.1) -> None:
+def _replace_with_retry(
+    src: Path | str, dst: Path | str, max_retries: int = 10, delay: float = 0.1
+) -> None:
     for i in range(max_retries):
         try:
             os.replace(src, dst)
@@ -68,8 +70,4 @@ def sha256_file(path: Path) -> str:
 
 
 def find_orphan_temp_files(workspace_root: Path) -> list[Path]:
-    return sorted(
-        path
-        for path in workspace_root.rglob(".*.tmp")
-        if path.is_file()
-    )
+    return sorted(path for path in workspace_root.rglob(".*.tmp") if path.is_file())

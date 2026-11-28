@@ -3,8 +3,17 @@ from pathlib import Path
 import httpx
 import pytest
 
-from dich_truyen_agent.crawl_batch import crawl_book, detect_anti_bot_blocking, is_recoverable_exception
-from dich_truyen_agent.models import BookState, CrawlSettings, OperationStatus, StageStatus
+from dich_truyen_agent.crawl_batch import (
+    crawl_book,
+    detect_anti_bot_blocking,
+    is_recoverable_exception,
+)
+from dich_truyen_agent.models import (
+    BookState,
+    CrawlSettings,
+    OperationStatus,
+    StageStatus,
+)
 from dich_truyen_agent.paths import workspace_paths
 from dich_truyen_agent.storage import load_yaml_model
 
@@ -12,13 +21,25 @@ from dich_truyen_agent.storage import load_yaml_model
 def test_is_recoverable_exception() -> None:
     assert is_recoverable_exception(httpx.TimeoutException("timeout")) is True
     assert is_recoverable_exception(httpx.ConnectError("connect")) is True
-    assert is_recoverable_exception(httpx.HTTPStatusError("500", request=None, response=httpx.Response(500))) is True
-    assert is_recoverable_exception(httpx.HTTPStatusError("404", request=None, response=httpx.Response(404))) is False
+    assert (
+        is_recoverable_exception(
+            httpx.HTTPStatusError("500", request=None, response=httpx.Response(500))
+        )
+        is True
+    )
+    assert (
+        is_recoverable_exception(
+            httpx.HTTPStatusError("404", request=None, response=httpx.Response(404))
+        )
+        is False
+    )
 
 
 def test_detect_anti_bot_blocking() -> None:
     html_block = "<html><body>We have detected unusual activity. Cloudflare protection.</body></html>"
-    html_normal = "<html><body><h1>Chapter 1</h1><p>Content text is here</p></body></html>"
+    html_normal = (
+        "<html><body><h1>Chapter 1</h1><p>Content text is here</p></body></html>"
+    )
 
     assert detect_anti_bot_blocking(html_block) is not None
     assert detect_anti_bot_blocking(html_normal) is None
@@ -63,7 +84,9 @@ class FakeStaticCrawler:
             return html.encode("gbk"), "gbk"
         elif "c3" in url:
             # Non-recoverable error
-            raise httpx.HTTPStatusError("404 Not Found", request=None, response=httpx.Response(404))
+            raise httpx.HTTPStatusError(
+                "404 Not Found", request=None, response=httpx.Response(404)
+            )
 
         raise ValueError("Unknown URL")
 
@@ -138,8 +161,9 @@ async def test_crawl_book_initializes_and_downloads_full_or_limited_scope(
 ) -> None:
     books_root = tmp_path / "books"
     slug = "test-book"
-    
+
     sleep_calls = []
+
     async def mock_sleep(secs: float) -> None:
         sleep_calls.append(secs)
 
@@ -162,7 +186,7 @@ async def test_crawl_book_initializes_and_downloads_full_or_limited_scope(
     assert res.progress is not None
     assert res.progress.completed == 2
     assert res.progress.total == 2
-    
+
     paths = workspace_paths(books_root, slug)
     assert paths.chapters.is_file()
     assert paths.state.is_file()
@@ -185,8 +209,9 @@ async def test_crawl_book_stop_on_gap_and_resume(
 ) -> None:
     books_root = tmp_path / "books"
     slug = "gap-book"
-    
+
     sleep_calls = []
+
     async def mock_sleep(secs: float) -> None:
         sleep_calls.append(secs)
 
@@ -206,7 +231,7 @@ async def test_crawl_book_stop_on_gap_and_resume(
 
     assert res.status is OperationStatus.ERROR
     assert "sequential crawl stopped due to non-recoverable error" in res.reason
-    
+
     # Progress: Chapter 1 & 2 completed, Chapter 3 remains pending or error
     paths = workspace_paths(books_root, slug)
     state = load_yaml_model(paths.state, BookState)
@@ -218,10 +243,12 @@ async def test_crawl_book_stop_on_gap_and_resume(
     class SucceedingCrawler:
         def __init__(self, settings: CrawlSettings):
             self.settings = settings
+
         async def fetch(self, url: str) -> tuple[bytes, str | None]:
             # Mock succeed on Chapter 3
             html = "<h1>Title 3</h1><div id='content'>Content of chapter 3. This contains more than one hundred characters to bypass the character validation checks. Long text here... Long text here... Long text here... Long text here...</div>"
             return html.encode("gbk"), "gbk"
+
         async def close(self) -> None:
             pass
 

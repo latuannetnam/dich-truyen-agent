@@ -34,8 +34,12 @@ def qa_approved_workspace(tmp_path: Path) -> WorkspaceFixture:
     return build_qa_approved_workspace(tmp_path / "qa", chapter_count=2)
 
 
-def test_export_entry_uses_workspace_not_graph_history(qa_approved_workspace: WorkspaceFixture) -> None:
-    decision = WorkspaceOps().inspect_entry(qa_approved_workspace.root, "export", "export")
+def test_export_entry_uses_workspace_not_graph_history(
+    qa_approved_workspace: WorkspaceFixture,
+) -> None:
+    decision = WorkspaceOps().inspect_entry(
+        qa_approved_workspace.root, "export", "export"
+    )
     assert decision.phase == "export"
     assert decision.status == "enter"
 
@@ -86,13 +90,17 @@ def test_valid_explicit_spans_on_translated(
     assert decision.phase == expected_phase
 
 
-def test_qa_completed_span_is_noop_on_qa_approved(qa_approved_workspace: WorkspaceFixture) -> None:
+def test_qa_completed_span_is_noop_on_qa_approved(
+    qa_approved_workspace: WorkspaceFixture,
+) -> None:
     decision = WorkspaceOps().inspect_entry(qa_approved_workspace.root, "qa", "qa")
     assert decision.status == "completed"
     assert decision.phase == "qa"
 
 
-def test_qa_to_export_enters_export_on_qa_approved(qa_approved_workspace: WorkspaceFixture) -> None:
+def test_qa_to_export_enters_export_on_qa_approved(
+    qa_approved_workspace: WorkspaceFixture,
+) -> None:
     decision = WorkspaceOps().inspect_entry(qa_approved_workspace.root, "qa", "export")
     assert decision.status == "enter"
     assert decision.phase == "export"
@@ -109,7 +117,9 @@ def test_qa_to_export_enters_export_on_qa_approved(qa_approved_workspace: Worksp
         ("export", "qa"),
     ],
 )
-def test_reversed_spans_return_blocked(crawl_approved_workspace: WorkspaceFixture, start: str, stop: str) -> None:
+def test_reversed_spans_return_blocked(
+    crawl_approved_workspace: WorkspaceFixture, start: str, stop: str
+) -> None:
     decision = WorkspaceOps().inspect_entry(crawl_approved_workspace.root, start, stop)
     assert decision.status == "blocked"
     assert "cannot precede" in decision.reason
@@ -139,7 +149,9 @@ def test_auto_endpoints_find_earliest_incomplete_phase(
     assert d3.phase == "qa"
 
     # 4. On qa-approved workspace: export is earliest (formats missing)
-    d4 = ops.inspect_entry(qa_approved_workspace.root, "auto", "export", formats=["epub", "txt"])
+    d4 = ops.inspect_entry(
+        qa_approved_workspace.root, "auto", "export", formats=["epub", "txt"]
+    )
     assert d4.status == "enter"
     assert d4.phase == "export"
 
@@ -149,7 +161,9 @@ def test_auto_endpoints_find_earliest_incomplete_phase(
     (export_dir / "test-book.epub").write_bytes(b"dummy-epub")
     (export_dir / "test-book.txt").write_bytes(b"dummy-txt")
 
-    d5 = ops.inspect_entry(qa_approved_workspace.root, "auto", "export", formats=["epub", "txt"])
+    d5 = ops.inspect_entry(
+        qa_approved_workspace.root, "auto", "export", formats=["epub", "txt"]
+    )
     assert d5.status == "completed"
     assert d5.phase == "export"
 
@@ -174,11 +188,17 @@ def test_explicit_start_blocks_on_missing_prerequisites_without_backtracking(
     # 3. Explicit export on incomplete QA: blocks, does NOT enter qa
     res_export = ops.inspect_entry(crawl_approved_workspace.root, "export", "export")
     assert res_export.status == "blocked"
-    assert "crawl-approved" in (res_export.missing_gate or "") or "translation" in res_export.reason.lower()
+    assert (
+        "crawl-approved" in (res_export.missing_gate or "")
+        or "translation" in res_export.reason.lower()
+    )
 
 
 def test_empty_catalog_blocks_explicit_translation_entry(tmp_path: Path) -> None:
     wf = build_initialized_workspace(tmp_path, chapter_count=0)
     decision = WorkspaceOps().inspect_entry(wf.root, "translate", "translate")
     assert decision.status == "blocked"
-    assert "crawl gate is not approved" in decision.reason or "catalog has zero chapters" in decision.reason
+    assert (
+        "crawl gate is not approved" in decision.reason
+        or "catalog has zero chapters" in decision.reason
+    )

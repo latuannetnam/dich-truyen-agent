@@ -25,7 +25,9 @@ class MockRunner:
     def __init__(
         self,
         *,
-        scripted_outcomes: dict[str, HarnessRunResult] | list[HarnessRunResult] | None = None,
+        scripted_outcomes: dict[str, HarnessRunResult]
+        | list[HarnessRunResult]
+        | None = None,
         side_effects: list[Callable[[Path, str, dict[str, Any]], None]] | None = None,
     ) -> None:
         self.calls: list[MockCall] = []
@@ -81,9 +83,14 @@ class MockRunner:
 
         # Determine outcome
         outcome: HarnessRunResult
-        if isinstance(self._scripted_outcomes, dict) and phase in self._scripted_outcomes:
+        if (
+            isinstance(self._scripted_outcomes, dict)
+            and phase in self._scripted_outcomes
+        ):
             outcome = self._scripted_outcomes[phase]
-        elif isinstance(self._scripted_outcomes, list) and self._outcome_index < len(self._scripted_outcomes):
+        elif isinstance(self._scripted_outcomes, list) and self._outcome_index < len(
+            self._scripted_outcomes
+        ):
             outcome = self._scripted_outcomes[self._outcome_index]
             self._outcome_index += 1
         else:
@@ -100,12 +107,14 @@ class MockRunner:
 
         if on_event:
             try:
-                on_event({
-                    "event": "finished",
-                    "phase": phase,
-                    "exit_code": outcome.exit_code,
-                    "timed_out": outcome.timed_out,
-                })
+                on_event(
+                    {
+                        "event": "finished",
+                        "phase": phase,
+                        "exit_code": outcome.exit_code,
+                        "timed_out": outcome.timed_out,
+                    }
+                )
             except Exception:
                 pass
 

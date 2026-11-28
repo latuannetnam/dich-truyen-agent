@@ -32,7 +32,9 @@ class PlaywrightRenderer:
         self._page = None
         self._established_sessions: set[str] = set()
 
-    async def render(self, url: str, profile: CrawlProfile, *, purpose: str = "chapter") -> str:
+    async def render(
+        self, url: str, profile: CrawlProfile, *, purpose: str = "chapter"
+    ) -> str:
         """Render a URL using headless Playwright browser and return the HTML content."""
         try:
             await self._ensure_page(profile)
@@ -117,7 +119,9 @@ class PlaywrightRenderer:
             response_markers = profile.browser.index.wait_for_response_url_contains
         if response_markers:
             async with self._page.expect_response(
-                lambda response: any(marker in response.url for marker in response_markers),
+                lambda response: any(
+                    marker in response.url for marker in response_markers
+                ),
                 timeout=navigation.timeout_milliseconds,
             ):
                 await self._page.goto(
@@ -137,7 +141,9 @@ class PlaywrightRenderer:
         if not challenge.title_markers or challenge.max_wait_seconds <= 0:
             return
         markers = [marker.lower() for marker in challenge.title_markers]
-        iterations = max(1, math.ceil(challenge.max_wait_seconds / challenge.poll_seconds))
+        iterations = max(
+            1, math.ceil(challenge.max_wait_seconds / challenge.poll_seconds)
+        )
         for _ in range(iterations):
             title = (await self._page.title()).lower()
             if not any(marker in title for marker in markers):

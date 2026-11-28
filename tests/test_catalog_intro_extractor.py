@@ -25,7 +25,9 @@ def test_extract_catalog_intro_strips_scripts_styles_and_links():
       </body>
     </html>
     """
-    intro = extract_catalog_intro(html, chapter_link_selector=".centent ul li a", max_chars=1000)
+    intro = extract_catalog_intro(
+        html, chapter_link_selector=".centent ul li a", max_chars=1000
+    )
     assert "仙府长生" in intro
     assert "长亭空省" in intro
     assert "修仙故事" in intro
@@ -58,4 +60,3 @@ def test_extract_catalog_intro_preserves_metadata_scripts():
     assert "林曦遇鹿" in intro
     assert "霍格沃茨的学习面板" in intro
     assert "irrelevant script" not in intro
-
