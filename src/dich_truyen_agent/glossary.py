@@ -79,9 +79,65 @@ def _rejected_aliases_by_term(
     }
 
 
+MAX_SESSION_GLOSSARY_TERMS = 120
+
+GlossaryBaselineSnapshot = dict[
+    str,
+    tuple[
+        str,
+        str,
+        bool,
+        str | None,
+        str | None,
+        str | None,
+        tuple[str, ...],
+    ],
+]
+
+
+def _term_snapshot_value(
+    term: GlossaryContextTerm,
+) -> tuple[str, str, bool, str | None, str | None, str | None, tuple[str, ...]]:
+    return (
+        term.translation,
+        term.category,
+        term.is_canonical,
+        term.narrator_pronoun,
+        term.dialogue_pronouns,
+        term.note,
+        tuple(term.rejected_aliases),
+    )
+
+
+def _to_glossary_context_term(
+    glossary_term: GlossaryTerm,
+    rejected_aliases: list[str],
+) -> GlossaryContextTerm:
+    return GlossaryContextTerm(
+        translation=glossary_term.translation,
+        category=glossary_term.category,
+        source=glossary_term.source,
+        is_canonical=glossary_term.is_canonical,
+        note=glossary_term.note,
+        narrator_pronoun=glossary_term.narrator_pronoun,
+        dialogue_pronouns=glossary_term.dialogue_pronouns,
+        rejected_aliases=rejected_aliases,
+    )
+
+
 def glossary_context_path(workspace_root: Path, chapter_id: int) -> Path:
     paths = workspace_paths(workspace_root.parent, workspace_root.name)
     return paths.staging / f"chuong-{chapter_id:04d}-glossary-context.yaml"
+
+
+def session_glossary_context_path(workspace_root: Path, chapter_id: int) -> Path:
+    paths = workspace_paths(workspace_root.parent, workspace_root.name)
+    return paths.staging / f"chuong-{chapter_id:04d}-session-glossary-context.yaml"
+
+
+def delta_glossary_context_path(workspace_root: Path, chapter_id: int) -> Path:
+    paths = workspace_paths(workspace_root.parent, workspace_root.name)
+    return paths.staging / f"chuong-{chapter_id:04d}-delta-glossary-context.yaml"
 
 
 def build_chapter_glossary_context(
@@ -98,15 +154,8 @@ def build_chapter_glossary_context(
     for term, glossary_term in glossary.terms.items():
         if term not in raw_text:
             continue
-        relevant_terms[term] = GlossaryContextTerm(
-            translation=glossary_term.translation,
-            category=glossary_term.category,
-            source=glossary_term.source,
-            is_canonical=glossary_term.is_canonical,
-            note=glossary_term.note,
-            narrator_pronoun=glossary_term.narrator_pronoun,
-            dialogue_pronouns=glossary_term.dialogue_pronouns,
-            rejected_aliases=aliases.get(term, []),
+        relevant_terms[term] = _to_glossary_context_term(
+            glossary_term, aliases.get(term, [])
         )
 
     return GlossaryContext(chapter_id=chapter_id, terms=relevant_terms)
@@ -122,6 +171,92 @@ def write_chapter_glossary_context(
     context_path = glossary_context_path(workspace_root, chapter_id)
     atomic_write_yaml(context_path, context)
     return context_path
+
+
+def write_session_glossary_context(
+    workspace_root: Path,
+    chapter_id: int,
+    window_raw_paths: list[Path],
+    *,
+    max_terms: int = MAX_SESSION_GLOSSARY_TERMS,
+) -> tuple[Path, GlossaryBaselineSnapshot, int]:
+    """Write tiered Turn-1 session glossary across upcoming chapters and return baseline snapshot."""
+    paths = workspace_paths(workspace_root.parent, workspace_root.name)
+    glossary = _load_glossary(paths)
+    conflict_report = _load_conflict_report(paths)
+    aliases = _rejected_aliases_by_term(glossary, conflict_report)
+
+    window_texts = [
+        p.read_text(encoding="utf-8") if p.is_file() else "" for p in window_raw_paths
+    ]
+    first_text = window_texts[0] if window_texts else ""
+
+    selected_terms: dict[str, GlossaryContextTerm] = {}
+    later_candidates: list[tuple[tuple[int, int, int], str, GlossaryTerm]] = []
+
+    for term, g_term in glossary.terms.items():
+        if term in first_text:
+            selected_terms[term] = _to_glossary_context_term(
+                g_term, aliases.get(term, [])
+            )
+            continue
+        freq = sum(1 for txt in window_texts[1:] if term in txt)
+        if freq <= 0:
+            continue
+        score = (
+            1 if g_term.is_canonical else 0,
+            1 if g_term.category == "character" else 0,
+            freq,
+        )
+        later_candidates.append((score, term, g_term))
+
+    remaining_slots = max(0, max_terms - len(selected_terms))
+    if remaining_slots > 0 and later_candidates:
+        later_candidates.sort(
+            key=lambda item: (-item[0][0], -item[0][1], -item[0][2], item[1])
+        )
+        for _, term, g_term in later_candidates[:remaining_slots]:
+            selected_terms[term] = _to_glossary_context_term(
+                g_term, aliases.get(term, [])
+            )
+
+    context = GlossaryContext(chapter_id=chapter_id, terms=selected_terms)
+    out_path = session_glossary_context_path(workspace_root, chapter_id)
+    atomic_write_yaml(out_path, context)
+    char_len = len(out_path.read_text(encoding="utf-8"))
+    baseline: GlossaryBaselineSnapshot = {
+        term: _term_snapshot_value(ctx_term)
+        for term, ctx_term in selected_terms.items()
+    }
+    return out_path, baseline, char_len
+
+
+def write_delta_glossary_context(
+    workspace_root: Path,
+    chapter_id: int,
+    raw_path: Path,
+    baseline: GlossaryBaselineSnapshot,
+) -> tuple[Path | None, GlossaryBaselineSnapshot]:
+    """Write delta glossary containing only new/updated terms unseen in session baseline."""
+    raw_text = raw_path.read_text(encoding="utf-8")
+    full_ctx = build_chapter_glossary_context(workspace_root, chapter_id, raw_text)
+
+    updated_baseline = dict(baseline)
+    delta_terms: dict[str, GlossaryContextTerm] = {}
+    for term, ctx_term in full_ctx.terms.items():
+        val = _term_snapshot_value(ctx_term)
+        if baseline.get(term) != val:
+            delta_terms[term] = ctx_term
+            updated_baseline[term] = val
+
+    if not delta_terms:
+        return None, updated_baseline
+
+    out_path = delta_glossary_context_path(workspace_root, chapter_id)
+    atomic_write_yaml(
+        out_path, GlossaryContext(chapter_id=chapter_id, terms=delta_terms)
+    )
+    return out_path, updated_baseline
 
 
 def append_glossary_conflicts(

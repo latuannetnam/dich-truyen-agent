@@ -718,6 +718,8 @@ def promote_chapter_translation(
 
         for extra_staging in (
             paths.staging / f"chuong-{chapter_id:04d}-glossary-context.yaml",
+            paths.staging / f"chuong-{chapter_id:04d}-session-glossary-context.yaml",
+            paths.staging / f"chuong-{chapter_id:04d}-delta-glossary-context.yaml",
             paths.staging / f"chuong-{chapter_id:04d}-prev-tail.txt",
         ):
             if extra_staging.is_file():

@@ -559,3 +559,182 @@ def test_glossary_pronoun_fields_validation_context_and_backfill(
     ctx = build_chapter_glossary_context(workspace, 11, "李炎枫 bước ra.")
     assert ctx.terms["李炎枫"].narrator_pronoun == "ông ta"
     assert ctx.terms["李炎枫"].dialogue_pronouns == "với Lý Thiên Mệnh: ta - con"
+
+
+def test_tiered_session_glossary_and_delta_evolution(tmp_path: Path) -> None:
+    from dich_truyen_agent.glossary import (
+        MAX_SESSION_GLOSSARY_TERMS,
+        initialize_glossary_file,
+        merge_glossary_proposals,
+        write_delta_glossary_context,
+        write_session_glossary_context,
+    )
+    from dich_truyen_agent.models import (
+        GlossaryConflict,
+        GlossaryConflictReport,
+        GlossaryContext,
+    )
+    from dich_truyen_agent.storage import atomic_write_yaml, load_yaml_model
+
+    assert MAX_SESSION_GLOSSARY_TERMS == 120
+
+    workspace = tmp_path / "books" / "tiered-book"
+    paths = workspace_paths(workspace.parent, workspace.name)
+    paths.raw.mkdir(parents=True, exist_ok=True)
+    paths.staging.mkdir(parents=True, exist_ok=True)
+    paths.glossary_snapshots.mkdir(parents=True, exist_ok=True)
+
+    # Seed opening chapter terms (2 in r1), canonical term (1), character term (1),
+    # 1-off minor items beyond cap -> 133 terms total to verify max_terms=120 cap!
+    init_terms: dict[str, dict] = {
+        "主角甲": {"translation": "Chính Giáp", "category": "character"},
+        "古剑": {"translation": "Cổ Kiếm", "category": "item"},
+        "长老乙": {"translation": "Trưởng Lão Ất", "category": "character"},
+    }
+    for i in range(130):
+        init_terms[f"灵草{i:03d}"] = {
+            "translation": f"Linh Thảo {i:03d}",
+            "category": "item",
+        }
+    initialize_glossary_file(workspace, init_terms)
+    # Mark 古剑 canonical via raw load
+    gl = load_yaml_model(paths.glossary, BookGlossary)
+    gl.terms["古剑"].is_canonical = True
+    atomic_write_yaml(paths.glossary, gl)
+
+    r1 = paths.raw / "0001.txt"
+    r2 = paths.raw / "0002.txt"
+    r3 = paths.raw / "0003.txt"
+    r1.write_text("主角甲 cầm 灵草000", encoding="utf-8")
+    r2.write_text("古剑 và 长老乙", encoding="utf-8")
+    minor_text = " ".join(f"灵草{i:03d}" for i in range(1, 130))
+    r3.write_text(minor_text, encoding="utf-8")
+
+    sess_path, baseline, char_len = write_session_glossary_context(
+        workspace, 1, [r1, r2, r3], max_terms=120
+    )
+    assert sess_path.is_file()
+    assert char_len > 0
+    sess_ctx = load_yaml_model(sess_path, GlossaryContext)
+    assert len(sess_ctx.terms) == 120
+    # Opening chapter + canonical + character are guaranteed included
+    assert "主角甲" in sess_ctx.terms
+    assert "灵草000" in sess_ctx.terms
+    assert "古剑" in sess_ctx.terms
+    assert "长老乙" in sess_ctx.terms
+
+    # Warm Ch.2 uses only already-loaded terms (古剑, 长老乙) -> delta MUST be None!
+    delta_2_path, baseline = write_delta_glossary_context(workspace, 2, r2, baseline)
+    assert delta_2_path is None
+
+    # Suppose Ch.2 backfills 长老乙 narrator_pronoun and adds new term 新兽 -> Ch.3 sees delta!
+    merge_glossary_proposals(
+        workspace,
+        2,
+        {
+            "长老乙": GlossaryTerm(
+                translation="Trưởng Lão Ất",
+                category="character",
+                source="chapter_2_proposal",
+                narrator_pronoun="ông ta",
+            ),
+            "新兽": GlossaryTerm(
+                translation="Tân Thú",
+                category="other",
+                source="chapter_2_proposal",
+            ),
+        },
+    )
+    r3.write_text(minor_text + " 长老乙 新兽 古剑", encoding="utf-8")
+    delta_3_path, baseline = write_delta_glossary_context(workspace, 3, r3, baseline)
+    assert delta_3_path is not None
+    delta_3_ctx = load_yaml_model(delta_3_path, GlossaryContext)
+    # Includes newly added 新兽, updated 长老乙, plus deferred 1-off items that missed top-120
+    assert "新兽" in delta_3_ctx.terms
+    assert "长老乙" in delta_3_ctx.terms
+    assert delta_3_ctx.terms["长老乙"].narrator_pronoun == "ông ta"
+    assert "古剑" not in delta_3_ctx.terms
+
+    # Subsequent turn with no new modifications to r3 -> delta MUST be None
+    delta_3_repeat, baseline = write_delta_glossary_context(workspace, 4, r3, baseline)
+    assert delta_3_repeat is None
+
+    # Mutating is_canonical, category, or rejected_aliases triggers delta emit
+    gl = load_yaml_model(paths.glossary, BookGlossary)
+    gl.terms["古剑"].category = "weapon"
+    gl.terms["新兽"].is_canonical = True
+    atomic_write_yaml(paths.glossary, gl)
+    atomic_write_yaml(
+        paths.glossary_conflicts,
+        GlossaryConflictReport(
+            conflicts=[
+                GlossaryConflict(
+                    term="长老乙",
+                    existing_translation="Trưởng Lão Ất",
+                    existing_source="initial_generation",
+                    proposed_translation="Trưởng Lão Hai",
+                    proposed_source="chapter_3_proposal",
+                    chapter_id=3,
+                )
+            ]
+        ),
+    )
+    delta_5_path, baseline = write_delta_glossary_context(workspace, 5, r3, baseline)
+    assert delta_5_path is not None
+    delta_5_ctx = load_yaml_model(delta_5_path, GlossaryContext)
+    assert set(delta_5_ctx.terms) == {"古剑", "新兽", "长老乙"}
+    assert delta_5_ctx.terms["古剑"].category == "weapon"
+    assert delta_5_ctx.terms["新兽"].is_canonical is True
+    assert delta_5_ctx.terms["长老乙"].rejected_aliases == ["Trưởng Lão Hai"]
+
+
+def test_session_glossary_keeps_all_opening_terms_even_above_cap_and_ranks_tiers(
+    tmp_path: Path,
+) -> None:
+    from dich_truyen_agent.glossary import (
+        initialize_glossary_file,
+        write_session_glossary_context,
+    )
+    from dich_truyen_agent.models import GlossaryContext
+    from dich_truyen_agent.storage import atomic_write_yaml, load_yaml_model
+
+    workspace = tmp_path / "books" / "cap-override-book"
+    paths = workspace_paths(workspace.parent, workspace.name)
+    paths.raw.mkdir(parents=True, exist_ok=True)
+    paths.staging.mkdir(parents=True, exist_ok=True)
+
+    init_terms: dict[str, dict] = {}
+    for i in range(6):
+        init_terms[f"开章词{i}"] = {"translation": f"Khai {i}", "category": "other"}
+    init_terms["圣物"] = {"translation": "Thánh Vật", "category": "item"}
+    init_terms["配角丙"] = {"translation": "Phối Bính", "category": "character"}
+    init_terms["高频词"] = {"translation": "Cao Tần", "category": "location"}
+    init_terms["低频词"] = {"translation": "Đê Tần", "category": "location"}
+    initialize_glossary_file(workspace, init_terms)
+
+    gl = load_yaml_model(paths.glossary, BookGlossary)
+    gl.terms["圣物"].is_canonical = True
+    atomic_write_yaml(paths.glossary, gl)
+
+    # Case 1: c_1 alone has 6 terms while max_terms=4 -> ALL 6 c_1 terms must still be included
+    r1 = paths.raw / "0001.txt"
+    r2 = paths.raw / "0002.txt"
+    r3 = paths.raw / "0003.txt"
+    r1.write_text(" ".join(f"开章词{i}" for i in range(6)), encoding="utf-8")
+    r2.write_text("圣物 配角丙 高频词 低频词", encoding="utf-8")
+    r3.write_text("高频词", encoding="utf-8")
+
+    sess_path, _, _ = write_session_glossary_context(
+        workspace, 1, [r1, r2, r3], max_terms=4
+    )
+    sess_ctx = load_yaml_model(sess_path, GlossaryContext)
+    assert set(sess_ctx.terms) == {f"开章词{i}" for i in range(6)}
+
+    # Case 2: c_1 has 1 term and max_terms=4 -> 3 remaining slots filled in tier order:
+    # 圣物 (canonical) > 配角丙 (character) > 高频词 (freq=2) > 低频词 (freq=1, excluded)
+    r1.write_text("开章词0", encoding="utf-8")
+    sess_path_2, _, _ = write_session_glossary_context(
+        workspace, 1, [r1, r2, r3], max_terms=4
+    )
+    sess_ctx_2 = load_yaml_model(sess_path_2, GlossaryContext)
+    assert set(sess_ctx_2.terms) == {"开章词0", "圣物", "配角丙", "高频词"}

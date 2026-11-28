@@ -877,3 +877,24 @@ def test_promote_chapter_persists_and_backfills_pronouns(
         ctx.terms["李炎枫"].dialogue_pronouns == "với Lý Thiên Mệnh: ta - con/nghịch tử"
     )
     assert ctx.terms["李炎枫"].note == "Thành chủ"
+
+
+def test_promote_chapter_cleans_session_and_delta_glossary_artifacts(
+    test_workspace: Path,
+) -> None:
+    paths = workspace_paths(test_workspace.parent, test_workspace.name)
+    staged_txt = paths.staging / "chuong-0001-staged.txt"
+    staged_txt.write_text("# Chương 1: Khởi đầu\n\nHắn mở mắt.", encoding="utf-8")
+    sess_file = paths.staging / "chuong-0001-session-glossary-context.yaml"
+    delta_file = paths.staging / "chuong-0001-delta-glossary-context.yaml"
+    sess_file.write_text(
+        "schema_version: 1\nchapter_id: 1\nterms: {}\n", encoding="utf-8"
+    )
+    delta_file.write_text(
+        "schema_version: 1\nchapter_id: 1\nterms: {}\n", encoding="utf-8"
+    )
+
+    res = promote_chapter_translation(test_workspace, 1)
+    assert res.status is OperationStatus.OK
+    assert not sess_file.exists()
+    assert not delta_file.exists()
