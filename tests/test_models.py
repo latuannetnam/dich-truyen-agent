@@ -4,12 +4,14 @@ import pytest
 from pydantic import ValidationError
 
 from dich_truyen_agent.models import (
+    ApprovalScope,
     BookState,
     ChapterCatalog,
     ChapterCatalogEntry,
     ChapterState,
     CheckpointRecord,
     CrawlProfile,
+    CrawlReport,
     OperationResult,
     OperationStatus,
     StageRecord,
@@ -75,9 +77,10 @@ def test_operation_result_is_compact() -> None:
     assert result.data == {}
 
 
-def test_translation_settings_default_batch_size() -> None:
+def test_translation_settings_default_batch_size(monkeypatch) -> None:
+    monkeypatch.delenv("DICH_TRUYEN_TRANSLATION_BATCH_SIZE", raising=False)
     settings = TranslationSettings(_env_file=None)
-    assert settings.batch_size == 5
+    assert settings.batch_size is None
 
 
 def test_translation_settings_reads_environment_batch_size(monkeypatch) -> None:
@@ -205,3 +208,28 @@ def test_crawl_browser_profile_rejects_unknown_warmup_placeholder() -> None:
                 }
             },
         )
+
+
+def test_crawl_report_catalog_notes_defaults_empty_and_accepts_entries() -> None:
+    report = CrawlReport(
+        discovered_count=2,
+        selected_count=2,
+        completed_count=2,
+        failed_count=0,
+        max_chapters=0,
+        scope=ApprovalScope.FULL,
+        active_profile_source="shared",
+    )
+    assert report.catalog_notes == []
+
+    noted = CrawlReport(
+        discovered_count=2,
+        selected_count=2,
+        completed_count=2,
+        failed_count=0,
+        max_chapters=0,
+        scope=ApprovalScope.FULL,
+        active_profile_source="shared",
+        catalog_notes=["chapter 2 ordinal mismatch"],
+    )
+    assert noted.catalog_notes == ["chapter 2 ordinal mismatch"]

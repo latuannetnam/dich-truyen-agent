@@ -167,7 +167,7 @@ class TranslationSettings(BaseSettings):
         extra="ignore",
     )
 
-    batch_size: int = Field(default=5, ge=1)
+    batch_size: int | None = Field(default=None, ge=1)
     glossary_snapshot_interval: int = Field(
         default=50,
         ge=0,
@@ -462,6 +462,7 @@ class CrawlReport(PersistedModel):
     active_profile_source: str = Field(min_length=1)
     blockers: list[str] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
+    catalog_notes: list[str] = Field(default_factory=list)
     chapter_lengths: dict[str, int] = Field(default_factory=dict)
     suspicious_residue_findings: dict[str, list[str]] = Field(default_factory=dict)
     excerpts: dict[str, dict[str, str]] = Field(default_factory=dict)

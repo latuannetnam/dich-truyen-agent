@@ -6,7 +6,7 @@ import uuid
 
 import pytest
 
-from dich_truyen_agent.orchestrator.models import OrchestratorConfig
+from dich_truyen_agent.orchestrator.models import OrchestratorConfig, RunPolicy
 from dich_truyen_agent.orchestrator.state import create_initial_state
 
 
@@ -107,15 +107,19 @@ def test_batch_size_resolution_precedence(
         == 3
     )
 
-    # 4. Default is 5
+    # 4. Default is None (Adaptive mode)
     empty_env = tmp_path / "empty.env"
     empty_env.write_text("", encoding="utf-8")
     assert (
         OrchestratorConfig.resolve_batch_size(
             explicit_batch_size=None, env_file=empty_env
         )
-        == 5
+        is None
     )
+
+    default_cfg = OrchestratorConfig(workspace_root=tmp_path)
+    assert default_cfg.batch_size is None
+    assert RunPolicy.from_config(default_cfg).batch_size is None
 
 
 def test_state_creation_and_serialization(tmp_path: Path) -> None:
@@ -150,8 +154,8 @@ def test_package_version_and_quota_validation(tmp_path: Path) -> None:
     import dich_truyen_agent
     from dich_truyen_agent.models import CrawlSettings, TranslationSettings
 
-    assert dich_truyen_agent.__version__ == "2.8.0"
-    assert CrawlSettings().user_agent == "dich-truyen-agent/2.8.0"
+    assert dich_truyen_agent.__version__ == "2.9.0"
+    assert CrawlSettings().user_agent == "dich-truyen-agent/2.9.0"
     assert TranslationSettings().glossary_snapshot_interval == 50
 
     with pytest.raises(ValueError):

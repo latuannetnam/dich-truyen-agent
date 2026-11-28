@@ -49,7 +49,7 @@ class OrchestratorConfig(BaseModel):
     author: str | None = None
     style: str | None = None
     formats: list[str] = Field(default_factory=lambda: ["epub", "txt"])
-    batch_size: int = 5
+    batch_size: int | None = None
     timeout_seconds: int = 1800
     crawl_timeout_seconds: int = 1800
     translation_timeout_seconds: int = 1800
@@ -96,8 +96,14 @@ class OrchestratorConfig(BaseModel):
             )
         return v
 
+    @field_validator("batch_size")
+    @classmethod
+    def validate_optional_batch_size(cls, v: int | None) -> int | None:
+        if v is not None and v <= 0:
+            raise ValueError(f"must be positive: {v}")
+        return v
+
     @field_validator(
-        "batch_size",
         "timeout_seconds",
         "crawl_timeout_seconds",
         "translation_timeout_seconds",
@@ -126,12 +132,12 @@ class OrchestratorConfig(BaseModel):
     @classmethod
     def resolve_batch_size(
         cls, explicit_batch_size: int | None = None, env_file: Path | None = None
-    ) -> int:
-        """Resolve translation batch size with precedence: CLI explicit -> .env / env var -> default 5."""
+    ) -> int | None:
+        """Resolve optional fixed translation batch size; returns None for Adaptive mode."""
         if explicit_batch_size is not None and explicit_batch_size > 0:
             return explicit_batch_size
 
-        env_val = os.environ.get("DICH_TRUYEN_TRANSLATION_BATCH_SIZE")
+        env_val = _read_env_value("DICH_TRUYEN_TRANSLATION_BATCH_SIZE", env_file)
         if env_val:
             try:
                 val = int(env_val.strip())
@@ -140,19 +146,7 @@ class OrchestratorConfig(BaseModel):
             except ValueError:
                 pass
 
-        if env_file and env_file.is_file():
-            try:
-                for line in env_file.read_text(encoding="utf-8").splitlines():
-                    line = line.strip()
-                    if line.startswith("DICH_TRUYEN_TRANSLATION_BATCH_SIZE="):
-                        val_str = line.split("=", 1)[1].strip().strip('"').strip("'")
-                        val = int(val_str)
-                        if val > 0:
-                            return val
-            except Exception:
-                pass
-
-        return 5
+        return None
 
     @classmethod
     def resolve_models(
@@ -255,7 +249,7 @@ class RunPolicy(BaseModel):
     formats: list[str] = Field(default_factory=lambda: ["epub", "txt"])
     auto_approve: bool = False
     allow_warnings: bool = False
-    batch_size: int = 5
+    batch_size: int | None = None
     timeout_seconds: int = 1800
     crawl_timeout_seconds: int = 1800
     translation_timeout_seconds: int = 1800

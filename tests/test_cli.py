@@ -179,6 +179,7 @@ def test_show_translation_settings_returns_batch_size(monkeypatch) -> None:
 
     assert result.status is OperationStatus.OK
     assert result.data["batch_size"] == 9
+    assert result.data["batch_mode"] == "fixed"
     assert result.data["glossary_snapshot_interval"] == 50
 
 
@@ -214,6 +215,19 @@ def test_show_translation_settings_reports_invalid_snapshot_interval(
 
     assert result.status is OperationStatus.ERROR
     assert "glossary_snapshot_interval" in result.reason
+
+
+def test_show_translation_settings_reports_adaptive_mode_when_unset(
+    monkeypatch,
+) -> None:
+    monkeypatch.delenv("DICH_TRUYEN_TRANSLATION_BATCH_SIZE", raising=False)
+    args = build_parser().parse_args(["show-translation-settings", "--json"])
+
+    result = run_command(args)
+
+    assert result.status is OperationStatus.OK
+    assert result.data["batch_size"] is None
+    assert result.data["batch_mode"] == "adaptive"
 
 
 def test_cli_validate_crawl_profile(tmp_path: Path) -> None:

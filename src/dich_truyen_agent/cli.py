@@ -522,6 +522,9 @@ def run_command(args: argparse.Namespace) -> OperationResult:
                 reason="translation settings loaded",
                 data={
                     "batch_size": settings.batch_size,
+                    "batch_mode": "adaptive"
+                    if settings.batch_size is None
+                    else "fixed",
                     "glossary_snapshot_interval": settings.glossary_snapshot_interval,
                 },
             )
