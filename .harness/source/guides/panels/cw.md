@@ -1,7 +1,7 @@
 ### Claude Cowork Panel
 
 - Claude Cowork is **built on Claude Code** and reads the same `.claude/` plugin adapters. Run the Claude Code pipeline skills directly: `cc-orchestrate-book`, `cc-crawl-book`, `cc-translate-book`, `cc-check-translation`, and `cc-export-book`. There is no separate `cw-*` adapter set.
-- **CLI form under Cowork's Linux sandbox:** The committed `.venv` is a Windows virtualenv and is unusable in Cowork's Linux sandbox. Run every CLI command in an isolated, ephemeral environment:
+- **CLI form under Cowork's Linux sandbox:** A host Windows `.venv` is unusable in Cowork's Linux sandbox. Run every CLI command in an isolated, ephemeral environment:
   ```bash
   UV_CACHE_DIR=/tmp/uv-cache uv run --isolated --python 3.13 main.py <command>
   ```

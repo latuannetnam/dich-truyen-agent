@@ -2,173 +2,82 @@
 
 # Dich Truyen Agent - Shared Harness Orchestration Guide
 
-This shared guide defines the agent-native orchestration workflow and development procedures for translating Chinese novels into Vietnamese across supported harnesses.
+Shared guide for orchestrating Chinese-to-Vietnamese novel translation and developing the codebase across supported harnesses.
 
 ## Operations
 
 ### Workspace Lifecycle
 
-The novel workspace evolves through deterministic gates managed by the central orchestrator CLI:
+The `orchestrate` CLI drives a book workspace through four deterministic, hash-gated phases (`crawl-approved`, `qa-approved`):
 
-1. Create and orchestrate directly via `orchestrate --url "<source-url>" --slug <book-slug> --style <style> [--limit <N>]`, or initialize an empty workspace with `init-book`.
-2. Orchestrate pipeline phases via `orchestrate --workspace books/<book-slug> [--start-at <phase>] [--stop-after <phase>]`.
-   - **Crawl:** Discovers the chapter catalog, validates source scope, and downloads raw chapters.
-   - **Translate:** Translates chapters strictly in order with isolated native workers.
-   - **QA:** Scans for residue, length anomalies, and glossary conflicts.
-   - **Export:** Validates compliance and compiles canonical EPUB and derivatives.
+1. **Crawl:** Discovers the chapter catalog, freezes prefix scope (`--limit <N>`), downloads raw chapters, and builds `reports/crawl.yaml`.
+2. **Translate:** Translates chapters sequentially using isolated native `AgyStreamSession` workers (`ag_translator`), promoting atomically with deterministic Kindle typography normalization.
+3. **QA:** Audits residue, length ratio, glossary/pronoun consistency, curly-quote balance, and source-aware terminal punctuation (`reports/qa-report.yaml`).
+4. **Export:** Validates gate compliance and compiles canonical EPUB (and optional PDF) outputs.
 
-Downstream phases are blocked until preceding gates pass:
-```powershell
-$env:PYTHONUTF8=1
-uv run python main.py check-gate --workspace books/<book-slug> --type <crawl-approved|qa-approved>
-```
+### Genre Profile Selection
 
-### Setup And Initialization
+Before starting a new book, inspect source metadata via terminal HTTP requests (explicit `gbk` or `utf-8`), prefer the site's chapter TOC/index URL (e.g. `/html/.../index.html` on `piaotia.com` rather than `/bookinfo/`), recommend a `--style` profile to the user, and wait for confirmation:
 
-Initialize a clean book directory:
-```powershell
-$env:PYTHONUTF8=1
-uv run python main.py init-book --slug <book-slug> --title "<title>" --source-url "<source-url>" [--author "<author>"]
-```
-
-When retrieving metadata from source sites, prefer terminal-driven HTTP requests with browser-like headers and explicit source encoding such as `gbk` or `utf-8`.
-
-#### Genre Profile Selection
-
-Before running `init-book`, infer the book's genre from its title and source metadata, then select the most appropriate style profile:
-
-| Genre | `--style` flag | When to use |
+| Genre | `--style` | When to use |
 | --- | --- | --- |
-| Apocalypse / survival (mạt thế) | `mat_the` | Zombie, doomsday, post-collapse survival novels |
-| Modern urban | `do_thi` | Contemporary city life, office romance, modern drama |
-| Xianxia / cultivation | `tien_hiep` | Martial arts, immortal cultivation, wuxia |
-| Anything else / unsure | `general` | Genre not listed above, or unclear — default if omitted |
-
-**Recommendation flow:**
-
-1. Read the book title and any available synopsis or chapter 1 excerpt.
-2. Recommend a `--style` value to the user and explain why.
-3. Wait for the user to confirm or override.
-4. Run `init-book` with the confirmed `--style`:
-   ```powershell
-   $env:PYTHONUTF8=1
-   uv run python main.py init-book --slug <book-slug> --title "<title>" --source-url "<source-url>" --style mat_the
-   ```
-
-Do not omit `--style` for genre-specific novels.
+| Apocalypse / survival (mạt thế) | `mat_the` | Zombie, doomsday, post-collapse survival |
+| Modern urban | `do_thi` | Contemporary city life, office romance, drama |
+| Xianxia / cultivation | `tien_hiep` | Martial arts, cultivation, xuanhuan, wuxia |
+| Anything else / unsure | `general` | Default when genre is mixed or unclear |
 
 ### Running the Orchestrator
 
-The unified `orchestrate` CLI command executes and supervises the entire lifecycle.
-
-#### Unified Single-Command Novel Creation & Run
-
-Run a new novel directly from its source URL through export in one command:
-
+**Windows & Sandbox Environment:** Always run CLI commands with `PYTHONUTF8=1` (and `$env:UV_CACHE_DIR="$PWD\.uv-cache"` in sandboxed sessions):
 ```powershell
 $env:PYTHONUTF8=1
-uv run python main.py orchestrate --url "<source-url>" --slug <book-slug> --style <style> [--limit <N>] [--formats epub,pdf] [-y]
+$env:UV_CACHE_DIR="$PWD\.uv-cache"
 ```
 
-- `--style`: Required for new workspaces. Recommend a style profile and confirm with the user before running.
-- `--limit <N>`: Freezes the workspace to the first `N` chapters of the discovered source catalog, generating a provenance-backed `reports/source-scope.yaml` with a cryptographic digest of the complete source. The scope limit cannot be modified on an existing workspace.
-- `-y`, `--yes`, `--auto-approve`: Clean-only auto-approval policy. Gates auto-approve **only** if the report contains zero warnings and zero errors. If any warning is detected, execution pauses safely for human review.
-
-#### Existing Workspace Execution
-
-Run all remaining phases or explicit phase bounds on an existing workspace:
-
 ```powershell
-# Full remaining pipeline (default: start at auto, stop after export)
-$env:PYTHONUTF8=1
+# 1. Create and run a new novel in one command (--style confirmed with user)
+uv run python main.py orchestrate --url "<source-url>" --slug <book-slug> --style <style> [--title "<title>"] [--author "<author>"] [--limit <N>] [--formats epub,pdf] [-y]
+
+# 2. Run remaining phases or explicit phase bounds on an existing workspace
 uv run python main.py orchestrate --workspace books/<book-slug> [-y]
+uv run python main.py orchestrate --workspace books/<book-slug> --start-at <crawl|translate|qa|export> --stop-after <crawl|translate|qa|export>
 
-# Explicit phase bounds
-uv run python main.py orchestrate --workspace books/<book-slug> --start-at crawl --stop-after crawl
-uv run python main.py orchestrate --workspace books/<book-slug> --start-at translate --stop-after translate
-uv run python main.py orchestrate --workspace books/<book-slug> --start-at qa --stop-after qa
-uv run python main.py orchestrate --workspace books/<book-slug> --start-at export --stop-after export
+# Optional escape hatch to initialize an empty workspace before crawling
+uv run python main.py init-book --slug <book-slug> --title "<title>" --source-url "<source-url>" --style <style> [--author "<author>"]
 ```
 
-### Gate Review and Human Approval Flow
+- `--limit <N>`: Freezes the first `N` chapters in `reports/source-scope.yaml` with a cryptographic digest of the full source (immutable once bound). Duplicate source URLs/IDs anywhere and gaps inside `1..N` block cleanly, while upstream gaps strictly outside `> N` route to `CrawlReport.catalog_notes`.
+- `-y`, `--yes`, `--auto-approve`: Clean-only auto-approval. Proceeds automatically only when `warnings` and `errors` are both empty; clean short author notes (`>= min_chapter_characters`, `0` residue) and non-blocking ordinal quirks route into `CrawlReport.catalog_notes` so unattended `-y` runs do not false-pause.
 
-When a crawl or QA report contains warnings or requires review:
+### Gate Review & Exit Codes
 
-#### Interactive Terminal Approval UX
-In an interactive TTY session, the orchestrator displays the gate summary, report path, report hash, chapter counts, and warnings, then prompts:
-```text
-Approve [y/N]?
+When a report contains warnings, interactive TTY runs display the summary/hash and prompt `Approve [y/N]?` (`y` approves, `n` blocks exit `3`, `Enter`/EOF pauses exit `2`). Headless/`--json`/unattended runs exit `2`, let the operator inspect `books/<book-slug>/reports/crawl.yaml` or `reports/qa-report.yaml`, and resume with locked policy options (matches `run_summary.json`):
+
+```powershell
+uv run python main.py orchestrate --workspace books/<book-slug> --resume --decision <approve|reject>
 ```
-- `y` / `Y`: Immediately resumes and approves the gate within the same process.
-- `n` / `N`: Rejects the checkpoint and halts as blocked (exit code 3).
-- `Enter` / EOF: Defers decision safely and exits with code 2 (`paused`).
-
-#### Headless and Scripted Approval Flow
-In non-TTY environments, when `--json` is supplied, or when running unattended:
-1. The orchestrator pauses and exits with code 2.
-2. Inspect the review report with bounded file reading:
-   - Crawl report: `books/<book-slug>/reports/crawl.yaml`
-   - QA report: `books/<book-slug>/reports/qa-report.yaml`
-3. Submit the operator decision:
-   ```powershell
-   # Approve and proceed
-   $env:PYTHONUTF8=1
-   uv run python main.py orchestrate --workspace books/<book-slug> --resume --decision approve
-
-   # Reject (halts run as blocked)
-   $env:PYTHONUTF8=1
-   uv run python main.py orchestrate --workspace books/<book-slug> --resume --decision reject
-   ```
-On resume, runtime policy options (start/stop phase, models, scope, timeouts) are locked to the values recorded in `run_summary.json` and overrides are rejected.
-
-### Model Selection & Quota Protection Flags
-
-- `--agy-model <slug>`: Global / profile-repair model slug (default `gemini-4-neon-high`).
-- `--agy-escalation-model <slug>`: Model slug for metadata translation, seed chapters, and retry escalations (default `gemini-4-neon-medium`).
-- `--agy-translation-model <slug>`: Bulk chapter translation model slug (default `gemini-4-hydrogen-medium`).
-- `--seed-chapters <int>`: Initial chapters translated with `--agy-escalation-model` before switching to `--agy-translation-model` (default `3`; `0` disables seed routing).
-- `--batch-size <int>`: Optional fixed chapter-count override between checkpoints. Default is Zero-Config Adaptive mode (`batch_size` unset), which dynamically sizes warm `AgyStreamSession` windows to a `120,000`-token context budget (`TARGET_SESSION_CONTEXT_TOKENS`) with tiered Turn-1 lookahead glossaries and zero-redundancy warm turns (`prev_tail_path: null` and delta/null glossary updates).
-- `--quota-floor-5h <float>`: 5-hour quota floor fraction (default `0.10`). When reached, the orchestrator releases its workspace lock, sleeps outside the graph until reset, and resumes automatically unless `--no-quota-wait` is set.
-- `--quota-floor-weekly <float>`: Weekly quota floor fraction (default `0.10`). When reached, the orchestrator pauses safely (`exit code 2`) for `--resume` once quota refreshes.
-- `--no-quota-wait`: Disables automatic 5-hour quota sleep and pauses immediately (`exit code 2`) when the 5-hour floor is reached.
-
-Model slugs are preflight-checked on the target `agy` installation before launch and pinned on resume. Every `agy` session enforces `"useG1Credits": false` so quota exhaustion never incurs paid AI Credits.
-
-### Status and Exit Codes
 
 | Exit Code | Status | Meaning |
 | --- | --- | --- |
-| 0 | `completed` | Requested phase span completed successfully. |
-| 2 | `paused` | Manual review / approval required. Inspect report and resume with `--decision`. |
-| 3 | `blocked` | Prerequisite missing, gap detected, or unrecoverable error. Address blocker before rerunning. |
-| 1 | `error` | Unexpected runtime error. |
+| `0` | `completed` | Requested phase span finished cleanly. |
+| `2` | `paused` | Human review/decision or weekly quota pause (`--resume`). |
+| `3` | `blocked` | Missing gate/prerequisite, scope mismatch, or unrecoverable error. |
+| `1` | `error` | Unexpected runtime failure. |
+
+### Model Selection & Quota Governance
+
+- `--agy-model <slug>`: Global / profile-repair model (default `gemini-4-neon-high`).
+- `--agy-escalation-model <slug>`: Metadata, seed chapters, and retry escalation model (default `gemini-4-neon-medium`).
+- `--agy-translation-model <slug>`: Bulk chapter translation model (default `gemini-4-hydrogen-medium`).
+- `--seed-chapters <int>`: Opening chapters routed to `--agy-escalation-model` before switching to bulk (default `3`; `0` disables).
+- `--batch-size <int>`: Optional fixed checkpoint override. Default is **Zero-Config Adaptive** (`batch_size` unset / `None`), sizing warm `AgyStreamSession` windows to `TARGET_SESSION_CONTEXT_TOKENS = 120,000` (`BASE_SESSION_FIXED_TOKENS = 34,000`) via exact last-call `context_tokens` telemetry, tiered Turn-1 lookahead glossaries (`<= 120` terms), lean warm turns (`prev_tail_path: null` and delta/`null` glossary), and mid-session 0-token `/usage` probes.
+- `--quota-floor-5h <float>` / `--quota-floor-weekly <float>` (default `0.10`): Release workspace lock on breach; 5h auto-sleeps outside the graph until reset unless `--no-quota-wait` pauses (`exit code 2`); weekly always pauses (`exit code 2`). All sessions validate model slugs upfront and enforce `"useG1Credits": false`.
 
 ### Token & Context Protection
 
-Never read raw source Chinese files or completed Vietnamese chapters into your own Main Agent session. Reading raw files quickly overwhelms the context window.
-
-The orchestrator dispatches isolated Antigravity worker processes and adaptive warm `AgyStreamSession` windows for chapter translation. The Translator Subagent is the only worker that performs file-level raw chapter reading; Turn 1 loads a tiered session glossary and `prev_tail_path`, while warm Turns `2..K` skip redundant tail/glossary reads (`prev_tail_path: null`, delta/null glossary). Graph state and CLI summaries hold only paths, hashes, counts, and bounded diagnostics.
-
-### Sequential Order & Context Handoff
-
-Chapters must be translated strictly in order. Chapter `N` must use the completed Vietnamese output of Chapter `N-1` as narrative context to preserve pronoun continuity. If a gap or preceding missing chapter is discovered, stop execution and report it to the user.
-
-### External LLM API Guardrail
-
-Never use an External LLM API, endpoint, SDK import, API key, Python script, curl request, or other external tool to perform translation. Use only the native harness translator subagent.
-
-### Environment & Console Compatibility
-
-Always run CLI commands with `PYTHONUTF8=1` on Windows:
-```powershell
-$env:PYTHONUTF8=1
-uv run python main.py <command>
-```
-
-When running in sandbox environments, configure the uv cache:
-```powershell
-$env:UV_CACHE_DIR="$PWD\.uv-cache"
-```
+- **Token & context protection:** Never read raw source Chinese files or full translated Vietnamese chapters into your own Main Agent session. Only the isolated Translator Subagent reads chapter files (Turn 1 loads tiered session glossary + `3,000`-char `prev_tail_path`; warm Turns `2..K` use `prev_tail_path: null` and delta/`null` glossary).
+- **Sequential order:** Chapters must be translated strictly in order so Chapter `N` inherits Chapter `N-1`'s promoted narrative context (`prev_tail_path` or active KV-cache). Stop and report any gap or missing predecessor.
+- **External LLM API guardrail:** Never use an External LLM API, endpoint, SDK import, API key, script, or curl request to translate. Use only the native harness translator subagent.
 
 ---
 
@@ -176,20 +85,21 @@ $env:UV_CACHE_DIR="$PWD\.uv-cache"
 
 ### Architecture and Ownership
 
-- Detailed design: `docs/superpowers/specs/2026-09-25-orchestrator-langgraph-design.md` and `docs/superpowers/specs/2026-09-26-unified-orchestrator-cli-design.md`.
-- **Deterministic domain operations** (`src/dich_truyen_agent/`): Own crawler, verification, atomic chapter promotion, QA scanning, approval writes, and ebook export.
-- **Orchestrator** (`src/dich_truyen_agent/orchestrator/`): Coordinates phase routing, process supervision, attempt journals, SQLite checkpoints (`reports/runs/<run_id>/checkpoint.sqlite`), and workspace locking.
-- **Harness runner** (`orchestrator/runners/agy.py`): Supervises Antigravity CLI processes; never decides domain success independently.
+- **Design references:** [ARCHITECTURE.md](ARCHITECTURE.md) (`v2.9` / `ADR-0001..ADR-0010`) and [2026-11-28-adaptive-lean-session-engine-design.md](docs/superpowers/specs/2026-11-28-adaptive-lean-session-engine-design.md).
+- **Domain operations (`src/dich_truyen_agent/`):** Own crawler/scope validation, glossary/typography (`text_norm.py`), atomic staging/promotion, QA, hash-backed approvals, and export.
+- **Orchestrator (`src/dich_truyen_agent/orchestrator/`):** Owns LangGraph phase routing (`graph.py`), adaptive token budgeting (`session_budget.py`), quota governance (`quota.py`), attempt journals, SQLite checkpoints (`reports/runs/<run_id>/checkpoint.sqlite`), and workspace locking.
+- **Harness runners (`src/dich_truyen_agent/orchestrator/runners/agy.py`, `agy_stream.py`):** Supervise Antigravity CLI processes and extract turn usage/context telemetry; never decide domain success independently.
+- **Forward-Only Storage Rule:** Never modify, compact, or delete `books/*` during development/testing; never commit `.worktrees/` or `.superpowers/`.
 
 ### Running Quality and Test Suites
 
-Run quality checks with `PYTHONUTF8=1` and workspace-local `UV_CACHE_DIR`:
 ```powershell
 $env:PYTHONUTF8=1
 $env:UV_CACHE_DIR="$PWD\.uv-cache"
-uv run pytest -q
-uv run ruff check src tests main.py tools/sync_harness_adapters.py
-uv run ruff format --check src tests main.py tools/sync_harness_adapters.py
+uv lock --check --offline
+uv run python -m pytest -q
+uv run ruff check src tests main.py tools/sync_harness_adapters.py .agents/hooks/check_external_llm.py .claude/hooks/check_external_llm.py
+uv run ruff format --check src tests main.py tools/sync_harness_adapters.py .agents/hooks/check_external_llm.py .claude/hooks/check_external_llm.py
 uv run python tools/sync_harness_adapters.py --check
 ```
 
@@ -205,7 +115,7 @@ uv run python tools/sync_harness_adapters.py --check
 ### Claude Cowork Panel
 
 - Claude Cowork is **built on Claude Code** and reads the same `.claude/` plugin adapters. Run the Claude Code pipeline skills directly: `cc-orchestrate-book`, `cc-crawl-book`, `cc-translate-book`, `cc-check-translation`, and `cc-export-book`. There is no separate `cw-*` adapter set.
-- **CLI form under Cowork's Linux sandbox:** The committed `.venv` is a Windows virtualenv and is unusable in Cowork's Linux sandbox. Run every CLI command in an isolated, ephemeral environment:
+- **CLI form under Cowork's Linux sandbox:** A host Windows `.venv` is unusable in Cowork's Linux sandbox. Run every CLI command in an isolated, ephemeral environment:
   ```bash
   UV_CACHE_DIR=/tmp/uv-cache uv run --isolated --python 3.13 main.py <command>
   ```
