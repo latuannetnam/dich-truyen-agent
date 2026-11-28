@@ -10,7 +10,7 @@ For setup and everyday usage, see [README.md](README.md).
 
 ## Architecture Versioning
 
-This document describes **Translation Orchestration Architecture v2.7**.
+This document describes **Translation Orchestration Architecture v2.8**.
 
 Architecture changes are versioned when they alter durable workspace contracts,
 CLI orchestration contracts, generated harness behavior, or recovery semantics.
@@ -60,6 +60,17 @@ Current versions:
   `reports/catalog_intro.txt` without hardcoded regex scrapers; unified author
   discovery and metadata translation via `ag_metadata_translator` persona; Kindle
   AZW3, MOBI, and PDF export derivatives via Calibre integration. See ADR-0008.
+- **v2.8 - Agy Ultra zero-credit guard, warm stream-json micro-batches & lean context:**
+  Replaces sunset Gemini 3.8 defaults with tiered Gemini 4 routing
+  (`gemini-4-neon-high`, `gemini-4-neon-medium`, `gemini-4-hydrogen-low`), enforces
+  session-level `"useG1Credits": false` and ephemeral `--settings` permissions,
+  adds 0-token `/usage` quota probing (`UltraQuotaGuard`) with outer-loop 5-hour
+  wait and LangGraph 1.2 `durability="sync"` 3-branch resume, introduces warm
+  `AgyStreamSession` micro-batches with embedded prompts, unifies Antigravity
+  adapters under `.agents/`, trims chapter context to `prev_tail_path` (~1,800
+  chars) + 2-turn execution, adds shift-left CJK residue/length/punctuation
+  gates, deduplicates glossary casing conflicts, and reduces snapshot bloat
+  forward-only. See ADR-0009.
 
 
 Versioned changes must update:
@@ -205,20 +216,25 @@ The work-item payload returns compact orchestration data only:
 - `progress_completed` and `progress_total`.
 - `chapter_id`, `slug`, and `original_title` for pending work.
 - `raw_path`, `style_path`, `glossary_path`, `glossary_context_path`.
-- `prev_translation_path`, or `null` for chapter 1.
+- `prev_translation_path` and `prev_tail_path`, or `null` for chapter 1.
 - `staged_txt` and `staged_yaml`.
 - staging existence and fallback metadata.
 
 It must never include raw Chinese text, completed Vietnamese chapter bodies, or
 cumulative chapter lists.
 
-The translator subagent receives these paths:
+The chapter translator receives these paths:
 
 - `raw_path`: the raw Chinese chapter file.
-- `style_path`: the workspace style guide.
-- `glossary_path`: the full book glossary.
-- `glossary_context_path`: a chapter-specific glossary context file.
-- `prev_translation_path`: the promoted Vietnamese chapter `N-1`, or `null` for chapter 1.
+- `style_path`: the workspace style guide (passed on Turn 1 of a warm session).
+- `glossary_context_path`: a chapter-specific glossary context file (`< 2 KB`).
+- `prev_tail_path`: a bounded excerpt (`staging/chuong-NNNN-prev-tail.txt`) containing
+  line 1 plus trailing lines of promoted Vietnamese chapter `N-1` up to `1,800`
+  characters, or `null` for chapter 1.
+
+While `next-translation-work-item` retains `glossary_path` and `prev_translation_path`
+for CLI/test backward compatibility, the orchestrator omits global `glossary.yaml` and
+full prior chapters from the translator prompt to prevent `O(N^2)` context growth.
 
 The generated `staging/chuong-NNNN-glossary-context.yaml` file narrows the full
 glossary down to terms found in the current raw chapter and includes rejected
@@ -229,15 +245,29 @@ canonical names and avoid known bad variants.
 
 Translation is orchestrated deterministically by the LangGraph pipeline
 (`src/dich_truyen_agent/orchestrator/`) and executed in strict sequential order.
-The orchestrator coordinates two distinct nodes:
+Before any agent-backed phase launches (`metadata_node`, `profile_repair_node`, or
+`translate_node`), `UltraQuotaGuard` runs a 0-token `/usage` probe (`agy -p "/usage"
+--output-format json`) and every `agy` invocation enforces ephemeral `--settings`
+with `"useG1Credits": false`, `"allowNonWorkspaceAccess": false`, and phase-scoped
+`permissions.allow` / `permissions.deny` rules. Model selection follows deterministic
+Gemini 4 tiering via `resolve_model_for_phase()`:
+
+- `profile_repair`: `global_model` (`--agy-model`, default `gemini-4-neon-high`).
+- `metadata_translation`: `escalation_model` (`--agy-escalation-model`, default `gemini-4-neon-medium`).
+- `chapter_translation`: `escalation_model` for leading `seed_chapters` (default `3`) and
+  retry attempts (`attempt >= 2`); `translation_model` (`--agy-translation-model`, default
+  `gemini-4-hydrogen-low`) for bulk first-attempt chapters.
+
+The orchestrator coordinates two distinct translation nodes:
 
 #### 4.1. Metadata Translation & LLM Author Discovery (`metadata_node`)
 
 Before translating chapters, the orchestrator inspects `book.yaml`. If the Vietnamese title
 is missing or the author is unresolved (`None`, `""`, or `"Unknown"`):
 
-1. The orchestrator provides `book.yaml` and `reports/catalog_intro.txt` (if present) to the
-   native metadata worker (`ag_metadata_translator`).
+1. The orchestrator embeds `.harness/source/agents/metadata-translator.md` directly into the
+   prompt and supplies `book.yaml` and `reports/catalog_intro.txt` (if present) to `agy`
+   using `escalation_model` with `--settings` write access restricted to `book.yaml`.
 2. The metadata worker reads the bounded catalog intro and uses LLM semantic comprehension
    to identify the Chinese author from page text or inline script variables, avoiding
    brittle regex scraping.
@@ -251,7 +281,8 @@ is missing or the author is unresolved (`None`, `""`, or `"Unknown"`):
 #### 4.2. Chapter Translation Loop (`chapter_translation_node`)
 
 Chapters are translated strictly in order: Chapter `N` requires Chapter `N-1`'s promoted
-Vietnamese output as narrative context to preserve pronoun and stylistic continuity.
+Vietnamese output (`prev_tail_path` + SHA-256 verification) as narrative context to preserve
+pronoun and stylistic continuity.
 
 The orchestrator operates in bounded batches. The default is **5 chapters per batch**,
 and project `.env` can override it via `DICH_TRUYEN_TRANSLATION_BATCH_SIZE`:
@@ -265,17 +296,30 @@ over the built-in default of 5.
 
 For each chapter in the batch:
 
-1. Prepares the work item and bounded glossary context (`staging/chuong-NNNN-glossary-context.yaml`)
-   via `next-translation-work-item`.
-2. Dispatches a fresh, isolated native translator subagent process (`ag_translator`).
-3. The translator subagent is the only worker that reads raw Chinese chapter files. It reads only
-   the input paths supplied by the work item, then writes:
-   - `staging/chuong-NNNN-staged.txt`: Vietnamese draft.
-   - `staging/chuong-NNNN-proposals.yaml`: optional new glossary proposals.
-4. The orchestrator runs structural verification (`verify-staged-chapter`) on the staged draft.
-5. The orchestrator executes atomic promotion (`promote-chapter`), merging valid glossary proposals
-   into `glossary.yaml`, updating `state.yaml`, and moving the draft into `translations/`.
-6. Saves state checkpoint in SQLite (`reports/runs/<run_id>/checkpoint.sqlite`).
+1. Prepares the work item, bounded glossary context (`staging/chuong-NNNN-glossary-context.yaml`),
+   and bounded tail excerpt (`staging/chuong-NNNN-prev-tail.txt`) via `next-translation-work-item`.
+2. Runs a pre-batch `UltraQuotaGuard` check (once per batch). If weekly or 5-hour quota
+   hits its floor, the node exits cleanly (`paused` or `quota_wait_5h`), SQLite closes,
+   and `BookOrchestrator` releases `WorkspaceLock` before any outer-loop 5-hour wait.
+3. Opens or reuses a warm `AgyStreamSession` (`agy --input-format stream-json --output-format
+   stream-json`, fallback to `run_phase(...)` for non-streaming runners such as `MockRunner`).
+   Turn 1 embeds `.harness/source/agents/translator.md` and `style_path`; subsequent
+   same-model turns in the batch reuse the warm session context. Model transitions
+   (e.g., seed Chapter 3 `Neon` -> Chapter 4 `Hydrogen`), batch boundaries, errors,
+   timeouts, or retries (`attempt >= 2`, which inject `last_err` feedback) start a fresh session.
+4. The translator executes in 2 turns: parallel `view_file` reads in Turn 1, followed by
+   translation, internal self-check, parallel `write_to_file` to `reports/runs/<run_id>/staging/`,
+   and JSON status output in Turn 2.
+5. The orchestrator runs structural and shift-left verification (`verify-staged-chapter`),
+   blocking missing headers, missing blank line 2, any CJK ideographs, and abnormal early
+   length ratios (`< 1.5` or `> 6.0` when `raw_cjk_count >= 200`).
+6. The orchestrator executes atomic promotion (`promote-chapter`), applying
+   `normalize_cjk_punctuation()`, checking case-insensitive glossary consistency, merging
+   proposals into `glossary.yaml`, writing periodic snapshots, updating `state.yaml`,
+   moving the draft into `translations/`, and cleaning up per-chapter staging files.
+7. Saves state checkpoint in SQLite (`reports/runs/<run_id>/checkpoint.sqlite`) using
+   `durability="sync"`, `PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;`, and
+   `recursion_limit = max(2000, total_chapters * 2 + 100)`.
 
 The Main Agent and Orchestrator avoid reading raw, staged, or translated chapter contents into
 their context sessions. Only compact JSON execution summaries are exchanged:
@@ -340,8 +384,9 @@ uv run python main.py check-translation --workspace books/<book-slug>
 
 QA writes `reports/qa-report.yaml` and checks structural completeness, missing
 or empty translations, Chinese residue, punctuation anomalies, abnormal raw to
-Vietnamese length ratios, unresolved glossary conflicts, and rejected glossary
-alias usage.
+Vietnamese length ratios (`[1.8, 5.5]` when `cjk_chars >= 100`, `[0.6, 5.5]` when
+`cjk_chars == 0`, skipped below `100` CJK characters), unresolved glossary conflicts,
+and rejected glossary alias usage.
 
 The user approves QA only after reviewing the report:
 
@@ -439,10 +484,10 @@ craft rules that apply to every book regardless of genre:
 - **Show, don't report:** prefer concrete, sensory phrasing over flat
   descriptive narration.
 
-The prompt also mandates a self-review step that checks diacritics, register
-match, and craft application before the chapter is written to the staging file.
-No ASCII diacritic stripping is performed; all Vietnamese output must carry full
-diacritics.
+The prompt mandates a 2-turn execution flow (parallel reads in Turn 1;
+translation, mental self-check, parallel writes, and JSON response in Turn 2)
+without wasting an extra tool turn re-reading `staged_txt`. All Vietnamese output
+must carry full diacritics; no ASCII diacritic stripping is performed.
 
 ### Style resolution
 
@@ -468,9 +513,17 @@ During translation, `prepare-translation-context` writes a bounded
 glossary terms found in that raw chapter and any rejected aliases from unresolved
 conflict records.
 
-`promote-chapter` blocks before writing to `translations/` if the staged draft
-proposes a conflicting mapping or uses a rejected alias. QA also treats
-unresolved glossary conflicts as blocking findings.
+`promote-chapter` normalizes fullwidth CJK punctuation (`normalize_cjk_punctuation`)
+before computing hashes, blocks before writing to `translations/` if the staged draft
+proposes a conflicting mapping or uses a rejected alias, and compares existing vs
+proposed translations using `normalize_glossary_translation()` (case- and
+whitespace-insensitive) so minor capitalization differences reuse the existing
+canonical entry without raising false conflicts. Periodic glossary snapshots
+(`checkpoints/glossary-snapshots/chapter-NNNN.yaml`) are written forward-only at
+Chapter 1 and every `glossary_snapshot_interval` chapters (default `50` via
+`TranslationSettings`), and per-chapter staging/attempt artifacts are cleaned up
+immediately after verified promotion. QA treats genuine unresolved glossary conflicts
+as blocking findings.
 
 ---
 
@@ -506,8 +559,10 @@ for commands, bounded file reads, and subagent delegation.
 Generated adapter locations:
 
 ```text
-.agent/skills/ag-*          # Antigravity skills
-.agent/agents/ag_*          # Antigravity subagents
+.agents/skills/ag-*         # Antigravity skills
+.agents/agents/ag_*         # Antigravity subagents
+.agents/hooks.json          # Antigravity PreToolUse external-LLM guardrail config
+.agents/hooks/              # Antigravity hook script(s)
 .claude/skills/cc-*         # Claude Code skills
 .claude/agents/cc_*         # Claude Code subagents
 .opencode/skill/oc-*        # OpenCode skills
@@ -969,4 +1024,59 @@ metadata preparation node:
 - End-to-end runs across varied novel sources (e.g. Piaotia and 69shuba) successfully discover
   novel authors and generate EPUB and AZW3 exports.
 - All unit and integration test suites pass (611/611 tests).
+
+---
+
+### ADR-0009: Agy Ultra Zero-Credit Guard, Warm Stream-JSON Micro-Batches & Lean Context
+
+- **Status:** Accepted
+- **Date:** 2026-11-28
+- **Architecture version:** v2.8
+- **Supersedes:** Gemini 3.8 Flash defaults, cold per-chapter `--print` invocations, `.agent/` Antigravity adapter directory, and legacy QA/glossary strictness thresholds
+
+#### Context
+
+Telemetry from production runs across 12 novels on `agy 1.5.18` (Windows) and platform changes exposed critical reliability, cost, and throughput issues:
+
+1. **Gemini 3.8 / Argon Sunset (2026-11-30) & Ultra Quota Constraints:** `gemini-3.8-flash-*` and `gemini-4-argon-*` were scheduled for removal from `agy models`, breaking `BookOrchestrator` model preflight. Google AI Ultra 5-hour and weekly quota applies exclusively to authenticated `agy` CLI runs (external API keys incur separate billing and violate project guardrails), and runs needed hard protection against spilling into paid AI Credits (`useG1Credits`).
+2. **Headless Worker Exploration & Permission Exposure:** On `agy 1.5.18`, `--agent ag_translator` did not automatically load `.agent/agents/ag_translator.md` in headless `-p` mode, causing workers to spend 32–82 tool steps probing repository code to infer formatting and schemas (`274K–664K` uncached input tokens and `160–359s` per chapter).
+3. **`O(N^2)` Context Bloat & Cold Process Overhead:** On 1,300–2,100 chapter books, `glossary.yaml` reached `515–847 KB`, and `translator.md` instructed workers to read both global `glossary.yaml` and full `prev_translation_path` (`~14 KB`), plus perform an extra re-read turn of `staged_txt`, inflating latency and `thinking_tokens` (`61%–80%` of output tokens).
+4. **QA / Glossary Friction Blocking `-y` Auto-Approval:** `qa.py` flagged normal Chinese-to-Vietnamese expansion (`3.4x–4.3x`) as abnormal above `2.0x`, `glossary.py` raised case-sensitive false conflicts (e.g., `Thính U Tổ sư` vs `Thính U tổ sư`), CJK residue was only caught post-book in QA, and `cli.py` imported a non-existent `dich_truyen_agent.qa.models.QAReport`.
+5. **Hook & Storage Defects:** `.agents/hooks.json` lacked the required top-level named hook wrapper, `check_external_llm.py` failed to read `tool_call.get("args")` and lacked `google.genai`, and per-chapter `glossary-snapshots/` copies consumed `385–487 MB` on long books.
+
+#### Decision
+
+Implement a coordinated set of quota, runner, context, and quality-gate upgrades across `v2.8`:
+
+1. **Two-Layer Ultra Zero-Credit Guard (`src/dich_truyen_agent/orchestrator/quota.py`):**
+   - **Layer 1 (Hard Credit Lock & Permission Sandbox):** `build_phase_settings_json()` in `orchestrator/runners/agy.py` passes an ephemeral `--settings <json>` payload to every `agy` invocation with `"useG1Credits": false`, `"agentMode": "accept-edits"`, `"toolPermission": "request-review"`, `"allowNonWorkspaceAccess": false`, and phase-scoped `permissions.allow` / `permissions.deny` rules (denying `command(*)`, `mcp(*)`, `execute_url(*)`, and protected workspace metadata/canonical files). `--allow-harness-permission-bypass` remains opt-in (`False` by default).
+   - **Layer 2 (Zero-Token `/usage` Probe & Outer-Loop 5h Wait):** `UltraQuotaGuard` probes `agy -p "/usage" --output-format json` (explicitly omitting `--disable-slash-commands`) before `metadata_node`, `profile_repair_node`, and each translation batch, parsing `gemini-5h` and `gemini-weekly` buckets from `Gemini Models` (degrading gracefully to `proceed` if buckets are unavailable). Weekly floor (`quota_floor_weekly`, default `0.10`) pauses cleanly (`exit_code=2`). 5-hour floor (`quota_floor_5h`, default `0.10`) transitions to `status="quota_wait_5h"` when `quota_auto_wait_5h=True` (default): `GraphRunner` saves state with `durability="sync"`, `BookOrchestrator` closes `checkpoint.sqlite` (`PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;`), releases `WorkspaceLock`, sleeps interruptibly outside the graph (up to `18,600s` with `+30s` buffer, capped at `2` consecutive cycles without progress), and re-enters via `_run_once_resume()`. Reactive quota/rate-limit errors release the chapter's attempt slot via `AttemptJournal.release()` before re-probing.
+   - **LangGraph `1.2.12` 3-Branch Resume (`GraphRunner.run`):** Handles (1) pending `interrupt()` via `Command(resume=...)`, (2) mid-graph recovery (`state_snapshot.next` non-empty) via `invoke(None, durability="sync")`, and (3) resumption from `END` after `paused` / `quota_wait_5h` via an explicit state-reset dictionary (`{"status": "running", ...}`), plus `recursion_limit = max(2000, total_chapters * 2 + 100)`.
+2. **Gemini 4 Tiered Model Routing (`orchestrator/models.py`, `runners/base.py`, `cli.py`):**
+   - Replace Gemini 3.8 defaults with `global_model = "gemini-4-neon-high"` (`--agy-model` / `DICH_TRUYEN_GLOBAL_MODEL`), `escalation_model = "gemini-4-neon-medium"` (`--agy-escalation-model` / `DICH_TRUYEN_SEED_MODEL`), `translation_model = "gemini-4-hydrogen-low"` (`--agy-translation-model` / `DICH_TRUYEN_TRANSLATION_MODEL`), and `seed_chapters = 3` (`--seed-chapters` / `DICH_TRUYEN_SEED_CHAPTERS`), plus `--quota-floor-5h`, `--quota-floor-weekly`, and `--no-quota-wait`.
+   - `resolve_model_for_phase()` routes `profile_repair` to `global_model`, `metadata_translation` to `escalation_model`, and `chapter_translation` to `escalation_model` for chapters `<= seed_chapters` or retries (`attempt >= 2`), using `translation_model` for bulk first-attempt chapters. Preflight validates all three model slugs against `agy models`.
+3. **Warm Stream-JSON Micro-Batches & Embedded Prompts (`runners/agy_stream.py`, `graph.py`):**
+   - `AgyRunner.open_translation_session()` launches `AgyStreamSession` (`--input-format stream-json --output-format stream-json`) pinned to `project_root` under `WindowsJobObject` (or POSIX process groups), tracking per-turn token and duration deltas into `RunSummary` (`total_usage`, `cache_hit_ratio`, `quota_snapshots`, `quota_wait_events`).
+   - `translate_node`, `metadata_node`, and `profile_repair_node` embed authoritative instructions (`translator.md`, `metadata-translator.md`, `CrawlProfile` YAML schema) in prompts. Turn 2..K in a same-model micro-batch reuse the warm session context; sessions close cleanly at batch end, model change, error, timeout, or retry (`attempt >= 2`, injecting `last_err` feedback). `MockRunner` and non-streaming runners retain `run_phase()` compatibility.
+4. **Lean Context Diet & `.agents/` Adapter Unification (`workspace.py`, `translator.md`, `tools/sync_harness_adapters.py`):**
+   - `prepare_translation_context()` writes `staging/chuong-NNNN-prev-tail.txt` (`prev_tail_path`: heading + trailing lines up to `1,800` chars). The translator prompt supplies only `style_path` (Turn 1), `raw_path`, `glossary_context_path`, and `prev_tail_path` (never global `glossary.yaml` or full previous chapters), and `translator.md` enforces strict 2-turn execution without re-reading `staged_txt`.
+   - `tools/sync_harness_adapters.py` moves Antigravity generated adapters from `.agent/` to `.agents/` (removing obsolete `.agent/` paths), updates agent frontmatter (`subagent: true`, `mainAgent: true`, `commandExecutionPolicy: off`), wraps `.agents/hooks.json` under `"external-llm-guardrail"`, and updates `check_external_llm.py` (`args` + `arguments`, `google.genai`, word-boundary import regex).
+5. **Shift-Left QA, CJK Normalization & Forward-Only Storage (`text_norm.py`, `workspace.py`, `qa.py`, `glossary.py`, `cli.py`):**
+   - `normalize_cjk_punctuation()` in `src/dich_truyen_agent/text_norm.py` converts fullwidth CJK punctuation to Vietnamese publishing punctuation (`「」` -> `“”`, `『』` -> `‘’`, etc.) inside `promote_chapter_translation()` prior to computing `dest_after_sha`.
+   - `verify_staged_chapter()` enforces `# Chương <id>` / `# Chuong <id>`, blank line 2, zero-tolerance `CJK_IDEOGRAPH_RE` scan, and early length ratio bounds (`1.5..6.0` when `raw_cjk_count >= 200`).
+   - `qa.py` applies `[1.8, 5.5]` length bounds for `cjk_chars >= 100` (`[0.6, 5.5]` for `cjk_chars == 0`, skipped below `100` CJK chars). `cli.py` fixes `_print_paused_approval_summary()` to import `QAReport` from `dich_truyen_agent.models`.
+   - `glossary.py` adds `normalize_glossary_translation()` (`" ".join(value.split()).casefold()`) across `find_proposal_conflicts()`, `prepare_glossary_merge()`, and `merge_glossary_proposals()`.
+   - Forward-only storage: `TranslationSettings.glossary_snapshot_interval` (default `50`) limits `checkpoints/glossary-snapshots/` writes to Chapter 1 and interval multiples when proposals exist, and `promote_chapter_translation()` removes per-chapter `glossary-context.yaml`, `prev-tail.txt`, and `attempt-*` staging files after verified promotion without modifying historical book workspaces.
+
+#### Consequences
+
+- **Zero paid credit risk:** `"useG1Credits": false` and `/usage` floor checks prevent accidental credit spend, while outer-loop 5-hour waits keep long books running unattended without holding SQLite locks or `WorkspaceLock`.
+- **Dramatically lower token & time cost:** Embedded instructions, `--settings` command denial, warm stream-json prefix reuse, `prev_tail_path`, and 2-turn execution eliminate repository exploration and `O(N^2)` context growth.
+- **Clean `-y` automation:** Shift-left CJK checks, CJK-aware QA length ratios, and case-insensitive glossary matching prevent false blockers while preserving deterministic promotion gates.
+- **Forward-only compatibility:** Existing workspaces and `MockRunner`-based workflows continue operating without retroactive rewrites or migrations.
+
+#### Verification
+
+- Unit and integration tests cover `UltraQuotaGuard` parsing/routing, `AgyStreamSession` NDJSON deltas/timeouts/cleanup, LangGraph `durability="sync"` 3-branch resume and outer-loop 5-hour waits, Gemini 4 tiered routing and CLI overrides, `prev_tail_path`, `normalize_cjk_punctuation()`, shift-left `verify_staged_chapter()`, CJK-aware `qa.py` thresholds, case-insensitive `glossary.py` merging, `.agents/` adapter sync, and `check_external_llm.py` hooks.
+- Full offline quality gate passes via `pytest`, `ruff check`, `ruff format --check` on changed Python files, `tools/sync_harness_adapters.py --check`, and `uv lock --check`.
 

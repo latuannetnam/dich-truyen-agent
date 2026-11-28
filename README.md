@@ -1,9 +1,15 @@
-# Dich Truyen Agent
+# Dich Truyen Agent (v2.8.0)
 
 Dich Truyen Agent is a coding-agent native workflow for crawling Chinese web
 novels, translating them sequentially into literary Vietnamese, checking
 translation quality through deterministic gates, and exporting EPUB 3.3 ebooks
 plus optional Calibre derivatives.
+
+Version `2.8.0` introduces **Agy Ultra Zero-Credit Protection** (`useG1Credits: false`,
+0-token `/usage` quota probing, and outer-loop 5-hour reset waits), **Gemini 4
+tiered routing** (`gemini-4-neon-high`, `gemini-4-neon-medium`,
+`gemini-4-hydrogen-low`), **warm `stream-json` micro-batches**, and a **lean
+2-turn translator pipeline** with shift-left CJK quality checks.
 
 The project is operated through lightweight Python CLI helpers and generated
 agent harness adapters. It avoids a long-running UI or centralized server, so
@@ -49,14 +55,22 @@ $env:DICH_TRUYEN_EPUBCHECK_PATH = "$PWD\tools\epubcheck-5.3.0"
 $env:DICH_TRUYEN_CALIBRE_PATH = "C:\Program Files\Calibre2\ebook-convert.exe"
 ```
 
-Optional translation orchestration settings can be placed in project `.env`:
+Optional translation orchestration, Gemini 4 model tiering, and Ultra quota
+settings can be placed in project `.env` (see `.env.example`):
 
 ```env
-DICH_TRUYEN_TRANSLATION_BATCH_SIZE=10
+DICH_TRUYEN_TRANSLATION_BATCH_SIZE=5
+DICH_TRUYEN_GLOBAL_MODEL=gemini-4-neon-high
+DICH_TRUYEN_SEED_MODEL=gemini-4-neon-medium
+DICH_TRUYEN_SEED_CHAPTERS=3
+DICH_TRUYEN_TRANSLATION_MODEL=gemini-4-hydrogen-low
+DICH_TRUYEN_QUOTA_FLOOR_5H=0.10
+DICH_TRUYEN_QUOTA_FLOOR_WEEKLY=0.10
+DICH_TRUYEN_QUOTA_AUTO_WAIT_5H=true
 ```
 
-The default translation batch size is `5`. Explicit runtime arguments override
-`.env`; `.env` overrides the built-in default.
+Explicit CLI flags override `.env` / OS environment variables, which override
+the built-in defaults above.
 
 Run tests:
 
@@ -79,8 +93,27 @@ $env:PYTHONUTF8=1
 uv run python main.py orchestrate --url "<source-url>" --slug <book-slug> --style <style> [--limit <N>] [--formats epub,pdf] [-y]
 ```
 
+Optional Gemini 4 model-tiering and Ultra quota protection flags:
+
+```powershell
+$env:PYTHONUTF8=1
+uv run python main.py orchestrate --url "<source-url>" --slug <book-slug> --style <style> `
+  --agy-model gemini-4-neon-high `
+  --agy-escalation-model gemini-4-neon-medium `
+  --agy-translation-model gemini-4-hydrogen-low `
+  --seed-chapters 3 `
+  --quota-floor-5h 0.10 `
+  --quota-floor-weekly 0.10 `
+  [-y]
+```
+
 - `--style`: Genre style profile (`tien_hiep`, `mat_the`, `do_thi`, `general`).
 - `--limit <N>`: Freezes the workspace to the first `N` chapters of the source novel, recording complete source catalog provenance in `reports/source-scope.yaml`.
+- `--agy-model <slug>`: Global / profile-repair model (default `gemini-4-neon-high`).
+- `--agy-escalation-model <slug>`: Model for metadata translation, seed chapters, and retry escalations (default `gemini-4-neon-medium`).
+- `--agy-translation-model <slug>`: Bulk chapter translation model (default `gemini-4-hydrogen-low`).
+- `--seed-chapters <int>`: Leading chapters routed to `--agy-escalation-model` before switching to `--agy-translation-model` (default `3`; `0` disables seed routing).
+- `--quota-floor-5h <float>` / `--quota-floor-weekly <float>`: Minimum remaining Ultra quota fractions (default `0.10`). Reaching the 5-hour floor releases locks and sleeps outside the graph until reset unless `--no-quota-wait` is passed; reaching the weekly floor pauses safely (`exit code 2`). Every `agy` session locks `"useG1Credits": false`.
 - `-y`, `--yes`: Clean-only auto-approval policy (auto-approves gates only if there are zero warnings and zero errors).
 
 ### 2. Existing Workspace Execution
@@ -134,6 +167,10 @@ Outputs are written to `books/<book-slug>/exports/`.
 
 ## Harness Skill Matrix
 
+Generated harness adapters live under `.agents/skills/ag-*` (Antigravity),
+`.claude/skills/cc-*` (Claude Code / Cowork), `.opencode/skill/oc-*` (OpenCode),
+and `.codex/skills/codex-*` (Codex).
+
 | Phase | Antigravity | Claude Code | OpenCode | Codex |
 |---|---|---|---|---|
 | Orchestrate | `ag-orchestrate-book` | `cc-orchestrate-book` | `oc-orchestrate-book` | `codex-orchestrate-book` |
@@ -175,7 +212,8 @@ uv run python main.py lock-term --workspace books/<book-slug> --term "<Chinese t
 ```powershell
 $env:UV_CACHE_DIR="$PWD\.uv-cache"
 $env:PYTHONUTF8=1
-uv run pytest
-uv run ruff check tools tests src main.py
-uv run ruff format --check
+uv run pytest -q
+uv run ruff check src tests main.py tools/sync_harness_adapters.py .agents/hooks/check_external_llm.py .claude/hooks/check_external_llm.py
+uv run ruff format --check src tests main.py tools/sync_harness_adapters.py
+uv run python tools/sync_harness_adapters.py --check
 ```
