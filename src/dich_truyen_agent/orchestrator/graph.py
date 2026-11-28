@@ -496,6 +496,16 @@ def build_orchestrator_graph(
             inv["usage"] = res_data["usage"]
         if "step_count" in res_data:
             inv["step_count"] = res_data["step_count"]
+        if (
+            isinstance(res_data.get("llm_call_count"), int)
+            and not isinstance(res_data.get("llm_call_count"), bool)
+            and res_data["llm_call_count"] > 0
+        ):
+            inv["llm_call_count"] = res_data["llm_call_count"]
+        if isinstance(res_data.get("context_tokens"), int) and not isinstance(
+            res_data.get("context_tokens"), bool
+        ):
+            inv["context_tokens"] = res_data["context_tokens"]
         if "delta_duration_seconds" in res_data:
             inv["duration_seconds"] = res_data["delta_duration_seconds"]
         elif getattr(res, "started_at", None) and getattr(res, "ended_at", None):
@@ -1488,15 +1498,23 @@ def build_orchestrator_graph(
                         if isinstance(res_data.get("usage"), dict)
                         else None
                     )
-                    step_val = (
-                        res_data.get("step_count")
-                        if isinstance(res_data.get("step_count"), int)
-                        else getattr(res, "step_count", None)
-                    )
+
+                    def _int_or_none(v: Any) -> int | None:
+                        return (
+                            v
+                            if isinstance(v, int) and not isinstance(v, bool)
+                            else None
+                        )
+
+                    step_val = _int_or_none(res_data.get("step_count"))
+                    if step_val is None:
+                        step_val = _int_or_none(getattr(res, "step_count", None))
                     controller.record_turn(
                         raw_cjk,
                         usage=usage_val,
-                        step_count=step_val if isinstance(step_val, int) else None,
+                        step_count=step_val,
+                        llm_call_count=_int_or_none(res_data.get("llm_call_count")),
+                        context_tokens=_int_or_none(res_data.get("context_tokens")),
                     )
                     _unlink_if_exists(generic_ctx_file)
                     _unlink_if_exists(generic_tail_file)

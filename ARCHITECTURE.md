@@ -310,11 +310,12 @@ verified via SHA-256) as narrative context to preserve pronoun and stylistic con
 By default (`batch_size: None`), the orchestrator runs in **Zero-Config Adaptive** mode via
 `AdaptiveSessionController` (`src/dich_truyen_agent/orchestrator/session_budget.py`),
 automatically sizing each warm `AgyStreamSession` to a `TARGET_SESSION_CONTEXT_TOKENS =
-120,000` token budget using raw Hanzi counts (`BASE_SESSION_FIXED_TOKENS = 14,000` +
+120,000` token budget using raw Hanzi counts (`BASE_SESSION_FIXED_TOKENS = 34,000` +
 session glossary overhead, `FIXED_TURN_FRAMING_TOKENS = 2,200` + `2.8` tokens/CJK char)
-and non-sticky per-turn `agy` usage calibration (always translating at least `1` chapter
-per session). Operators can still pass `--batch-size <N>` (or set legacy
-`DICH_TRUYEN_TRANSLATION_BATCH_SIZE`) as an explicit fixed chapter-count override.
+and exact last-call `context_tokens` calibration from `agy` `step_update` telemetry
+(always translating at least `1` chapter per session). Operators can still pass
+`--batch-size <N>` (or set legacy `DICH_TRUYEN_TRANSLATION_BATCH_SIZE`) as an explicit
+fixed chapter-count override.
 
 For each chapter in the session window:
 
@@ -1148,8 +1149,8 @@ Implement a zero-config adaptive engine, lean warm-context delta protocol, deter
 
 1. **Zero-Config `AdaptiveSessionController` (`src/dich_truyen_agent/orchestrator/session_budget.py`, `models.py`, `orchestrator/models.py`, `cli.py`, `.env.example`):**
    - Set `TranslationSettings.batch_size`, `OrchestratorConfig.batch_size`, and `RunPolicy.batch_size` default to `None` (`"batch_mode": "adaptive"` in `show-translation-settings`), removing `DICH_TRUYEN_TRANSLATION_BATCH_SIZE` from `.env.example`. Explicit `--batch-size <N>` (and legacy env vars) remain supported as optional fixed overrides.
-   - Size warm sessions around `TARGET_SESSION_CONTEXT_TOKENS = 120_000` using `compute_base_session_overhead(glossary_chars)` (`BASE_SESSION_FIXED_TOKENS = 14_000 + glossary_chars // 3`) and `estimate_chapter_cost(raw_cjk_chars)` (`FIXED_TURN_FRAMING_TOKENS = 2_200 + int(raw_cjk_chars * 2.8)`).
-   - Calibrate per-turn with `current_turn_depth = (input_tokens + cache_read_tokens) // max(2, round((step_count or 9) / 3))` (`effective_context_tokens = max(est_cumulative_tokens, current_turn_depth)`), always allowing at least `1` chapter per session (`session_turns <= 0` never rotates early).
+   - Size warm sessions around `TARGET_SESSION_CONTEXT_TOKENS = 120_000` using `compute_base_session_overhead(glossary_chars)` (`BASE_SESSION_FIXED_TOKENS = 34_000 + glossary_chars // 3`) and `estimate_chapter_cost(raw_cjk_chars)` (`FIXED_TURN_FRAMING_TOKENS = 2_200 + int(raw_cjk_chars * 2.8)`).
+   - Calibrate per-turn with Priority 1 exact `context_tokens` (`input_tokens + cache_read_tokens + output_tokens` from the turn's final `agent_response` `step_update` in `AgyStreamSession`, anchoring both `est_cumulative_tokens` and `effective_context_tokens`), Priority 2 `(input_tokens + cache_read_tokens) // llm_call_count`, and Priority 3 `(input_tokens + cache_read_tokens) // max(3, round((step_count or 9) / 3))` fallback, always allowing at least `1` chapter per session (`session_turns <= 0` never rotates early).
    - Keep `seed_chapters = 3` (`gemini-4-neon-medium`) by default to anchor character pronouns and voice at book start, and add mid-session 0-token `/usage` probes (`should_probe_quota_mid_session()` when remaining headroom `< TIGHT_QUOTA_HEADROOM = 0.08` or unprobed wall time `>= MAX_UNPROBED_WALL_SECONDS = 420.0`) that keep healthy warm sessions open.
 2. **Zero-Redundancy Warm Context (`src/dich_truyen_agent/glossary.py`, `workspace.py`, `orchestrator/graph.py`, `.harness/source/agents/translator.md`):**
    - At Turn 1 (or cold start), `_plan_session_window_raw_paths()` projects consecutive same-model chapters fitting the budget and `write_session_glossary_context()` writes `staging/chuong-NNNN-session-glossary-context.yaml` capped at `MAX_SESSION_GLOSSARY_TERMS = 120` (100% of opening chapter terms, then `is_canonical`, `category == "character"`, and multi-chapter frequency in upcoming window chapters), paired with a `3,000`-character `prev_tail_path`.

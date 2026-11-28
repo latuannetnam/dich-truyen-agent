@@ -5,7 +5,7 @@ from typing import Any
 from dich_truyen_agent.orchestrator.quota import QuotaSnapshot
 from dich_truyen_agent.text_norm import CJK_IDEOGRAPH_RE
 
-BASE_SESSION_FIXED_TOKENS = 14_000
+BASE_SESSION_FIXED_TOKENS = 34_000
 FIXED_TURN_FRAMING_TOKENS = 2_200
 CJK_TOKEN_WEIGHT = 2.8
 TARGET_SESSION_CONTEXT_TOKENS = 120_000
@@ -93,9 +93,18 @@ class AdaptiveSessionController:
         *,
         usage: dict[str, Any] | None = None,
         step_count: int | None = None,
+        llm_call_count: int | None = None,
+        context_tokens: int | None = None,
     ) -> int:
         """Update context depth after a promoted chapter turn and return effective tokens."""
         self.session_turns += 1
+
+        exact_ctx = _non_neg_int(context_tokens)
+        if exact_ctx > 0:
+            self.est_cumulative_tokens = exact_ctx
+            self.effective_context_tokens = exact_ctx
+            return self.effective_context_tokens
+
         self.est_cumulative_tokens += estimate_chapter_cost(raw_cjk_chars)
 
         current_turn_depth = 0
@@ -103,7 +112,12 @@ class AdaptiveSessionController:
             in_tok = _non_neg_int(usage.get("input_tokens"))
             cache_tok = _non_neg_int(usage.get("cache_read_tokens"))
             if in_tok > 0 or cache_tok > 0:
-                rounds = max(2, round((step_count or 9) / 3))
+                calls = _non_neg_int(llm_call_count)
+                if calls > 0:
+                    rounds = calls
+                else:
+                    steps = _non_neg_int(step_count)
+                    rounds = max(3, round((steps or 9) / 3))
                 current_turn_depth = (in_tok + cache_tok) // rounds
 
         self.effective_context_tokens = max(

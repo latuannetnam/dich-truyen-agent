@@ -57,20 +57,73 @@ def test_adaptive_controller_uses_per_turn_telemetry_without_permanent_spike() -
     # Turn 1: high-step turn spikes cache_read temporarily; next normal turn recalculates cleanly
     ctrl.record_turn(
         3_000,
-        usage={"input_tokens": 30_000, "cache_read_tokens": 240_000},
+        usage={"input_tokens": 40_000, "cache_read_tokens": 280_000},
         step_count=13,
     )
-    # rounds = max(2, round(13/3)) = 4 -> depth = 270_000 // 4 = 67_500
-    assert ctrl.effective_context_tokens == 67_500
+    # rounds = max(3, round(13/3)) = 4 -> depth = 320_000 // 4 = 80_000
+    assert ctrl.effective_context_tokens == 80_000
 
     # Turn 2 returns to normal step_count=9 (rounds=3) and lower depth=42_000
-    # est_cumulative = 14_000 + 2 * (2_200 + 8_400) = 35_200 -> drops back cleanly
+    # est_cumulative = 34_000 + 2 * (2_200 + 8_400) = 55_200 -> drops back cleanly
     ctrl.record_turn(
         3_000,
         usage={"input_tokens": 15_000, "cache_read_tokens": 111_000},
         step_count=9,
     )
-    assert ctrl.effective_context_tokens == 42_000
+    assert ctrl.effective_context_tokens == 55_200
+
+
+def test_adaptive_controller_exact_context_tokens_and_llm_call_count_precedence() -> (
+    None
+):
+    ctrl = AdaptiveSessionController(target_budget=120_000)
+    ctrl.reset(glossary_chars=6_000)  # base = 36_000
+
+    # Priority 1: exact context_tokens anchors both est_cumulative_tokens and effective_context_tokens
+    # Even when aggregate cache_read spikes due to 4 LLM calls (e.g. Ch.23 edit_file), depth stays exact!
+    eff1 = ctrl.record_turn(
+        2_000,
+        usage={"input_tokens": 13_317, "cache_read_tokens": 294_291},
+        step_count=10,
+        llm_call_count=4,
+        context_tokens=80_301,
+    )
+    assert eff1 == 80_301
+    assert ctrl.est_cumulative_tokens == 80_301
+    assert ctrl.should_rotate_before_next(2_000) is False  # 80_301 + 7_800 <= 120_000
+
+    # Turn 2: exact context reaches 114k -> rotates before another 2k chapter (114k + 7.8k > 120k)
+    eff2 = ctrl.record_turn(
+        2_000,
+        usage={"input_tokens": 10_000, "cache_read_tokens": 300_000},
+        step_count=7,
+        llm_call_count=3,
+        context_tokens=114_000,
+    )
+    assert eff2 == 114_000
+    assert ctrl.should_rotate_before_next(2_000) is True
+
+    # Priority 2: when context_tokens is absent, llm_call_count beats step_count heuristic
+    ctrl.reset(glossary_chars=0)
+    eff_calls = ctrl.record_turn(
+        2_000,
+        usage={"input_tokens": 10_000, "cache_read_tokens": 190_000},
+        step_count=7,
+        llm_call_count=4,
+        context_tokens=None,
+    )
+    # 200_000 // 4 = 50_000 (> est 34_000 + 7_800 = 41_800)
+    assert eff_calls == 50_000
+
+    # Priority 3: warm 7-step lean turn uses min 3 rounds (never 2 -> no 1.5x inflation!)
+    ctrl.reset(glossary_chars=0)
+    eff_lean = ctrl.record_turn(
+        2_000,
+        usage={"input_tokens": 10_000, "cache_read_tokens": 170_000},
+        step_count=7,
+    )
+    # rounds = max(3, round(7/3)) = 3 -> 180_000 // 3 = 60_000 (instead of 90_000!)
+    assert eff_lean == 60_000
 
 
 def test_adaptive_controller_step_count_and_usage_edge_cases() -> None:
@@ -80,44 +133,44 @@ def test_adaptive_controller_step_count_and_usage_edge_cases() -> None:
     # step_count=None and step_count=0 default to (9 / 3) = 3 rounds
     ctrl.record_turn(
         1_000,
-        usage={"input_tokens": 9_000, "cache_read_tokens": 60_000},
+        usage={"input_tokens": 30_000, "cache_read_tokens": 120_000},
         step_count=None,
     )
-    assert ctrl.effective_context_tokens == 23_000
+    assert ctrl.effective_context_tokens == 50_000
 
     ctrl.reset(glossary_chars=0)
     ctrl.record_turn(
         1_000,
-        usage={"input_tokens": 9_000, "cache_read_tokens": 60_000},
+        usage={"input_tokens": 30_000, "cache_read_tokens": 120_000},
         step_count=0,
     )
-    assert ctrl.effective_context_tokens == 23_000
+    assert ctrl.effective_context_tokens == 50_000
 
-    # step_count=1 clamps rounds to minimum 2
+    # step_count=1 clamps rounds to minimum 3
     ctrl.reset(glossary_chars=0)
     ctrl.record_turn(
         1_000,
-        usage={"input_tokens": 10_000, "cache_read_tokens": 50_000},
+        usage={"input_tokens": 30_000, "cache_read_tokens": 120_000},
         step_count=1,
     )
-    assert ctrl.effective_context_tokens == 30_000
+    assert ctrl.effective_context_tokens == 50_000
 
     # cache_read_tokens=None or <= 0 does not corrupt depth calculation
     ctrl.reset(glossary_chars=0)
     ctrl.record_turn(
         1_000,
-        usage={"input_tokens": 60_000, "cache_read_tokens": None},
+        usage={"input_tokens": 150_000, "cache_read_tokens": None},
         step_count=9,
     )
-    assert ctrl.effective_context_tokens == 20_000
+    assert ctrl.effective_context_tokens == 50_000
 
     ctrl.reset(glossary_chars=0)
     ctrl.record_turn(
         1_000,
-        usage={"input_tokens": 60_000, "cache_read_tokens": -5_000},
+        usage={"input_tokens": 150_000, "cache_read_tokens": -5_000},
         step_count=9,
     )
-    assert ctrl.effective_context_tokens == 20_000
+    assert ctrl.effective_context_tokens == 50_000
 
     # Zero / empty usage falls back cleanly to est_cumulative
     ctrl.reset(glossary_chars=0)
@@ -139,7 +192,9 @@ def test_adaptive_controller_reset_and_adjust_base_glossary() -> None:
     assert ctrl.effective_context_tokens == BASE_SESSION_FIXED_TOKENS + 1_000
 
     ctrl.record_turn(
-        2_000, usage={"input_tokens": 10_000, "cache_read_tokens": 80_000}, step_count=9
+        2_000,
+        usage={"input_tokens": 30_000, "cache_read_tokens": 180_000},
+        step_count=9,
     )
     assert ctrl.session_turns == 1
 
@@ -157,12 +212,12 @@ def test_adaptive_controller_reset_and_adjust_base_glossary() -> None:
 
 def test_adaptive_controller_reads_patched_default_budget() -> None:
     orig_target = sb.TARGET_SESSION_CONTEXT_TOKENS
-    sb.TARGET_SESSION_CONTEXT_TOKENS = 40_000
+    sb.TARGET_SESSION_CONTEXT_TOKENS = 60_000
     try:
         ctrl = AdaptiveSessionController()
-        assert ctrl.target_budget == 40_000
+        assert ctrl.target_budget == 60_000
         ctrl.reset(glossary_chars=0)
-        ctrl.record_turn(6_000)  # 14_000 + 2_200 + 16_800 = 33_000
+        ctrl.record_turn(6_000)  # 34_000 + 2_200 + 16_800 = 53_000
         assert ctrl.should_rotate_before_next(6_000) is True
     finally:
         sb.TARGET_SESSION_CONTEXT_TOKENS = orig_target

@@ -205,6 +205,187 @@ def test_stream_session_computes_delta_usage_across_turns(tmp_path: Path) -> Non
     session.close()
 
 
+def test_stream_session_tracks_llm_call_count_and_last_context_tokens(
+    tmp_path: Path,
+) -> None:
+    turn_lines = [
+        json.dumps({"event": "init", "conversation_id": "conv-ctx"}) + "\n",
+        # Turn 1: 3 agent_response calls (44.6k final context)
+        json.dumps(
+            {
+                "event": "step_update",
+                "step_update": {
+                    "step_index": 0,
+                    "state": "DONE",
+                    "step_type": "user_input",
+                },
+            }
+        )
+        + "\n",
+        json.dumps(
+            {
+                "event": "step_update",
+                "step_update": {
+                    "step_index": 1,
+                    "state": "DONE",
+                    "step_type": "agent_response",
+                    "usage": {
+                        "input_tokens": 29_748,
+                        "cache_read_tokens": 0,
+                        "output_tokens": 329,
+                    },
+                },
+            }
+        )
+        + "\n",
+        json.dumps(
+            {
+                "event": "step_update",
+                "step_update": {
+                    "step_index": 2,
+                    "state": "DONE",
+                    "step_type": "tool",
+                    "tool_name": "read_file",
+                },
+            }
+        )
+        + "\n",
+        json.dumps(
+            {
+                "event": "step_update",
+                "step_update": {
+                    "step_index": 3,
+                    "state": "DONE",
+                    "step_type": "agent_response",
+                    "usage": {
+                        "input_tokens": 9_235,
+                        "cache_read_tokens": 29_749,
+                        "output_tokens": 5_364,
+                    },
+                },
+            }
+        )
+        + "\n",
+        json.dumps(
+            {
+                "event": "step_update",
+                "step_update": {
+                    "step_index": 4,
+                    "state": "DONE",
+                    "step_type": "agent_response",
+                    "usage": {
+                        "input_tokens": 5_523,
+                        "cache_read_tokens": 38_985,
+                        "output_tokens": 164,
+                    },
+                },
+            }
+        )
+        + "\n",
+        json.dumps(
+            {
+                "event": "result",
+                "result": {
+                    "conversation_id": "conv-ctx",
+                    "status": "SUCCESS",
+                    "response": '{"status":"success"}',
+                    "duration_seconds": 40.0,
+                    "usage": {
+                        "input_tokens": 44_506,
+                        "cache_read_tokens": 68_734,
+                        "output_tokens": 5_857,
+                    },
+                },
+            }
+        )
+        + "\n",
+        # Turn 2: 2 agent_response calls on warm turn (52.5k final context)
+        json.dumps(
+            {
+                "event": "step_update",
+                "step_update": {
+                    "step_index": 5,
+                    "state": "DONE",
+                    "step_type": "user_input",
+                },
+            }
+        )
+        + "\n",
+        json.dumps(
+            {
+                "event": "step_update",
+                "step_update": {
+                    "step_index": 6,
+                    "state": "DONE",
+                    "step_type": "agent_response",
+                    "usage": {
+                        "input_tokens": 1_500,
+                        "cache_read_tokens": 45_000,
+                        "output_tokens": 200,
+                    },
+                },
+            }
+        )
+        + "\n",
+        json.dumps(
+            {
+                "event": "step_update",
+                "step_update": {
+                    "step_index": 7,
+                    "state": "DONE",
+                    "step_type": "agent_response",
+                    "usage": {
+                        "input_tokens": 2_000,
+                        "cache_read_tokens": 50_000,
+                        "output_tokens": 500,
+                    },
+                },
+            }
+        )
+        + "\n",
+        json.dumps(
+            {
+                "event": "result",
+                "result": {
+                    "conversation_id": "conv-ctx",
+                    "status": "SUCCESS",
+                    "response": '{"status":"success"}',
+                    "duration_seconds": 70.0,
+                    "usage": {
+                        "input_tokens": 48_006,
+                        "cache_read_tokens": 163_734,
+                        "output_tokens": 6_557,
+                    },
+                },
+            }
+        )
+        + "\n",
+    ]
+
+    fake_proc = MagicMock()
+    fake_proc.stdin = io.StringIO()
+    fake_proc.stdout = io.StringIO("".join(turn_lines))
+    fake_proc.stderr = io.BytesIO(b"")
+    fake_proc.poll.return_value = None
+    fake_proc.wait.return_value = 0
+
+    session = AgyStreamSession(
+        argv=["agy", "--input-format", "stream-json", "--output-format", "stream-json"],
+        cwd=tmp_path,
+        log_dir=tmp_path / "logs",
+        model="gemini-4-hydrogen-medium",
+        proc_factory=lambda *a, **kw: fake_proc,
+    )
+    res1 = session.send_turn("Turn 1", timeout_seconds=60)
+    assert res1.data["llm_call_count"] == 3
+    assert res1.data["context_tokens"] == 5_523 + 38_985 + 164
+
+    res2 = session.send_turn("Turn 2", timeout_seconds=60)
+    assert res2.data["llm_call_count"] == 2
+    assert res2.data["context_tokens"] == 2_000 + 50_000 + 500
+    session.close()
+
+
 def test_agy_runner_builds_hardened_command(tmp_path: Path) -> None:
     runner = AgyRunner(executable="agy", available_models=["gemini-4-hydrogen-low"])
     cmd = runner.build_command(

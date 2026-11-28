@@ -672,9 +672,9 @@ def test_translate_node_adaptive_prev_tail_cold_vs_warm_turns(tmp_path: Path) ->
                 ended_at=now,
                 stdout_path=log_dir / f"s_{ch_id}.ndjson",
                 stderr_path=log_dir / f"s_{ch_id}.log",
-                conversation_id="sess-adaptive",
-                step_count=2,
                 data={
+                    "conversation_id": "sess-adaptive",
+                    "step_count": 2,
                     "status": "success",
                     "chapter_id": ch_id,
                     "title_vi": f"Tiêu đề {ch_id}",
@@ -821,10 +821,12 @@ def test_translate_node_adaptive_budget_session_glossary_and_warm_null_inputs(
                     "status": "SUCCESS",
                     "usage": {
                         "input_tokens": 12000,
-                        "cache_read_tokens": 20000,
+                        "cache_read_tokens": 180000,
                         "output_tokens": 2000,
                     },
-                    "step_count": 9,
+                    "step_count": 7,
+                    "llm_call_count": 3,
+                    "context_tokens": 45_000 if self.turn == 1 else 68_000,
                 },
             )
 
@@ -839,7 +841,7 @@ def test_translate_node_adaptive_budget_session_glossary_and_warm_null_inputs(
             return AdaptiveFakeSession(idx)
 
     orig_target = sb.TARGET_SESSION_CONTEXT_TOKENS
-    sb.TARGET_SESSION_CONTEXT_TOKENS = 55_000
+    sb.TARGET_SESSION_CONTEXT_TOKENS = 75_000
     try:
         config = OrchestratorConfig(
             workspace_root=fix.wf.root,
@@ -854,6 +856,19 @@ def test_translate_node_adaptive_budget_session_glossary_and_warm_null_inputs(
         sb.TARGET_SESSION_CONTEXT_TOKENS = orig_target
 
     assert outcome.status == "completed"
+    # Verify exact context_tokens and llm_call_count are recorded in run_summary.json
+    import json
+
+    summary = json.loads(
+        (
+            fix.wf.root / "reports" / "runs" / config.run_id / "run_summary.json"
+        ).read_text(encoding="utf-8")
+    )
+    ch_invs = [
+        i for i in summary["invocations"] if i.get("phase") == "chapter_translation"
+    ]
+    assert [i.get("context_tokens") for i in ch_invs] == [45_000, 68_000, 45_000]
+    assert [i.get("llm_call_count") for i in ch_invs] == [3, 3, 3]
     # Ch.1 Turn 1 gets session-glossary-context preloading Ch.1..2 (仙人, 古剑) & prev_tail_path=null
     assert "session-glossary-context.yaml" in prompts_seen[0][1]
     assert prompts_seen[0][2] == "null"
