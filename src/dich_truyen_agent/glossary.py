@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import logging
+import os
 from pathlib import Path
+
+import yaml
 
 from dich_truyen_agent.models import (
     BookGlossary,
@@ -13,8 +16,12 @@ from dich_truyen_agent.models import (
     OperationResult,
     OperationStatus,
 )
-from dich_truyen_agent.paths import workspace_paths
-from dich_truyen_agent.storage import atomic_write_yaml, load_yaml_model
+from dich_truyen_agent.paths import temp_sibling_path, workspace_paths
+from dich_truyen_agent.storage import (
+    _replace_with_retry,
+    atomic_write_yaml,
+    load_yaml_model,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -80,6 +87,7 @@ def _rejected_aliases_by_term(
 
 
 MAX_SESSION_GLOSSARY_TERMS = 120
+MAX_OPENING_CHAPTER_GLOSSARY_TERMS = 160
 
 GlossaryBaselineSnapshot = dict[
     str,
@@ -173,12 +181,44 @@ def write_chapter_glossary_context(
     return context_path
 
 
+def _write_compact_glossary_context(path: Path, context: GlossaryContext) -> None:
+    """Persist GlossaryContext YAML compactly without redundant null/default keys."""
+    validated = GlossaryContext.model_validate(context.model_dump(mode="json"))
+    raw_payload = validated.model_dump(mode="json")
+    compact_terms: dict[str, dict] = {}
+    for term, entry in raw_payload.get("terms", {}).items():
+        compact_terms[term] = {
+            k: v
+            for k, v in entry.items()
+            if v is not None and v != [] and not (k == "is_canonical" and v is False)
+        }
+    compact_payload = {
+        "schema_version": raw_payload["schema_version"],
+        "chapter_id": raw_payload["chapter_id"],
+        "terms": compact_terms,
+    }
+    serialized = yaml.safe_dump(
+        compact_payload,
+        allow_unicode=True,
+        sort_keys=False,
+    )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp_path = temp_sibling_path(path)
+    with temp_path.open("w", encoding="utf-8", newline="\n") as stream:
+        stream.write(serialized)
+        stream.flush()
+        os.fsync(stream.fileno())
+    load_yaml_model(temp_path, GlossaryContext)
+    _replace_with_retry(temp_path, path)
+
+
 def write_session_glossary_context(
     workspace_root: Path,
     chapter_id: int,
     window_raw_paths: list[Path],
     *,
     max_terms: int = MAX_SESSION_GLOSSARY_TERMS,
+    max_opening_terms: int = MAX_OPENING_CHAPTER_GLOSSARY_TERMS,
 ) -> tuple[Path, GlossaryBaselineSnapshot, int]:
     """Write tiered Turn-1 session glossary across upcoming chapters and return baseline snapshot."""
     paths = workspace_paths(workspace_root.parent, workspace_root.name)
@@ -192,13 +232,22 @@ def write_session_glossary_context(
     first_text = window_texts[0] if window_texts else ""
 
     selected_terms: dict[str, GlossaryContextTerm] = {}
+    opening_candidates: list[
+        tuple[tuple[int, int, int, int, int], str, GlossaryTerm, list[str]]
+    ] = []
     later_candidates: list[tuple[tuple[int, int, int], str, GlossaryTerm]] = []
 
     for term, g_term in glossary.terms.items():
         if term in first_text:
-            selected_terms[term] = _to_glossary_context_term(
-                g_term, aliases.get(term, [])
+            term_aliases = aliases.get(term, [])
+            open_score = (
+                1 if g_term.is_canonical else 0,
+                1 if term_aliases else 0,
+                1 if g_term.category == "character" else 0,
+                first_text.count(term),
+                len(term),
             )
+            opening_candidates.append((open_score, term, g_term, term_aliases))
             continue
         freq = sum(1 for txt in window_texts[1:] if term in txt)
         if freq <= 0:
@@ -209,6 +258,22 @@ def write_session_glossary_context(
             freq,
         )
         later_candidates.append((score, term, g_term))
+
+    if max_opening_terms > 0 and len(opening_candidates) > max_opening_terms:
+        opening_candidates.sort(
+            key=lambda item: (
+                -item[0][0],
+                -item[0][1],
+                -item[0][2],
+                -item[0][3],
+                -item[0][4],
+                item[1],
+            )
+        )
+        opening_candidates = opening_candidates[:max_opening_terms]
+
+    for _, term, g_term, term_aliases in opening_candidates:
+        selected_terms[term] = _to_glossary_context_term(g_term, term_aliases)
 
     remaining_slots = max(0, max_terms - len(selected_terms))
     if remaining_slots > 0 and later_candidates:
@@ -222,7 +287,7 @@ def write_session_glossary_context(
 
     context = GlossaryContext(chapter_id=chapter_id, terms=selected_terms)
     out_path = session_glossary_context_path(workspace_root, chapter_id)
-    atomic_write_yaml(out_path, context)
+    _write_compact_glossary_context(out_path, context)
     char_len = len(out_path.read_text(encoding="utf-8"))
     baseline: GlossaryBaselineSnapshot = {
         term: _term_snapshot_value(ctx_term)
@@ -253,7 +318,7 @@ def write_delta_glossary_context(
         return None, updated_baseline
 
     out_path = delta_glossary_context_path(workspace_root, chapter_id)
-    atomic_write_yaml(
+    _write_compact_glossary_context(
         out_path, GlossaryContext(chapter_id=chapter_id, terms=delta_terms)
     )
     return out_path, updated_baseline

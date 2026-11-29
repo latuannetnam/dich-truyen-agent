@@ -738,3 +738,88 @@ def test_session_glossary_keeps_all_opening_terms_even_above_cap_and_ranks_tiers
     )
     sess_ctx_2 = load_yaml_model(sess_path_2, GlossaryContext)
     assert set(sess_ctx_2.terms) == {"开章词0", "圣物", "配角丙", "高频词"}
+
+
+def test_session_glossary_compacts_yaml_and_caps_giant_opening_chapter(
+    tmp_path: Path,
+) -> None:
+    from dich_truyen_agent.glossary import (
+        MAX_OPENING_CHAPTER_GLOSSARY_TERMS,
+        initialize_glossary_file,
+        write_session_glossary_context,
+    )
+    from dich_truyen_agent.models import GlossaryContext
+    from dich_truyen_agent.storage import atomic_write_yaml, load_yaml_model
+
+    assert MAX_OPENING_CHAPTER_GLOSSARY_TERMS == 160
+    workspace = tmp_path / "books" / "giant-ch-book"
+    paths = workspace_paths(workspace.parent, workspace.name)
+    paths.raw.mkdir(parents=True, exist_ok=True)
+    paths.staging.mkdir(parents=True, exist_ok=True)
+
+    init_terms: dict[str, dict] = {}
+    # 5 canonical terms, 100 character terms, 115 non-character terms (including 5 high-freq)
+    for i in range(5):
+        init_terms[f"圣器{i}"] = {"translation": f"Thánh Khí {i}", "category": "item"}
+    for i in range(100):
+        init_terms[f"人物{i:03d}"] = {
+            "translation": f"Nhân Vật {i:03d}",
+            "category": "character",
+            "narrator_pronoun": "hắn",
+        }
+    for i in range(5):
+        init_terms[f"高频地{i}"] = {
+            "translation": f"Cao Tần Địa {i}",
+            "category": "location",
+        }
+    for i in range(110):
+        init_terms[f"普通地{i:03d}"] = {
+            "translation": f"Phổ Thông {i:03d}",
+            "category": "location",
+        }
+    initialize_glossary_file(workspace, init_terms)
+
+    gl = load_yaml_model(paths.glossary, BookGlossary)
+    for i in range(5):
+        gl.terms[f"圣器{i}"].is_canonical = True
+    atomic_write_yaml(paths.glossary, gl)
+    atomic_write_yaml(
+        paths.glossary_conflicts,
+        GlossaryConflictReport(
+            conflicts=[
+                GlossaryConflict(
+                    term="普通地000",
+                    existing_translation="Phổ Thông 000",
+                    existing_source="initial_generation",
+                    proposed_translation="Bí Cảnh 000",
+                    proposed_source="chapter_1_proposal",
+                    chapter_id=1,
+                )
+            ]
+        ),
+    )
+
+    # All 220 terms match r1; high-freq location appears 5x vs 1x for others
+    parts = list(init_terms.keys()) + [f"高频地{i}" for i in range(5)] * 4
+    r1 = paths.raw / "0786.txt"
+    r1.write_text(" ".join(parts), encoding="utf-8")
+
+    sess_path, baseline, _ = write_session_glossary_context(
+        workspace, 786, [r1], max_terms=120
+    )
+    sess_ctx = load_yaml_model(sess_path, GlossaryContext)
+    assert len(sess_ctx.terms) == 160
+    assert len(baseline) == 160
+    for i in range(5):
+        assert f"圣器{i}" in sess_ctx.terms
+        assert f"高频地{i}" in sess_ctx.terms
+    for i in range(100):
+        assert f"人物{i:03d}" in sess_ctx.terms
+    assert "普通地000" in sess_ctx.terms  # has rejected_alias
+
+    raw_yaml = sess_path.read_text(encoding="utf-8")
+    assert len(raw_yaml.splitlines()) < 800
+    assert "note: null" not in raw_yaml
+    assert "rejected_aliases: []" not in raw_yaml
+    assert "is_canonical: false" not in raw_yaml
+    assert "dialogue_pronouns: null" not in raw_yaml
