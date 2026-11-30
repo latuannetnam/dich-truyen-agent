@@ -366,3 +366,43 @@ def test_build_crawl_report_keeps_real_short_residue_and_non_dup_gap_warnings_or
     assert any("Chapter 2 raw body is unusually short" in w for w in report.warnings)
     assert not any("Chapter 3" in w for w in report.warnings)
     assert not any("ordinal" in w for w in report.warnings)
+
+
+def test_build_crawl_report_blocks_garbled_encoding(workspace_with_raw: Path) -> None:
+    paths = workspace_paths(workspace_with_raw.parent, workspace_with_raw.name)
+    raw_file = paths.root / "raw" / "0001-c1.txt"
+    raw_file.write_text(("文字" * 200) + ("\ufffd" * 25), encoding="utf-8")
+
+    profile = CrawlProfile(
+        domain="www.piaotia.com",
+        index=CrawlIndexProfile(chapter_link_selector=".chapters a"),
+        chapter=CrawlChapterProfile(title_selector="h1", content_selector="#content"),
+        encoding=CrawlEncodingProfile(index="gbk", chapter="gbk"),
+        validation=CrawlValidationProfile(min_chapter_characters=50),
+    )
+    report = build_crawl_report(
+        workspace_with_raw, profile, CrawlSettings(max_chapters=0)
+    )
+
+    assert any("garbled encoding" in b for b in approval_blockers(report))
+
+
+def test_build_crawl_report_allows_minor_replacement_chars(
+    workspace_with_raw: Path,
+) -> None:
+    paths = workspace_paths(workspace_with_raw.parent, workspace_with_raw.name)
+    raw_file = paths.root / "raw" / "0001-c1.txt"
+    raw_file.write_text(("文字" * 200) + ("\ufffd" * 2), encoding="utf-8")
+
+    profile = CrawlProfile(
+        domain="www.piaotia.com",
+        index=CrawlIndexProfile(chapter_link_selector=".chapters a"),
+        chapter=CrawlChapterProfile(title_selector="h1", content_selector="#content"),
+        encoding=CrawlEncodingProfile(index="gbk", chapter="gbk"),
+        validation=CrawlValidationProfile(min_chapter_characters=50),
+    )
+    report = build_crawl_report(
+        workspace_with_raw, profile, CrawlSettings(max_chapters=0)
+    )
+
+    assert not approval_blockers(report)

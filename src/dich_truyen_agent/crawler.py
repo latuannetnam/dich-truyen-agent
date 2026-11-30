@@ -70,12 +70,20 @@ def decode_html(
         except (LookupError, UnicodeDecodeError):
             pass
 
-    # Use chardet for detection
+    # Use chardet for detection when confidence is high enough to avoid false 8-bit guesses.
     detected = chardet.detect(raw_bytes)
     detected_enc = detected.get("encoding")
-    if detected_enc:
+    detected_conf = float(detected.get("confidence") or 0.0)
+    trusted_detected_enc = (
+        detected_enc if detected_enc and detected_conf >= 0.5 else None
+    )
+    if trusted_detected_enc:
         try:
-            return raw_bytes.decode(detected_enc), detected_enc.lower(), "chardet"
+            return (
+                raw_bytes.decode(trusted_detected_enc),
+                trusted_detected_enc.lower(),
+                "chardet",
+            )
         except (LookupError, UnicodeDecodeError):
             pass
 
@@ -86,7 +94,50 @@ def decode_html(
         except (LookupError, UnicodeDecodeError):
             pass
 
-    return raw_bytes.decode("utf-8", errors="replace"), "utf-8", "fallback_replace"
+    candidates: list[str] = []
+    seen_candidates: set[str] = set()
+
+    def _add_candidate(enc_name: str | None) -> None:
+        if not enc_name:
+            return
+        norm = enc_name.lower()
+        if norm not in seen_candidates:
+            seen_candidates.add(norm)
+            candidates.append(norm)
+        # GB18030 is a superset of GBK/GB2312 with fewer replacement chars on extended text.
+        if norm in ("gbk", "gb2312") and "gb18030" not in seen_candidates:
+            seen_candidates.add("gb18030")
+            candidates.append("gb18030")
+
+    for enc in (
+        explicit_encoding,
+        meta_charset,
+        http_charset,
+        trusted_detected_enc,
+        "gb18030",
+        "gbk",
+        "utf-8",
+    ):
+        _add_candidate(enc)
+
+    best_text = ""
+    best_enc = "utf-8"
+    best_losses: int | None = None
+    for enc in candidates:
+        try:
+            decoded = raw_bytes.decode(enc, errors="replace")
+        except LookupError:
+            continue
+        losses = decoded.count("\ufffd")
+        if best_losses is None or losses < best_losses:
+            best_losses = losses
+            best_text = decoded
+            best_enc = enc
+
+    if best_losses is None:
+        best_text = raw_bytes.decode("utf-8", errors="replace")
+
+    return best_text, best_enc, "fallback_replace"
 
 
 CHINESE_NUMS = {

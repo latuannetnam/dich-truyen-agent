@@ -192,6 +192,12 @@ def build_crawl_report(
             char_len = len(text)
             chapter_lengths[str(tc.chapter_id)] = char_len
 
+            fffd_count = text.count("\ufffd")
+            if fffd_count > 20 and (fffd_count / max(1, char_len)) > 0.01:
+                blockers.append(
+                    f"Chapter {tc.chapter_id} contains garbled encoding ({fffd_count} replacement characters)"
+                )
+
             # Check for suspicious residue (HTML tags, script leftovers, cloudflare garbage)
             residue = []
             if "<" in text and ">" in text:

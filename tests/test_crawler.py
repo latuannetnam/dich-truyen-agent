@@ -72,6 +72,28 @@ def test_decode_html_precedence() -> None:
     assert prov in ("chardet", "fallback")
 
 
+def test_decode_html_fallback_replace_picks_lowest_loss_encoding() -> None:
+    chinese_text = "第一章 测试剑来风雪夜归人，天地浩然。" * 12
+    raw = chinese_text.encode("gbk") + b"\xff\xfe"
+
+    text, enc, prov = decode_html(raw, explicit_encoding="gbk", http_charset="utf-8")
+    assert prov == "fallback_replace"
+    assert enc in ("gb18030", "gbk")
+    assert text.count("\ufffd") <= 2
+    assert chinese_text in text
+
+
+def test_decode_html_fallback_replace_tiebreaks_to_explicit_utf8() -> None:
+    chinese_text = "第一章 测试剑来风雪夜归人，天地浩然。" * 12
+    raw = chinese_text.encode("utf-8") + b"\xff"
+
+    text, enc, prov = decode_html(raw, explicit_encoding="utf-8")
+    assert prov == "fallback_replace"
+    assert enc == "utf-8"
+    assert text.count("\ufffd") == 1
+    assert chinese_text in text
+
+
 @pytest.mark.parametrize(
     "title,expected",
     [
