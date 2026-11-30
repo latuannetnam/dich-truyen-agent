@@ -519,7 +519,7 @@ class BookGlossary(PersistedModel):
 class GlossaryContextTerm(PersistedModel):
     translation: str = Field(min_length=1)
     category: str = Field(default="other")
-    source: str = Field(min_length=1)
+    source: str = Field(default="glossary", min_length=1)
     is_canonical: bool = Field(default=False)
     note: str | None = None
     narrator_pronoun: str | None = None

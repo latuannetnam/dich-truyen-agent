@@ -190,7 +190,10 @@ def _write_compact_glossary_context(path: Path, context: GlossaryContext) -> Non
         compact_terms[term] = {
             k: v
             for k, v in entry.items()
-            if v is not None and v != [] and not (k == "is_canonical" and v is False)
+            if k != "source"
+            and v is not None
+            and v != []
+            and not (k == "is_canonical" and v is False)
         }
     compact_payload = {
         "schema_version": raw_payload["schema_version"],

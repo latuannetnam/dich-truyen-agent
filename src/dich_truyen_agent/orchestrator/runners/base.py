@@ -53,6 +53,7 @@ def resolve_model_for_phase(
     attempt: int = 1,
     seed_chapters: int = 3,
     force_fallback: bool = False,
+    prefer_global_on_final_retry: bool = False,
 ) -> str | None:
     """Resolve the effective model slug for a given orchestrator phase."""
     if phase == "profile_repair":
@@ -62,8 +63,13 @@ def resolve_model_for_phase(
             return escalation_model
         return global_model if global_model is not None else translation_model
     if phase in ("translate", "chapter_translation"):
-        if (force_fallback or attempt >= 3) and fallback_model is not None:
+        if force_fallback and fallback_model is not None:
             return fallback_model
+        if attempt >= 3:
+            if prefer_global_on_final_retry and global_model is not None:
+                return global_model
+            if fallback_model is not None:
+                return fallback_model
         is_retry = attempt >= 2
         is_seed = (
             chapter_id is not None and seed_chapters > 0 and chapter_id <= seed_chapters

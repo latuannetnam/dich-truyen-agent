@@ -1237,6 +1237,7 @@ def build_orchestrator_graph(
                 # 3. Translation attempt loop (up to max_chapter_attempts with bounded retry)
                 chapter_promoted = False
                 last_err: str | None = None
+                last_failure_kind: str | None = None
                 force_fallback_for_chapter = False
 
                 def _resolve_retry_feedback(
@@ -1304,6 +1305,9 @@ def build_orchestrator_graph(
                             attempt=attempt,
                             seed_chapters=config.seed_chapters,
                             force_fallback=force_fallback_for_chapter,
+                            prefer_global_on_final_retry=(
+                                last_failure_kind == "promote_failed"
+                            ),
                         )
                         if config
                         else None
@@ -1336,24 +1340,35 @@ def build_orchestrator_graph(
 
                     is_warm_turn = supports_stream and session_turns >= 1
                     if not is_warm_turn:
-                        window_raw_paths = _plan_session_window_raw_paths(
-                            paths,
-                            catalog,
-                            bstate,
-                            start_chapter_id=chapter_id,
-                            start_raw_path=raw_path,
-                            start_raw_cjk=raw_cjk,
-                            active_model=model,
-                            config=config,
-                            controller=controller,
-                            supports_stream=supports_stream,
-                            explicit_batch_size=explicit_batch_size,
-                        )
-                        sess_gl_path, next_baseline, gl_chars = (
-                            write_session_glossary_context(
-                                workspace_root, chapter_id, window_raw_paths
+                        if attempt >= 2:
+                            window_raw_paths = [raw_path]
+                            sess_gl_path, next_baseline, gl_chars = (
+                                write_session_glossary_context(
+                                    workspace_root,
+                                    chapter_id,
+                                    window_raw_paths,
+                                    max_opening_terms=0,
+                                )
                             )
-                        )
+                        else:
+                            window_raw_paths = _plan_session_window_raw_paths(
+                                paths,
+                                catalog,
+                                bstate,
+                                start_chapter_id=chapter_id,
+                                start_raw_path=raw_path,
+                                start_raw_cjk=raw_cjk,
+                                active_model=model,
+                                config=config,
+                                controller=controller,
+                                supports_stream=supports_stream,
+                                explicit_batch_size=explicit_batch_size,
+                            )
+                            sess_gl_path, next_baseline, gl_chars = (
+                                write_session_glossary_context(
+                                    workspace_root, chapter_id, window_raw_paths
+                                )
+                            )
                         session_glossary_files.append(sess_gl_path)
                         controller.adjust_base_glossary(gl_chars)
                         prompt_work["glossary_context_path"] = str(
@@ -1463,6 +1478,7 @@ def build_orchestrator_graph(
                             for p in (err_text, str(res_data.get("response") or ""))
                             if p
                         )
+                        last_failure_kind = "failed"
                         last_err = _resolve_retry_feedback(
                             diag_text, model, default_err
                         )
@@ -1503,6 +1519,7 @@ def build_orchestrator_graph(
                             )
                             if p
                         )
+                        last_failure_kind = "verify_failed"
                         last_err = _resolve_retry_feedback(
                             diag_text, model, verify_res.reason
                         )
@@ -1544,6 +1561,7 @@ def build_orchestrator_graph(
                             )
                             < max_chapter_attempts
                         ):
+                            last_failure_kind = "promote_failed"
                             last_err = prom_res.reason
                             continue
                         return {

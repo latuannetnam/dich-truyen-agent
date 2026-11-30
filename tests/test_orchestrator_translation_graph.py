@@ -1357,3 +1357,120 @@ def test_translate_node_fast_fails_recitation_to_fallback_and_returns_to_gemini(
         (2, "gemini-4-hydrogen-medium", False),
     ]
     assert "claude-sonnet-5-5-medium" in guard.probed_models
+
+
+def test_translate_node_routes_promote_failed_attempt_3_to_global_with_uncapped_glossary(
+    tmp_path: Path,
+) -> None:
+    from datetime import UTC, datetime
+    from dich_truyen_agent.glossary import initialize_glossary_file
+    from dich_truyen_agent.models import GlossaryContext
+    from dich_truyen_agent.orchestrator.runners.base import HarnessRunResult
+    from dich_truyen_agent.storage import load_yaml_model
+
+    fix = TranslationGraphFixture(tmp_path, chapter_count=1)
+    # 180 terms all appearing in Ch.1 (exceeds 160 opening cap so 地名179 is dropped on Attempt 1)
+    terms = {
+        f"地名{i:03d}": {"translation": f"Địa Danh {i:03d}", "category": "location"}
+        for i in range(180)
+    }
+    initialize_glossary_file(fix.wf.root, terms)
+    _rewrite_raw_and_reapprove_crawl(fix, [" ".join(terms.keys())])
+
+    now = datetime.now(UTC)
+    seen: list[tuple[int, str, int]] = []
+
+    class PromoteFailSession:
+        def __init__(self, model: str | None) -> None:
+            self.model = model or ""
+
+        def send_turn(
+            self, prompt: str, *, timeout_seconds: int = 1800
+        ) -> HarnessRunResult:
+            del timeout_seconds
+            kv = {}
+            for line in prompt.splitlines():
+                for key in (
+                    "chapter_id:",
+                    "glossary_context_path:",
+                    "staged_txt:",
+                    "staged_yaml:",
+                ):
+                    if line.startswith(key):
+                        kv[key[:-1]] = line.split(":", 1)[1].strip()
+            ch_id = int(kv["chapter_id"])
+            gl_ctx = load_yaml_model(Path(kv["glossary_context_path"]), GlossaryContext)
+            seen.append((ch_id, self.model, len(gl_ctx.terms)))
+
+            staged_txt = Path(kv["staged_txt"])
+            staged_yaml = Path(kv["staged_yaml"])
+            staged_txt.parent.mkdir(parents=True, exist_ok=True)
+            staged_yaml.parent.mkdir(parents=True, exist_ok=True)
+
+            if self.model == "gemini-4-hydrogen-medium":
+                # Attempt 1 did not see 地名179 -> uses & proposes wrong translation -> promote_failed
+                staged_txt.write_text(
+                    "# Chương 1: Tiêu đề 1\n\n"
+                    + ("Đoạn văn nhắc tới Vùng Đất Xấu và Địa Danh 000. " * 60)
+                    + "\n",
+                    encoding="utf-8",
+                )
+                staged_yaml.write_text(
+                    '地名179:\n  translation: "Vùng Đất Xấu"\n  category: "location"\n',
+                    encoding="utf-8",
+                )
+            elif self.model == "gemini-4-neon-medium":
+                # Attempt 2 slips rejected alias in text -> promote_failed again
+                staged_txt.write_text(
+                    "# Chương 1: Tiêu đề 1\n\n"
+                    + ("Đoạn văn vẫn lỡ viết Vùng Đất Xấu một lần. " * 60)
+                    + "\n",
+                    encoding="utf-8",
+                )
+                staged_yaml.write_text("{}\n", encoding="utf-8")
+            else:
+                # Attempt 3 on global_model (gemini-4-neon-high) uses Địa Danh 179 cleanly
+                staged_txt.write_text(
+                    "# Chương 1: Tiêu đề 1\n\n"
+                    + ("Đoạn văn viết đúng Địa Danh 179 hoàn chỉnh. " * 60)
+                    + "\n",
+                    encoding="utf-8",
+                )
+                staged_yaml.write_text("{}\n", encoding="utf-8")
+            return HarnessRunResult(
+                exit_code=0,
+                started_at=now,
+                ended_at=now,
+                stdout_path=fix.wf.root / f"o_{len(seen)}.ndjson",
+                stderr_path=fix.wf.root / f"e_{len(seen)}.log",
+                data={"conversation_id": f"sess-{self.model}", "status": "SUCCESS"},
+            )
+
+        def close(self) -> None:
+            pass
+
+    class PromoteFailRunner:
+        def open_translation_session(self, **kw):
+            return PromoteFailSession(kw.get("model"))
+
+    config = OrchestratorConfig(
+        workspace_root=fix.wf.root,
+        start_at="translate",
+        stop_after="translate",
+        batch_size=None,
+        seed_chapters=0,
+        global_model="gemini-4-neon-high",
+        translation_model="gemini-4-hydrogen-medium",
+        escalation_model="gemini-4-neon-medium",
+        fallback_model="claude-sonnet-5-5-medium",
+    )
+    gr = GraphRunner(fix.ops, PromoteFailRunner(), config)
+    outcome = gr.run()
+
+    assert outcome.status == "completed", outcome.error_message
+    # Attempt 1 capped at 160; Attempt 2 & 3 uncapped (all 180 terms!); Attempt 3 uses global_model!
+    assert seen == [
+        (1, "gemini-4-hydrogen-medium", 160),
+        (1, "gemini-4-neon-medium", 180),
+        (1, "gemini-4-neon-high", 180),
+    ]

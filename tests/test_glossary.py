@@ -823,3 +823,12 @@ def test_session_glossary_compacts_yaml_and_caps_giant_opening_chapter(
     assert "rejected_aliases: []" not in raw_yaml
     assert "is_canonical: false" not in raw_yaml
     assert "dialogue_pronouns: null" not in raw_yaml
+    assert "source:" not in raw_yaml
+
+    # Uncapped mode (max_opening_terms=0) preserves 100% of all 220 opening matches
+    uncapped_path, uncapped_baseline, _ = write_session_glossary_context(
+        workspace, 787, [r1], max_terms=120, max_opening_terms=0
+    )
+    uncapped_ctx = load_yaml_model(uncapped_path, GlossaryContext)
+    assert len(uncapped_ctx.terms) == 220
+    assert len(uncapped_baseline) == 220

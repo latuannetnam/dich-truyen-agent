@@ -307,3 +307,32 @@ def test_resolve_fallback_model_and_phase_routing(
         )
         == fb
     )
+    # promote_failed final retry prefers global_model (e.g. gemini-4-neon-high) over 3p fallback
+    assert (
+        resolve_model_for_phase(
+            "chapter_translation",
+            global_model=g,
+            translation_model=t,
+            escalation_model=e,
+            fallback_model=fb,
+            chapter_id=10,
+            attempt=3,
+            prefer_global_on_final_retry=True,
+        )
+        == g
+    )
+    # force_fallback (recitation block) still takes precedence over prefer_global_on_final_retry
+    assert (
+        resolve_model_for_phase(
+            "chapter_translation",
+            global_model=g,
+            translation_model=t,
+            escalation_model=e,
+            fallback_model=fb,
+            chapter_id=10,
+            attempt=3,
+            force_fallback=True,
+            prefer_global_on_final_retry=True,
+        )
+        == fb
+    )
