@@ -67,6 +67,7 @@ uv run python main.py orchestrate --workspace books/<book-slug> --resume --decis
 - `--agy-model <slug>`: Global / profile-repair model (default `gemini-4-neon-high`).
 - `--agy-escalation-model <slug>`: Metadata, seed chapters, and retry escalation model (default `gemini-4-neon-medium`).
 - `--agy-translation-model <slug>`: Bulk chapter translation model (default `gemini-4-hydrogen-medium`).
+- `--agy-fallback-model <slug>`: Cross-family fallback model for Attempt 3 and fast-fail API recitation/copyright blocks (default `claude-sonnet-5-5-medium`; pass `none` to disable).
 - `--seed-chapters <int>`: Opening chapters routed to `--agy-escalation-model` before switching to bulk (default `3`; `0` disables).
 - `--batch-size <int>`: Optional fixed checkpoint override. Default is **Zero-Config Adaptive** (`batch_size` unset / `None`), sizing warm `AgyStreamSession` windows to `TARGET_SESSION_CONTEXT_TOKENS = 120,000` (`BASE_SESSION_FIXED_TOKENS = 34,000`) via exact last-call `context_tokens` telemetry, tiered Turn-1 lookahead glossaries (`<= 120` terms), lean warm turns (`prev_tail_path: null` and delta/`null` glossary), and mid-session 0-token `/usage` probes.
 - `--quota-floor-5h <float>` / `--quota-floor-weekly <float>` (default `0.10`): Release workspace lock on breach; 5h auto-sleeps outside the graph until reset unless `--no-quota-wait` pauses (`exit code 2`); weekly always pauses (`exit code 2`). All sessions validate model slugs upfront and enforce `"useG1Credits": false`.

@@ -386,6 +386,9 @@ class AgyStreamSession:
                         "context_tokens": last_context_tokens,
                         "model": self.model,
                         "error": scrubbed_err_msg,
+                        "response": scrub_sensitive_text(
+                            str(res.get("response") or "")
+                        )[:2000],
                     },
                 )
 

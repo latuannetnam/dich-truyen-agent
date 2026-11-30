@@ -338,8 +338,10 @@ For each chapter in the session window:
    Turn 1 embeds `.harness/source/agents/translator.md` and `style_path`; subsequent
    same-model turns reuse the warm session context. Budget rotation (`effective_context_tokens
    + next_cost > 120,000` or explicit `--batch-size`), model transitions (e.g., seed
-   Chapter 3 `Neon` -> Chapter 4 `Hydrogen`), errors, timeouts, or retries (`attempt >= 2`,
-   which inject `last_err` feedback) call `_close_session()` and reset `session_glossary_baseline`.
+   Chapter 3 `Neon` -> Chapter 4 `Hydrogen`, or Attempt 3 / fast-fail recitation escalation
+   to `--agy-fallback-model` `claude-sonnet-5-5-medium` with `3p` quota gating), errors,
+   timeouts, or retries (`attempt >= 2`, which inject `last_err` feedback) call
+   `_close_session()` and reset `session_glossary_baseline`.
 4. The translator executes in 2 turns: parallel `view_file` reads in Turn 1 (skipping any
    `null` field), followed by translation, internal self-check, parallel `write_to_file`
    to `reports/runs/<run_id>/staging/`, and JSON status output in Turn 2.

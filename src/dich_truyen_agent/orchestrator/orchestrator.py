@@ -456,7 +456,7 @@ class BookOrchestrator:
             ):
                 if candidate and candidate not in models_to_check:
                     models_to_check.append(candidate)
-            if models_to_check:
+            if models_to_check or config.fallback_model:
                 try:
                     avail = self.runner.get_available_models()
                     if avail:
@@ -474,6 +474,21 @@ class BookOrchestrator:
                                     error_message=f"Requested model '{m}' is not available in agy models ({avail})",
                                     exit_code=3,
                                 )
+                        if config.fallback_model and config.fallback_model not in avail:
+                            if config.fallback_model_explicit:
+                                return RunOutcome(
+                                    status="blocked",
+                                    run_id=config.run_id,
+                                    selected_span=(
+                                        config.start_at,
+                                        config.stop_after,
+                                    ),
+                                    current_phase="model_preflight",
+                                    error_code="invalid_model",
+                                    error_message=f"Requested model '{config.fallback_model}' is not available in agy models ({avail})",
+                                    exit_code=3,
+                                )
+                            config.fallback_model = None
                 except Exception:
                     pass
 
@@ -724,6 +739,9 @@ class BookOrchestrator:
                 ),
                 "escalation_model": policy.get(
                     "escalation_model", summary.get("escalation_model")
+                ),
+                "fallback_model": policy.get(
+                    "fallback_model", summary.get("fallback_model")
                 ),
                 "allow_harness_permission_bypass": policy.get(
                     "allow_harness_permission_bypass",

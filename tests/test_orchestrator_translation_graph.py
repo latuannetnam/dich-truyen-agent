@@ -1222,3 +1222,138 @@ def test_translate_node_mid_session_quota_probe_keeps_healthy_session_open_and_c
         ).read_text(encoding="utf-8")
     )
     assert len(summary["quota_snapshots"]) == 3
+
+
+def test_translate_node_fast_fails_recitation_to_fallback_and_returns_to_gemini(
+    tmp_path: Path,
+) -> None:
+    from datetime import UTC, datetime
+    from dich_truyen_agent.orchestrator.quota import QuotaBucketStatus, QuotaSnapshot
+    from dich_truyen_agent.orchestrator.runners.base import HarnessRunResult
+
+    fix = TranslationGraphFixture(tmp_path, chapter_count=2)
+    now = datetime.now(UTC)
+
+    class DualQuotaGuard:
+        def __init__(self) -> None:
+            self.floor_5h = 0.10
+            self.floor_weekly = 0.10
+            self.probed_models: list[str] = []
+
+        def probe(self, timeout_seconds: int = 15) -> QuotaSnapshot:
+            del timeout_seconds
+            return QuotaSnapshot(
+                captured_at=now,
+                five_hour=QuotaBucketStatus(
+                    bucket_id="gemini-5h", window="5h", remaining_fraction=0.90
+                ),
+                weekly=QuotaBucketStatus(
+                    bucket_id="gemini-weekly", window="weekly", remaining_fraction=0.90
+                ),
+                third_party_five_hour=QuotaBucketStatus(
+                    bucket_id="3p-5h", window="5h", remaining_fraction=1.0
+                ),
+                third_party_weekly=QuotaBucketStatus(
+                    bucket_id="3p-weekly", window="weekly", remaining_fraction=1.0
+                ),
+                raw_available=True,
+            )
+
+        def evaluate(self, snapshot: QuotaSnapshot, *, model: str | None = None):
+            from dich_truyen_agent.orchestrator.quota import UltraQuotaGuard
+
+            if model:
+                self.probed_models.append(model)
+            return UltraQuotaGuard().evaluate(snapshot, model=model)
+
+    calls: list[tuple[int, str, bool]] = []
+
+    class RecitationSession:
+        def __init__(self, model: str | None) -> None:
+            self.model = model or ""
+
+        def send_turn(
+            self, prompt: str, *, timeout_seconds: int = 1800
+        ) -> HarnessRunResult:
+            del timeout_seconds
+            ch_id = int(
+                next(
+                    line.split(":", 1)[1].strip()
+                    for line in prompt.splitlines()
+                    if line.startswith("chapter_id:")
+                )
+            )
+            staged_txt = Path(
+                next(
+                    line.split(":", 1)[1].strip()
+                    for line in prompt.splitlines()
+                    if line.startswith("staged_txt:")
+                )
+            )
+            has_copyright_refusal = "copyright" in prompt.lower()
+            calls.append((ch_id, self.model, has_copyright_refusal))
+
+            # Ch.1 on Gemini hits copyright recitation filter inside response JSON -> fast-fail to Claude!
+            if ch_id == 1 and self.model.startswith("gemini-"):
+                return HarnessRunResult(
+                    exit_code=0,
+                    started_at=now,
+                    ended_at=now,
+                    stdout_path=fix.wf.root / f"o_{ch_id}.ndjson",
+                    stderr_path=fix.wf.root / f"e_{ch_id}.log",
+                    data={
+                        "conversation_id": "sess-gem-1",
+                        "status": "SUCCESS",
+                        "response": '{"status":"error","error_message":"Translation output was blocked by content safety filters due to potential resemblance to existing copyrighted works."}',
+                    },
+                )
+
+            staged_txt.parent.mkdir(parents=True, exist_ok=True)
+            staged_txt.write_text(
+                f"# Chương {ch_id}: Tiêu đề {ch_id}\n\n"
+                f"Nội dung bản dịch chương {ch_id} hoàn chỉnh.\n",
+                encoding="utf-8",
+            )
+            return HarnessRunResult(
+                exit_code=0,
+                started_at=now,
+                ended_at=now,
+                stdout_path=fix.wf.root / f"o_{ch_id}_{self.model}.ndjson",
+                stderr_path=fix.wf.root / f"e_{ch_id}_{self.model}.log",
+                data={
+                    "conversation_id": f"sess-{self.model}",
+                    "status": "SUCCESS",
+                    "usage": {"input_tokens": 1000, "cache_read_tokens": 2000},
+                },
+            )
+
+        def close(self) -> None:
+            pass
+
+    class FallbackRunner:
+        def open_translation_session(self, **kw):
+            return RecitationSession(kw.get("model"))
+
+    guard = DualQuotaGuard()
+    config = OrchestratorConfig(
+        workspace_root=fix.wf.root,
+        start_at="translate",
+        stop_after="translate",
+        batch_size=None,
+        seed_chapters=0,
+        translation_model="gemini-4-hydrogen-medium",
+        escalation_model="gemini-4-neon-medium",
+        fallback_model="claude-sonnet-5-5-medium",
+    )
+    gr = GraphRunner(fix.ops, FallbackRunner(), config, quota_guard=guard)
+    outcome = gr.run()
+
+    assert outcome.status == "completed"
+    # Ch.1 skipped gemini-4-neon-medium and jumped straight to claude-sonnet-5-5-medium with clean prompt;
+    # Ch.2 returned immediately to gemini-4-hydrogen-medium!
+    assert calls == [
+        (1, "gemini-4-hydrogen-medium", False),
+        (1, "claude-sonnet-5-5-medium", False),
+        (2, "gemini-4-hydrogen-medium", False),
+    ]
+    assert "claude-sonnet-5-5-medium" in guard.probed_models

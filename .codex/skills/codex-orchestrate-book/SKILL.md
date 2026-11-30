@@ -115,6 +115,7 @@ uv run python main.py orchestrate --workspace books/<book-slug> `
 - `--agy-model`: Global / profile-repair model slug (default `gemini-4-neon-high`).
 - `--agy-escalation-model`: Model slug for metadata translation, seed chapters, and retry escalations (default `gemini-4-neon-medium`).
 - `--agy-translation-model`: Bulk chapter translation model slug for `attempt == 1` beyond seed chapters (default `gemini-4-hydrogen-medium`).
+- `--agy-fallback-model`: Cross-family fallback model slug for `attempt >= 3` and fast-fail API recitation/copyright blocks (default `claude-sonnet-5-5-medium`; set `none` to disable).
 - `--seed-chapters`: Number of initial chapters translated with `--agy-escalation-model` before switching to `--agy-translation-model` (default `3`; set `0` to disable).
 - `--quota-floor-5h`: Minimum remaining 5-hour quota fraction before pausing or auto-waiting for reset (default `0.10`).
 - `--quota-floor-weekly`: Minimum remaining weekly quota fraction before pausing safely (`exit code 2`) (default `0.10`).

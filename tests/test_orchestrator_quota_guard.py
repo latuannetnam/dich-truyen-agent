@@ -10,6 +10,8 @@ from dich_truyen_agent.orchestrator.quota import (
     UltraQuotaGuard,
     interruptible_wait,
     is_quota_exhaustion_error,
+    is_recitation_or_copyright_block,
+    is_third_party_model,
     parse_usage_payload,
 )
 
@@ -642,3 +644,88 @@ def test_resume_and_graph_runner_do_not_resurrect_terminal_blocked_run(
     assert replay_gr.status == "blocked"
     assert replay_gr.exit_code == 3
     assert gr_summary_file.read_text(encoding="utf-8") == gr_summary_before
+
+
+def test_third_party_quota_parsing_epoch_normalization_and_recitation_detection() -> (
+    None
+):
+    raw = json.dumps(
+        {
+            "status": "SUCCESS",
+            "command": {
+                "name": "usage",
+                "data": {
+                    "groups": [
+                        {
+                            "name": "Gemini Models",
+                            "buckets": [
+                                {
+                                    "id": "gemini-5h",
+                                    "window": "5h",
+                                    "remaining_fraction": 0.90,
+                                    "reset_time": "2026-11-30T01:01:51Z",
+                                },
+                                {
+                                    "id": "gemini-weekly",
+                                    "window": "weekly",
+                                    "remaining_fraction": 0.05,
+                                    "reset_time": "2026-12-03T07:01:51Z",
+                                },
+                            ],
+                        },
+                        {
+                            "name": "Claude and GPT models",
+                            "buckets": [
+                                {
+                                    "id": "3p-5h",
+                                    "window": "5h",
+                                    "remaining_fraction": 1.0,
+                                    "reset_time": "1970-01-01T00:00:00Z",
+                                },
+                                {
+                                    "id": "3p-weekly",
+                                    "window": "weekly",
+                                    "remaining_fraction": 0.85,
+                                    "reset_time": "2026-12-05T07:00:00Z",
+                                },
+                            ],
+                        },
+                    ]
+                },
+            },
+        }
+    )
+    snap = parse_usage_payload(raw)
+    assert snap.third_party_five_hour is not None
+    assert snap.third_party_five_hour.remaining_fraction == 1.0
+    assert (
+        snap.third_party_five_hour.reset_time is None
+    )  # 1970 epoch normalized to None
+    assert snap.third_party_weekly is not None
+    assert snap.third_party_weekly.remaining_fraction == 0.85
+
+    guard = UltraQuotaGuard(floor_5h=0.10, floor_weekly=0.10, auto_wait_5h=False)
+    # Gemini weekly is at 5% -> Gemini pauses, while Claude 3p is at 85%/100% -> proceeds!
+    assert (
+        guard.evaluate(snap, model="gemini-4-hydrogen-medium").action == "pause_weekly"
+    )
+    assert guard.evaluate(snap, model="claude-sonnet-5-5-medium").action == "proceed"
+
+    # When 3p 5h hits floor, third-party model pauses with "Ultra 3p" reason
+    low_3p = parse_usage_payload(
+        raw.replace('"remaining_fraction": 1.0', '"remaining_fraction": 0.05')
+    )
+    dec_3p = guard.evaluate(low_3p, model="claude-sonnet-5-5-medium")
+    assert dec_3p.action == "pause_5h"
+    assert "3p" in dec_3p.reason
+
+    assert is_third_party_model("claude-sonnet-5-5-medium") is True
+    assert is_third_party_model("GPT-OSS-120B") is True
+    assert is_third_party_model("gemini-4-hydrogen-medium") is False
+    assert is_third_party_model(None) is False
+
+    assert is_recitation_or_copyright_block(
+        "The generated content was filtered because it may contain material that resembles existing copyrighted works."
+    )
+    assert is_recitation_or_copyright_block("blocked by copyright content policies")
+    assert not is_recitation_or_copyright_block("missing terminal newline")

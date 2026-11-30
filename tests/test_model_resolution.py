@@ -230,3 +230,80 @@ def test_resolve_model_for_phase_tiered_routing():
         )
         == t
     )
+
+
+def test_resolve_fallback_model_and_phase_routing(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    monkeypatch.delenv("DICH_TRUYEN_FALLBACK_MODEL", raising=False)
+    missing_env = tmp_path / "missing.env"
+
+    # Default resolves to claude-sonnet-5-5-medium (non-explicit)
+    assert OrchestratorConfig.resolve_fallback_model(env_file=missing_env) == (
+        "claude-sonnet-5-5-medium",
+        False,
+    )
+
+    # Explicit disable via "none"/"off"/"false"/"0" returns (None, False)
+    for disabled in ("none", "OFF", "false", "0"):
+        assert OrchestratorConfig.resolve_fallback_model(
+            explicit_fallback=disabled, env_file=missing_env
+        ) == (None, False)
+
+    # Env file and explicit CLI precedence
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "DICH_TRUYEN_FALLBACK_MODEL=claude-opus-5-5-medium\n", encoding="utf-8"
+    )
+    assert OrchestratorConfig.resolve_fallback_model(env_file=env_file) == (
+        "claude-opus-5-5-medium",
+        True,
+    )
+    assert OrchestratorConfig.resolve_fallback_model(
+        explicit_fallback="gpt-oss-120b-medium", env_file=env_file
+    ) == ("gpt-oss-120b-medium", True)
+
+    # Phase routing: Attempt 1 -> translation, Attempt 2 -> escalation, Attempt 3 or force_fallback -> fallback
+    g, e, t, fb = (
+        "gemini-4-neon-high",
+        "gemini-4-neon-medium",
+        "gemini-4-hydrogen-medium",
+        "claude-sonnet-5-5-medium",
+    )
+    assert (
+        resolve_model_for_phase(
+            "chapter_translation",
+            global_model=g,
+            translation_model=t,
+            escalation_model=e,
+            fallback_model=fb,
+            chapter_id=10,
+            attempt=2,
+        )
+        == e
+    )
+    assert (
+        resolve_model_for_phase(
+            "chapter_translation",
+            global_model=g,
+            translation_model=t,
+            escalation_model=e,
+            fallback_model=fb,
+            chapter_id=10,
+            attempt=3,
+        )
+        == fb
+    )
+    assert (
+        resolve_model_for_phase(
+            "chapter_translation",
+            global_model=g,
+            translation_model=t,
+            escalation_model=e,
+            fallback_model=fb,
+            chapter_id=10,
+            attempt=2,
+            force_fallback=True,
+        )
+        == fb
+    )

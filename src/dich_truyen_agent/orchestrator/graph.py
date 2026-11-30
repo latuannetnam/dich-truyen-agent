@@ -47,6 +47,8 @@ from dich_truyen_agent.orchestrator.quota import (
     QuotaSnapshot,
     UltraQuotaGuard,
     is_quota_exhaustion_error,
+    is_recitation_or_copyright_block,
+    is_third_party_model,
 )
 from dich_truyen_agent.orchestrator.runners import resolve_model_for_phase
 from dich_truyen_agent.orchestrator.runners.agy import AgyRunner
@@ -424,7 +426,9 @@ def build_orchestrator_graph(
             "quota_pause_reason": reason,
         }
 
-    def _check_quota_gate(phase: str) -> dict[str, Any] | None:
+    def _check_quota_gate(
+        phase: str, *, model: str | None = None
+    ) -> dict[str, Any] | None:
         nonlocal last_quota_snapshot, last_quota_probe_mono
         if active_quota_guard is None:
             return None
@@ -433,7 +437,7 @@ def build_orchestrator_graph(
         last_quota_probe_mono = time.monotonic()
         if tracer is not None:
             tracer.record_quota_snapshot(snapshot.model_dump(mode="json"))
-        decision = active_quota_guard.evaluate(snapshot)
+        decision = active_quota_guard.evaluate(snapshot, model=model)
         if decision.action == "proceed":
             return None
         reset_iso = decision.reset_time.isoformat() if decision.reset_time else None
@@ -1190,9 +1194,23 @@ def build_orchestrator_graph(
                     }
 
                 # Pre-batch and mid-session zero-token Ultra quota probe (keep healthy session open)
+                initial_model = (
+                    resolve_model_for_phase(
+                        "chapter_translation",
+                        global_model=config.global_model,
+                        translation_model=config.translation_model,
+                        escalation_model=config.escalation_model,
+                        fallback_model=config.fallback_model,
+                        chapter_id=chapter_id,
+                        attempt=1,
+                        seed_chapters=config.seed_chapters,
+                    )
+                    if config
+                    else None
+                )
                 if not batch_quota_checked:
                     batch_quota_checked = True
-                    q_stop = _check_quota_gate("translate")
+                    q_stop = _check_quota_gate("translate", model=initial_model)
                     if q_stop is not None:
                         _unlink_if_exists(generic_ctx_file)
                         _unlink_if_exists(generic_tail_file)
@@ -1209,7 +1227,7 @@ def build_orchestrator_graph(
                         floor_weekly=floor_weekly,
                     )
                 ):
-                    q_stop = _check_quota_gate("translate")
+                    q_stop = _check_quota_gate("translate", model=initial_model)
                     if q_stop is not None:
                         _unlink_if_exists(generic_ctx_file)
                         _unlink_if_exists(generic_tail_file)
@@ -1219,6 +1237,24 @@ def build_orchestrator_graph(
                 # 3. Translation attempt loop (up to max_chapter_attempts with bounded retry)
                 chapter_promoted = False
                 last_err: str | None = None
+                force_fallback_for_chapter = False
+
+                def _resolve_retry_feedback(
+                    diag_text: str, active_model: str | None, fallback_err: str
+                ) -> str:
+                    nonlocal force_fallback_for_chapter
+                    if (
+                        is_recitation_or_copyright_block(diag_text)
+                        and config
+                        and config.fallback_model
+                        and active_model != config.fallback_model
+                    ):
+                        force_fallback_for_chapter = True
+                        return (
+                            "Previous attempt did not produce the staged translation file; "
+                            "translate the full chapter faithfully into staged_txt and staged_yaml."
+                        )
+                    return fallback_err
 
                 while not chapter_promoted:
                     try:
@@ -1263,13 +1299,21 @@ def build_orchestrator_graph(
                             global_model=config.global_model,
                             translation_model=config.translation_model,
                             escalation_model=config.escalation_model,
+                            fallback_model=config.fallback_model,
                             chapter_id=chapter_id,
                             attempt=attempt,
                             seed_chapters=config.seed_chapters,
+                            force_fallback=force_fallback_for_chapter,
                         )
                         if config
                         else None
                     )
+                    if is_third_party_model(model):
+                        q_stop = _check_quota_gate("translate", model=model)
+                        if q_stop is not None:
+                            active_journal.release(run_id, f"chapter_{chapter_id}")
+                            _close_session()
+                            return q_stop
                     timeout = config.translation_timeout_seconds if config else 1800
 
                     prompt_work = dict(work_data)
@@ -1410,9 +1454,17 @@ def build_orchestrator_graph(
                             attempt=attempt,
                             status="failed",
                         )
-                        last_err = (
+                        default_err = (
                             err_text
                             or f"turn failed (exit_code={getattr(res, 'exit_code', None)}, timed_out={getattr(res, 'timed_out', False)})"
+                        )
+                        diag_text = "\n".join(
+                            p
+                            for p in (err_text, str(res_data.get("response") or ""))
+                            if p
+                        )
+                        last_err = _resolve_retry_feedback(
+                            diag_text, model, default_err
                         )
                         if (
                             active_journal.get_attempts(run_id, f"chapter_{chapter_id}")
@@ -1442,7 +1494,18 @@ def build_orchestrator_graph(
                             attempt=attempt,
                             status="verify_failed",
                         )
-                        last_err = verify_res.reason
+                        diag_text = "\n".join(
+                            p
+                            for p in (
+                                verify_res.reason,
+                                err_text,
+                                str(res_data.get("response") or ""),
+                            )
+                            if p
+                        )
+                        last_err = _resolve_retry_feedback(
+                            diag_text, model, verify_res.reason
+                        )
                         if (
                             active_journal.get_attempts(run_id, f"chapter_{chapter_id}")
                             >= max_chapter_attempts

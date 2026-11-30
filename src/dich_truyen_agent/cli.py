@@ -229,6 +229,13 @@ def build_parser() -> argparse.ArgumentParser:
         type=str,
         default=None,
     )
+    orch.add_argument(
+        "--agy-fallback-model",
+        "--fallback-model",
+        dest="agy_fallback_model",
+        type=str,
+        default=None,
+    )
     orch.add_argument("--seed-chapters", type=int, default=None)
     orch.add_argument("--quota-floor-5h", type=float, default=None)
     orch.add_argument("--quota-floor-weekly", type=float, default=None)
@@ -815,6 +822,8 @@ def run_orchestrate(args: argparse.Namespace) -> Any:
             explicit_overrides.append("--agy-translation-model")
         if getattr(args, "agy_escalation_model", None) is not None:
             explicit_overrides.append("--agy-escalation-model")
+        if getattr(args, "agy_fallback_model", None) is not None:
+            explicit_overrides.append("--agy-fallback-model")
         if getattr(args, "seed_chapters", None) is not None:
             explicit_overrides.append("--seed-chapters")
         if getattr(args, "quota_floor_5h", None) is not None:
@@ -1071,6 +1080,12 @@ def run_orchestrate(args: argparse.Namespace) -> Any:
             explicit_escalation=getattr(args, "agy_escalation_model", None),
             env_file=PROJECT_ROOT / ".env",
         )
+        effective_fallback_model, fallback_explicit = (
+            OrchestratorConfig.resolve_fallback_model(
+                explicit_fallback=getattr(args, "agy_fallback_model", None),
+                env_file=PROJECT_ROOT / ".env",
+            )
+        )
         try:
             effective_batch_size = OrchestratorConfig.resolve_batch_size(
                 explicit_batch_size=batch_size_arg,
@@ -1138,6 +1153,8 @@ def run_orchestrate(args: argparse.Namespace) -> Any:
                 global_model=effective_global_model,
                 translation_model=effective_translation_model,
                 escalation_model=effective_escalation_model,
+                fallback_model=effective_fallback_model,
+                fallback_model_explicit=fallback_explicit,
                 seed_chapters=effective_seed_chapters,
                 quota_floor_5h=effective_floor_5h,
                 quota_floor_weekly=effective_floor_weekly,

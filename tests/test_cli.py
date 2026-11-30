@@ -359,3 +359,24 @@ def test_update_book_metadata_cli(tmp_path: Path) -> None:
     metadata = load_yaml_model(tmp_path / "books" / "demo" / "book.yaml", BookMetadata)
     assert metadata.translated_title == "Tiêu đề đã dịch"
     assert metadata.translated_author == "Tác giả đã dịch"
+
+
+def test_orchestrate_rejects_agy_fallback_model_on_resume(tmp_path: Path) -> None:
+    from dich_truyen_agent.cli import run_orchestrate
+
+    ws = tmp_path / "books" / "demo-book"
+    ws.mkdir(parents=True)
+    args = build_parser().parse_args(
+        [
+            "orchestrate",
+            "--workspace",
+            str(ws),
+            "--resume",
+            "--agy-fallback-model",
+            "claude-sonnet-5-5-medium",
+        ]
+    )
+    outcome = run_orchestrate(args)
+    assert outcome.status == "blocked"
+    assert outcome.exit_code == 3
+    assert "--agy-fallback-model" in (outcome.error_message or "")

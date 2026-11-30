@@ -11,6 +11,7 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 PHASES = ("crawl", "translate", "qa", "export")
 VALID_START_AT = ("auto", "crawl", "translate", "qa", "export")
 VALID_STOP_AFTER = ("crawl", "translate", "qa", "export")
+DEFAULT_FALLBACK_MODEL = "claude-sonnet-5-5-medium"
 
 
 def _read_env_value(key: str, env_file: Path | None = None) -> str | None:
@@ -63,6 +64,8 @@ class OrchestratorConfig(BaseModel):
     global_model: str | None = None
     translation_model: str | None = None
     escalation_model: str | None = None
+    fallback_model: str | None = None
+    fallback_model_explicit: bool = False
     seed_chapters: int = Field(default=3, ge=0)
     quota_floor_5h: float = Field(default=0.10, ge=0.0, lt=1.0)
     quota_floor_weekly: float = Field(default=0.10, ge=0.0, lt=1.0)
@@ -187,6 +190,24 @@ class OrchestratorConfig(BaseModel):
         return val if val else "gemini-4-neon-medium"
 
     @classmethod
+    def resolve_fallback_model(
+        cls,
+        explicit_fallback: str | None = None,
+        env_file: Path | None = None,
+    ) -> tuple[str | None, bool]:
+        """Resolve cross-family fallback model and whether it was explicitly configured."""
+        raw = (
+            explicit_fallback.strip()
+            if explicit_fallback is not None and explicit_fallback.strip()
+            else _read_env_value("DICH_TRUYEN_FALLBACK_MODEL", env_file)
+        )
+        if raw is not None:
+            if raw.lower() in {"none", "off", "false", "0"}:
+                return None, False
+            return raw, True
+        return DEFAULT_FALLBACK_MODEL, False
+
+    @classmethod
     def resolve_seed_chapters(
         cls,
         explicit_seed_chapters: int | None = None,
@@ -262,6 +283,7 @@ class RunPolicy(BaseModel):
     global_model: str | None = None
     translation_model: str | None = None
     escalation_model: str | None = None
+    fallback_model: str | None = None
     seed_chapters: int = 3
     quota_floor_5h: float = 0.10
     quota_floor_weekly: float = 0.10
@@ -286,6 +308,7 @@ class RunPolicy(BaseModel):
             global_model=config.global_model,
             translation_model=config.translation_model,
             escalation_model=config.escalation_model,
+            fallback_model=config.fallback_model,
             seed_chapters=config.seed_chapters,
             quota_floor_5h=config.quota_floor_5h,
             quota_floor_weekly=config.quota_floor_weekly,

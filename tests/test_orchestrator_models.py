@@ -119,7 +119,14 @@ def test_batch_size_resolution_precedence(
 
     default_cfg = OrchestratorConfig(workspace_root=tmp_path)
     assert default_cfg.batch_size is None
+    assert default_cfg.fallback_model is None
     assert RunPolicy.from_config(default_cfg).batch_size is None
+    assert RunPolicy.from_config(default_cfg).fallback_model is None
+
+    fb_cfg = OrchestratorConfig(
+        workspace_root=tmp_path, fallback_model="claude-sonnet-5-5-medium"
+    )
+    assert RunPolicy.from_config(fb_cfg).fallback_model == "claude-sonnet-5-5-medium"
 
 
 @pytest.mark.parametrize("bad_batch_size", [0, -3])
