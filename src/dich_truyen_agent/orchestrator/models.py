@@ -349,6 +349,7 @@ class RunSummary(BaseModel):
     cache_hit_ratio: float = 0.0
     quota_snapshots: list[dict[str, Any]] = Field(default_factory=list)
     quota_wait_events: list[dict[str, Any]] = Field(default_factory=list)
+    retry_summary: dict[str, Any] = Field(default_factory=dict)
 
 
 class RunOutcome(BaseModel):

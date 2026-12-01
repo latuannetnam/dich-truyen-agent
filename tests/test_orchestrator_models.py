@@ -6,7 +6,11 @@ import uuid
 
 import pytest
 
-from dich_truyen_agent.orchestrator.models import OrchestratorConfig, RunPolicy
+from dich_truyen_agent.orchestrator.models import (
+    OrchestratorConfig,
+    RunPolicy,
+    RunSummary,
+)
 from dich_truyen_agent.orchestrator.state import create_initial_state
 
 
@@ -235,3 +239,41 @@ def test_translation_settings_glossary_snapshot_interval_env_and_dotenv(
     monkeypatch.setenv("DICH_TRUYEN_GLOSSARY_SNAPSHOT_INTERVAL", "-1")
     with pytest.raises(ValidationError):
         TranslationSettings(_env_file=None)
+
+
+def test_run_summary_retry_summary_default_and_serialization() -> None:
+    summary = RunSummary(
+        run_id="run-retry-summary-1",
+        status="running",
+        start_at="translate",
+        stop_after="export",
+        selected_span=("translate", "export"),
+        current_phase="translate",
+        requested_formats=["epub"],
+    )
+    assert summary.retry_summary == {}
+
+    dumped = json.loads(summary.model_dump_json())
+    assert dumped["retry_summary"] == {}
+
+    populated = RunSummary(
+        run_id="run-retry-summary-2",
+        status="completed",
+        start_at="translate",
+        stop_after="export",
+        selected_span=("translate", "export"),
+        current_phase="export",
+        requested_formats=["epub"],
+        retry_summary={
+            "promoted_count": 2,
+            "first_try_promoted_count": 1,
+            "surgical_repair_promoted_count": 1,
+            "repair_requested_count": 1,
+            "failed_invocations": 0,
+            "by_status": {"promoted": 2, "repair_requested": 1},
+            "by_reason_bucket": {"cjk_residue": 1},
+        },
+    )
+    roundtrip = RunSummary.model_validate_json(populated.model_dump_json())
+    assert roundtrip.retry_summary["promoted_count"] == 2
+    assert roundtrip.retry_summary["by_reason_bucket"] == {"cjk_residue": 1}

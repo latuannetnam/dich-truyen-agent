@@ -2,11 +2,13 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from pathlib import Path
+import re
 import threading
 from typing import Any
 
 from dich_truyen_agent.orchestrator.models import RunSummary
 from dich_truyen_agent.orchestrator.process import scrub_sensitive_text
+from dich_truyen_agent.orchestrator.quota import is_recitation_or_copyright_block
 from dich_truyen_agent.storage import atomic_write_text
 
 
@@ -17,6 +19,179 @@ _USAGE_KEYS = (
     "cache_read_tokens",
     "total_tokens",
 )
+_WHITESPACE_RE = re.compile(r"\s+")
+_TRAILING_PROSE_SNIPPET_RE = re.compile(r"(?:\s*:\s*|\s+)?\.\.\..*\.\.\.\s*$")
+_FAILED_INVOCATION_STATUSES = frozenset(
+    {"verify_failed", "promote_failed", "failed", "quota_exhausted"}
+)
+_TIMEOUT_REASON_RE = re.compile(
+    r"(\btimeout\b|\btimed\s+out\b|\btimed_out\b(?!\s*=\s*false))",
+    re.IGNORECASE,
+)
+_QUOTA_REASON_RE = re.compile(
+    r"(quota|rate[\s_]*limit|resource_exhausted|(?<!line\s)\b429\b|usage[\s_]*limit|\bcredits?\b)",
+    re.IGNORECASE,
+)
+
+
+def format_bounded_failure_reason(
+    reason: str | None, *, max_chars: int = 240
+) -> str | None:
+    """Collapse whitespace, scrub secrets, strip trailing prose excerpts, and bound length."""
+    if reason is None:
+        return None
+    cleaned = scrub_sensitive_text(reason)
+    cleaned = _WHITESPACE_RE.sub(" ", cleaned).strip()
+    cleaned = _TRAILING_PROSE_SNIPPET_RE.sub("", cleaned).strip()
+    if not cleaned:
+        return None
+    if max_chars <= 0:
+        return ""
+    if len(cleaned) <= max_chars:
+        return cleaned
+    if max_chars <= 3:
+        return cleaned[:max_chars]
+    return f"{cleaned[: max_chars - 3].rstrip()}..."
+
+
+def classify_failure_bucket(status: str, reason: str | None) -> str:
+    """Classify a chapter_translation repair or failure reason into a canonical bucket."""
+    if status == "quota_exhausted":
+        return "quota"
+    text = (reason or "").strip()
+    if not text:
+        return "other"
+    lowered = text.lower()
+
+    if (
+        "cjk_residue" in lowered
+        or "cjk residue" in lowered
+        or "chinese ideograph" in lowered
+        or "hanzi" in lowered
+    ):
+        return "cjk_residue"
+    if (
+        "glossary_proposal_conflict" in lowered
+        or "glossary_and_alias" in lowered
+        or "proposal conflict" in lowered
+        or "glossary consistency blocked: proposal" in lowered
+        or (
+            "proposal" in lowered and ("glossary" in lowered or "requires '" in lowered)
+        )
+    ):
+        return "glossary_proposal_conflict"
+    if (
+        "rejected_alias" in lowered
+        or "rejected glossary alias" in lowered
+        or "rejected alias" in lowered
+    ):
+        return "rejected_alias"
+    if (
+        "length_ratio" in lowered
+        or "abnormal length ratio" in lowered
+        or "length ratio" in lowered
+    ):
+        return "length_ratio"
+    if (
+        "bad_header" in lowered
+        or "bad header" in lowered
+        or "invalid header" in lowered
+        or "line 1 must start with" in lowered
+        or "line 2 must be blank" in lowered
+    ):
+        return "bad_header"
+    if (
+        "missing_staged_txt" in lowered
+        or "missing_or_empty" in lowered
+        or "staged translation missing" in lowered
+        or "staged translation file not found" in lowered
+        or "staged translation file is empty" in lowered
+        or (
+            "staged" in lowered
+            and ("missing" in lowered or "not found" in lowered or "empty" in lowered)
+        )
+    ):
+        return "missing_staged_txt"
+    if (
+        "yaml_syntax" in lowered
+        or "yaml syntax" in lowered
+        or "yamlerror" in lowered
+        or (
+            "yaml" in lowered
+            and any(k in lowered for k in ("syntax", "invalid", "parse", "malformed"))
+        )
+    ):
+        return "yaml_syntax"
+    if is_recitation_or_copyright_block(text) or "recitation" in lowered:
+        return "recitation"
+    if _QUOTA_REASON_RE.search(text):
+        return "quota"
+    if _TIMEOUT_REASON_RE.search(text):
+        return "timeout"
+    return "other"
+
+
+def _empty_retry_summary() -> dict[str, Any]:
+    return {
+        "promoted_count": 0,
+        "first_try_promoted_count": 0,
+        "surgical_repair_promoted_count": 0,
+        "repair_requested_count": 0,
+        "failed_invocations": 0,
+        "by_status": {},
+        "by_reason_bucket": {},
+    }
+
+
+def _int_value(value: Any, default: int = 0) -> int:
+    return value if isinstance(value, int) and not isinstance(value, bool) else default
+
+
+def _apply_retry_summary_invocation(
+    retry_summary: dict[str, Any],
+    inv: dict[str, Any],
+    *,
+    raw_reason: str | None = None,
+) -> None:
+    status = str(inv.get("status") or "unknown")
+    by_status = retry_summary.setdefault("by_status", {})
+    by_status[status] = by_status.get(status, 0) + 1
+
+    if status == "promoted":
+        retry_summary["promoted_count"] = retry_summary.get("promoted_count", 0) + 1
+        attempt = _int_value(inv.get("attempt"), 0)
+        surgical_repairs = _int_value(inv.get("surgical_repairs"), 0)
+        if attempt == 1 and surgical_repairs == 0:
+            retry_summary["first_try_promoted_count"] = (
+                retry_summary.get("first_try_promoted_count", 0) + 1
+            )
+        if surgical_repairs > 0:
+            retry_summary["surgical_repair_promoted_count"] = (
+                retry_summary.get("surgical_repair_promoted_count", 0) + 1
+            )
+    elif status == "repair_requested":
+        retry_summary["repair_requested_count"] = (
+            retry_summary.get("repair_requested_count", 0) + 1
+        )
+    elif status in _FAILED_INVOCATION_STATUSES:
+        retry_summary["failed_invocations"] = (
+            retry_summary.get("failed_invocations", 0) + 1
+        )
+
+    if status == "repair_requested" or status in _FAILED_INVOCATION_STATUSES:
+        reason_for_bucket = (
+            raw_reason
+            if raw_reason is not None
+            else inv.get("failure_reason")
+            or inv.get("reason")
+            or inv.get("error_message")
+        )
+        bucket = classify_failure_bucket(
+            status,
+            reason_for_bucket if isinstance(reason_for_bucket, str) else None,
+        )
+        by_reason_bucket = retry_summary.setdefault("by_reason_bucket", {})
+        by_reason_bucket[bucket] = by_reason_bucket.get(bucket, 0) + 1
 
 
 def _sanitize_value(value: Any) -> Any:
@@ -53,8 +228,37 @@ class ActivityTracer:
     def record_invocation(self, invocation_data: dict[str, Any]) -> None:
         """Record a single harness or deterministic subprocess invocation and accumulate token usage."""
         with self._lock:
+            raw_failure_reason = (
+                invocation_data.get("failure_reason")
+                if isinstance(invocation_data.get("failure_reason"), str)
+                else None
+            )
             sanitized = _sanitize_value(invocation_data)
+            if "failure_reason" in sanitized and isinstance(
+                sanitized["failure_reason"], str
+            ):
+                bounded = format_bounded_failure_reason(sanitized["failure_reason"])
+                if bounded is not None:
+                    sanitized["failure_reason"] = bounded
+                else:
+                    sanitized.pop("failure_reason", None)
             self.summary.invocations.append(sanitized)
+
+            if sanitized.get("phase") == "chapter_translation":
+                if not self.summary.retry_summary:
+                    retry_summary = _empty_retry_summary()
+                    for prev in self.summary.invocations[:-1]:
+                        if (
+                            isinstance(prev, dict)
+                            and prev.get("phase") == "chapter_translation"
+                        ):
+                            _apply_retry_summary_invocation(retry_summary, prev)
+                    self.summary.retry_summary = retry_summary
+                _apply_retry_summary_invocation(
+                    self.summary.retry_summary,
+                    sanitized,
+                    raw_reason=raw_failure_reason,
+                )
 
             usage = sanitized.get("usage")
             if isinstance(usage, dict):
