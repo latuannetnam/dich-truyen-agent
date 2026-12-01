@@ -14,6 +14,13 @@ guidelines:
   hoặc đảo ngữ để tăng tính cổ điển.
 - Lưu ý chuyển nghĩa các danh từ riêng, địa danh, tên pháp bảo theo hướng phiên âm
   hoặc dịch nghĩa phù hợp với ngữ cảnh cổ trang.
+- >-
+  Chuẩn hóa hậu tố địa danh & công trình cổ trang theo trật tự Hán-Việt
+  (`X Sơn`, `X Giang`, `X Hà`, `X Hồ`, `X Đảo`, `X Độ`, `X Châu`, `X Phong`,
+  `X Cốc`, `X Hạng`, `X Phường`, `X Vương triều`), không tự ý đảo thành
+  `đảo X`, `sông X`, `bến X`, `ngõ X` trừ khi glossary đã khóa cứng; đạo quán
+  (`观`) thống nhất dùng hậu tố `Quán` (ví dụ `Huyền Đô Quán`, `Kim Đỉnh Quán`),
+  phân biệt rõ với chức danh/quan ải (`Quan`).
 - Dùng "hắn" thay cho "chàng" hoặc "anh ta".
 - Tuân thủ nghiêm ngặt `narrator_pronoun` và `dialogue_pronouns` trong `glossary_context_path` (nếu đã khóa cho nhân vật); chỉ tự suy luận khi chưa có quy ước.
 - >-
@@ -24,8 +31,9 @@ guidelines:
   linh thú chưa hóa hình dùng "nó" (hoặc đại từ riêng ghi trong glossary);
   vợ chồng cổ trang xưng hô "ta / thiếp - chàng / phu quân / đương gia".
 - >-
-  TUYỆT ĐỐI CẤM đại từ hiện đại trong văn tiên hiệp: "tôi", "chúng tôi",
-  "anh ấy", "cô ấy", "anh ta", "cô ta", "cậu ta", và cặp "ông - tôi" giữa vợ chồng.
+  TUYỆT ĐỐI CẤM đại từ hiện đại trong văn tiên hiệp: "tôi", "chúng tôi", "bọn tôi",
+  "anh ấy", "cô ấy", "anh ta", "cô ta", "cậu ta", "cậu ấy", và cặp "ông - tôi"
+  giữa vợ chồng (thay bằng `hắn`, `y`, `gã`, `thiếu niên`, `bọn ta` / `chúng ta`).
 vocabulary:
   修炼: tu luyện
   灵气: linh khí

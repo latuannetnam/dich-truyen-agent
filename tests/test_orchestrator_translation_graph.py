@@ -1388,7 +1388,7 @@ def test_translate_node_routes_promote_failed_attempt_3_to_global_with_uncapped_
             self, prompt: str, *, timeout_seconds: int = 1800
         ) -> HarnessRunResult:
             del timeout_seconds
-            if "[SURGICAL REPAIR" in prompt:
+            if prompt.lstrip().startswith("[SURGICAL REPAIR"):
                 return HarnessRunResult(
                     exit_code=0,
                     started_at=now,
@@ -1528,7 +1528,7 @@ def test_translate_node_surgical_repairs_cjk_residue_and_keeps_warm_session(
             del timeout_seconds
             self.turns.append(prompt)
             turn_idx = len(self.turns)
-            if "[SURGICAL REPAIR — JSON PATCH ONLY]" in prompt:
+            if prompt.lstrip().startswith("[SURGICAL REPAIR — JSON PATCH ONLY]"):
                 assert "Dòng 3" in prompt
                 assert "仙" in prompt
                 assert "view_file" in prompt
@@ -1710,7 +1710,7 @@ def test_translate_node_surgical_repairs_glossary_conflict_and_alias_in_one_turn
         ) -> HarnessRunResult:
             del timeout_seconds
             turns.append(prompt)
-            if "[SURGICAL REPAIR — JSON PATCH ONLY]" in prompt:
+            if prompt.lstrip().startswith("[SURGICAL REPAIR — JSON PATCH ONLY]"):
                 assert "Dòng 4" in prompt and "Lô Hoa Đảo" in prompt
                 assert "Dòng 5" in prompt and "Trần Bình An" in prompt
                 assert "Dòng 6" in prompt and "剑" in prompt
@@ -1844,7 +1844,7 @@ def test_translate_node_surgical_repairs_glossary_only_without_cjk_residue(
         ) -> HarnessRunResult:
             del timeout_seconds
             turns.append(prompt)
-            if "[SURGICAL REPAIR — JSON PATCH ONLY]" in prompt:
+            if prompt.lstrip().startswith("[SURGICAL REPAIR — JSON PATCH ONLY]"):
                 assert "Dòng 3" in prompt and "Lô Hoa Đảo" in prompt
                 patch_json = json.dumps(
                     {
@@ -1959,7 +1959,7 @@ def test_translate_node_reconciles_yaml_only_conflict_without_llm_turn(
         ) -> HarnessRunResult:
             del timeout_seconds
             turns.append(prompt)
-            assert "[SURGICAL REPAIR" not in prompt
+            assert not prompt.lstrip().startswith("[SURGICAL REPAIR")
             kv = _extract_prompt_kv(prompt)
             staged_txt = Path(kv["staged_txt"])
             staged_yaml = Path(kv["staged_yaml"])
@@ -2052,7 +2052,7 @@ def test_translate_node_rejects_malformed_or_out_of_scope_surgical_patch(
         ) -> HarnessRunResult:
             del timeout_seconds
             self.turns.append(prompt)
-            if "[SURGICAL REPAIR — JSON PATCH ONLY]" in prompt:
+            if prompt.lstrip().startswith("[SURGICAL REPAIR — JSON PATCH ONLY]"):
                 assert self.last_staged_txt is not None
                 staged_before_patch.append(
                     (
@@ -2205,7 +2205,7 @@ def test_translate_node_escalates_without_surgical_repair_when_length_ratio_fail
         ) -> HarnessRunResult:
             del timeout_seconds
             self.turns.append(prompt)
-            assert "[SURGICAL REPAIR" not in prompt
+            assert not prompt.lstrip().startswith("[SURGICAL REPAIR")
             kv = _extract_prompt_kv(prompt)
             staged_txt = Path(kv["staged_txt"])
             staged_txt.parent.mkdir(parents=True, exist_ok=True)

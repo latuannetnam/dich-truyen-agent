@@ -61,7 +61,7 @@ Call `view_file` simultaneously on `style_path` (when provided on Turn 1), `raw_
    - Full Vietnamese diacritics throughout (no ASCII-only or diacritic-stripped words, except deliberate slurred-speech rendering).
    - Zero Chinese residue (no CJK ideographs, bilingual annotations, or translator notes in `staged_txt`).
    - Zero leaked English helper words (the, and, but, of, with, here, now, okay, etc.).
-   - Register, emotional fidelity, prose rhythm, and natural dialogue voice match `style.yaml` (never leak modern pronouns such as `tôi`, `chúng tôi`, `anh ấy`, `cô ấy`, `anh ta`, `cô ta` in archaic/xianxia stories).
+   - Register, emotional fidelity, prose rhythm, and natural dialogue voice match `style.yaml` (never leak modern pronouns such as `tôi`, `chúng tôi`, `bọn tôi`, `anh ấy`, `cô ấy`, `anh ta`, `cô ta`, `cậu ta`, `cậu ấy` in archaic/xianxia stories).
    - Zero `rejected_aliases` used; length proportional to raw source.
 6. **Parallel Write:**
    - Call `write_to_file` to write `staged_txt`.
@@ -101,3 +101,16 @@ Call `view_file` simultaneously on `style_path` (when provided on Turn 1), `raw_
 ```
 
 Your entire final message MUST be one of these two JSON blocks. No surrounding prose, no markdown commentary, no summaries.
+
+## Surgical Repair Mode ([SURGICAL REPAIR — JSON PATCH ONLY])
+
+When prompted inside an active warm session with `[SURGICAL REPAIR — JSON PATCH ONLY]`, do NOT call any tools (`view_file`, `write_to_file`, etc.) and do NOT re-output the whole chapter. Patch ONLY the explicitly listed 1-based lines and emit ONLY this JSON block:
+```json
+{
+  "status": "patched",
+  "chapter_id": <int>,
+  "line_patches": [
+    {"line": <int>, "text": "<single-line repaired text>"}
+  ]
+}
+```

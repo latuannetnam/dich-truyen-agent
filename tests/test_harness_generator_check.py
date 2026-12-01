@@ -68,3 +68,19 @@ def test_generated_translate_adapters_map_to_orchestrator():
 def test_retired_claude_translate_workflow_removed():
     workflow = ROOT / ".claude" / "workflows" / "translate-book.js"
     assert not workflow.exists(), f"Retired workflow still exists: {workflow}"
+
+
+def test_translator_source_and_adapter_document_surgical_repair_and_tools():
+    source_text = (ROOT / ".harness" / "source" / "agents" / "translator.md").read_text(
+        encoding="utf-8"
+    )
+    assert "[SURGICAL REPAIR — JSON PATCH ONLY]" in source_text
+    assert "`view_file`, `write_to_file`" in source_text
+    for pronoun in ("cậu ta", "cậu ấy", "bọn tôi"):
+        assert pronoun in source_text
+
+    ag_text = (ROOT / ".agents" / "agents" / "ag_translator.md").read_text(
+        encoding="utf-8"
+    )
+    assert "[SURGICAL REPAIR — JSON PATCH ONLY]" in ag_text
+    assert "tools:\n  - view_file\n  - write_to_file\n" in ag_text

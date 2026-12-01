@@ -1,19 +1,20 @@
-# Dich Truyen Agent (v2.9.0)
+# Dich Truyen Agent (v2.10.0)
 
 Dich Truyen Agent is a coding-agent native workflow for crawling Chinese web
 novels, translating them sequentially into literary Vietnamese, checking
 translation quality through deterministic gates, and exporting EPUB 3.3 ebooks
 plus optional Calibre derivatives.
 
-Version `2.9.0` introduces the **Zero-Config Adaptive Session Engine**
-(`AdaptiveSessionController`, dynamically scaling warm `AgyStreamSession` windows
-to a `120,000`-token context budget with per-turn telemetry calibration and
-mid-session quota probes), **Zero-Redundancy Warm Context** (tiered `120`-term
-lookahead session glossaries, Turn `2..K` delta glossaries, and `prev_tail_path:
-null` on warm turns), **Kindle/EPUB Typography Polish** (`“...”`, `‘...’`, `…`,
-and trailing orphan divider cleanup), and **Unattended `-y` Gate Refinements**
-(`CrawlReport.catalog_notes` and source-aware terminal punctuation QA), building
-on `v2.8.0`'s **Agy Ultra Zero-Credit Protection** and **Gemini 4 tiered routing**.
+Version `2.10.0` introduces **Surgical In-Session Repair** (auto-normalizing
+recoverable headers/blank lines and patching minor CJK/glossary line defects
+inside the active warm `AgyStreamSession` via JSON line-patches without closing
+the session or expanding the translator tool allowlist), **Uncapped Opening-Chapter
+Glossaries & Side-Effect-Free Conflict Validation**, **Dynamic `150,000`-Token
+Long-Chapter Context Ceiling** (`>= 10,000` CJK chars), **`O(1)` Stat-Cached YAML
+& `os.scandir` Protection**, **`tien_hiep` Place-Suffix & Pronoun Guardrails**,
+and **`retry_summary` / `failure_reason` Telemetry**, building on `v2.9.0`'s
+**Zero-Config Adaptive Session Engine**, **Kindle/EPUB Typography Polish**, and
+**Unattended `-y` Gate Refinements**.
 
 The project is operated through lightweight Python CLI helpers and generated
 agent harness adapters. It avoids a long-running UI or centralized server, so
@@ -115,7 +116,7 @@ uv run python main.py orchestrate --url "<source-url>" --slug <book-slug> --styl
 
 - `--style`: Genre style profile (`tien_hiep`, `mat_the`, `do_thi`, `general`).
 - `--limit <N>`: Freezes the workspace to the first `N` chapters of the source novel, recording complete source catalog provenance in `reports/source-scope.yaml`.
-- `--batch-size <int>`: Optional fixed chapter count override per warm session checkpoint (default unset: Zero-Config Adaptive mode auto-scales each warm session up to a `120,000`-token budget).
+- `--batch-size <int>`: Optional fixed chapter count override per warm session checkpoint (default unset: Zero-Config Adaptive mode auto-scales each warm session up to `120,000` tokens, or `150,000` tokens when chapters reach `>= 10,000` CJK chars).
 - `--agy-model <slug>`: Global / profile-repair model (default `gemini-4-neon-high`).
 - `--agy-escalation-model <slug>`: Model for metadata translation, seed chapters, and retry escalations (default `gemini-4-neon-medium`).
 - `--agy-translation-model <slug>`: Bulk chapter translation model (default `gemini-4-hydrogen-medium`).

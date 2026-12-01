@@ -155,6 +155,10 @@ def test_tien_hiep_profile_has_register_and_craft() -> None:
     joined = "\n".join(style.guidelines)
     assert "narrator_pronoun" in joined
     assert "TUYỆT ĐỐI CẤM" in joined
+    for suffix_marker in ("Quán", "Đảo", "Giang", "Sơn"):
+        assert suffix_marker in joined
+    for banned_pronoun in ("cậu ta", "cậu ấy", "bọn tôi"):
+        assert banned_pronoun in joined
 
     for profile_name in ("do_thi", "mat_the", "general"):
         other = load_style(Path.cwd() / "templates" / "styles" / f"{profile_name}.yaml")

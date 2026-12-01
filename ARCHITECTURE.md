@@ -10,7 +10,7 @@ For setup and everyday usage, see [README.md](README.md).
 
 ## Architecture Versioning
 
-This document describes **Translation Orchestration Architecture v2.9**.
+This document describes **Translation Orchestration Architecture v2.10**.
 
 Architecture changes are versioned when they alter durable workspace contracts,
 CLI orchestration contracts, generated harness behavior, or recovery semantics.
@@ -86,6 +86,18 @@ Current versions:
   and routes non-blocking catalog ordinal quirks and clean short chapters to
   `CrawlReport.catalog_notes` alongside source-aware terminal punctuation in
   `qa.py` for smooth unattended `-y` runs. See ADR-0010.
+- **v2.10 - Surgical in-session repair, uncapped active glossary & long-novel scale engine:**
+  Removes the opening-chapter glossary truncation cap (`max_opening_terms: int = 0`,
+  retaining `100%` of current-chapter matches while keeping `MAX_SESSION_GLOSSARY_TERMS = 120`
+  for upcoming lookahead), makes `validate_staged_glossary_consistency()` side-effect-free
+  with full per-line conflict reporting, adds deterministic header/blank-line normalization
+  (`normalize_staged_chapter_header()`) plus 1-turn-per-attempt `[SURGICAL REPAIR — JSON PATCH ONLY]`
+  in-session line patching and `reconcile_staged_proposals_yaml()` without expanding
+  the translator `[view_file, write_to_file]` allowlist, raises the adaptive context ceiling
+  to `150,000` tokens for long chapters (`>= 10,000` CJK chars), adds `O(1)` stat-cached
+  glossary/conflict YAML loading (`clear_glossary_caches()`) and `os.scandir` `translations/`
+  protection, tightens `tien_hiep` place-suffix and modern-pronoun guardrails, and records
+  bounded `failure_reason` and `retry_summary` telemetry in `run_summary.json`. See ADR-0011.
 
 
 Versioned changes must update:
@@ -1177,4 +1189,56 @@ Implement a zero-config adaptive engine, lean warm-context delta protocol, deter
 
 - Dedicated offline unit and integration tests cover `AdaptiveSessionController` / `session_budget.py`, tiered `write_session_glossary_context()` & `write_delta_glossary_context()`, `normalize_cjk_punctuation()` typography & trailing-divider stripping, `CrawlReport.catalog_notes` routing, curly-quote & source-aware terminal punctuation QA, and `translate_node` warm-turn integration in `tests/test_session_budget.py`, `tests/test_glossary.py`, `tests/test_translation.py`, `tests/test_crawl_reports.py`, `tests/test_qa.py`, and `tests/test_orchestrator_translation_graph.py`.
 - Full offline quality gate passes via `uv lock --check`, `ruff format --check`, `ruff check`, `tools/sync_harness_adapters.py --check`, and `uv run python -m pytest -q`.
+
+---
+
+### ADR-0011: Surgical In-Session Repair, Uncapped Active Glossary & Long-Novel Scale Engine
+
+- **Status:** Accepted
+- **Date:** 2026-12-01
+- **Architecture version:** v2.10
+- **Design spec:** [2026-12-01-v210-surgical-repair-and-scale-design.md](docs/superpowers/specs/2026-12-01-v210-surgical-repair-and-scale-design.md)
+- **Supersedes:** Fixed `160`-term opening-chapter glossary cap, conflict-log writes inside `validate_staged_glossary_consistency()`, full-chapter cold-restart retries for minor header/CJK/glossary defects, static `120,000`-token ceiling on `>= 10,000` CJK chapters, uncached `glossary.yaml` reloads, and `O(N^2)` SHA-256 scans over `translations/`
+
+#### Context
+
+Production telemetry across a complete `1,298`-chapter run of *Kiếm Lai* on `v2.9.0` exposed four scale and retry bottlenecks on long chapters (`10,000+` CJK characters, `6,486` glossary entries):
+
+1. **Opening-chapter glossary truncation & feedback-loop blocking:** Capping Turn-1 opening terms at `160` dropped matched locations/items, prompting translators to coin conflicting aliases in `staged_yaml`. `validate_staged_glossary_consistency()` blocked promotion AND persisted the rejected proposal to `glossary-conflicts.yaml`, compounding into `86` `promote_failed` retries and `150` post-translation QA blockers.
+2. **Full-chapter retries on minor local defects:** Missing line-2 blank separators, minor header formatting drift, `1–5` leftover CJK characters, or localized glossary mismatches closed the warm session and restarted the entire chapter on `gemini-4-neon-medium`, driving `74` `verify_failed` retries (`14.1%` of total wall time).
+3. **`O(N^2)` file hashing, repeated YAML parsing, and tight `120k` ceiling:** Re-hashing all promoted `translations/*.txt` twice per chapter and re-parsing `glossary.yaml` multiple times per chapter (including a discarded draft context in `next_translation_work_item()`) degraded throughput, while `10,000+` CJK chapters rotated sessions after a single turn under `120,000` tokens.
+4. **Telemetry & `tien_hiep` style gaps:** `run_summary.json` omitted failure reasons and retry breakdowns, while `tien_hiep` QA warnings clustered around modern pronouns (`cậu ta`, `cậu ấy`, `bọn tôi`) and inverted Sino-Vietnamese place-name suffixes (`đảo X` vs `X Đảo`, `sông X` vs `X Giang`, `Quan` vs `Quán`).
+
+#### Decision
+
+Implement six coordinated upgrades in `v2.10` while keeping the translator tool allowlist strictly at `[view_file, write_to_file]`:
+
+1. **Uncapped Active-Chapter Glossary & Side-Effect-Free Conflict Checks (`src/dich_truyen_agent/glossary.py`):**
+   - Change `write_session_glossary_context()` default to `max_opening_terms: int = 0` (`<= 0` retains `100%` of terms matched in the opening chapter; `MAX_SESSION_GLOSSARY_TERMS = 120` bounds only upcoming lookahead slots).
+   - Remove `append_glossary_conflicts()` from `validate_staged_glossary_consistency()`, return all `proposal_conflicts` and `rejected_alias_usages` with 1-based matching `lines`, and accept optional preloaded `glossary` / `conflict_report` / `rejected_aliases`.
+2. **Header Auto-Normalization & In-Session JSON Line-Patch Repair (`text_norm.py`, `workspace.py`, `glossary.py`, `agy_stream.py`, `orchestrator/graph.py`, `.harness/source/agents/translator.md`):**
+   - Add `normalize_staged_chapter_header(text, chapter_id)` (stripping UTF-8 BOM/leading blanks, normalizing `# Chương <id>` only when `chapter_id` matches, and inserting missing blank line 2) executed at the start of `verify_staged_chapter()` and `promote_chapter_translation()`.
+   - Extend `verify_staged_chapter()` diagnostics (`error_kind`, `cjk_char_count`, `bad_lines`, `length_ratio_ok`) and widen `AgyStreamSession` `response` capture to `[:16384]`.
+   - In `translate_node`, allow at most `1` in-session `[SURGICAL REPAIR — JSON PATCH ONLY]` turn per attempt when `supports_stream` and defects are localized (`1 <= cjk_char_count <= 5` with `length_ratio_ok`, and/or `glossary_proposal_conflict` / `rejected_alias`), strictly validating returned 1-based line numbers against `target_line_numbers`, reconciling `staged_yaml` via `reconcile_staged_proposals_yaml()` (zero-token Python-only repair when prose is already clean), and keeping the warm session open on promoted repair.
+3. **Dynamic `150,000`-Token Long-Chapter Ceiling (`src/dich_truyen_agent/orchestrator/session_budget.py`):**
+   - Add `LONG_CHAPTER_CJK_THRESHOLD = 10_000` and `LONG_CHAPTER_TARGET_CONTEXT_TOKENS = 150_000`. Adaptive sessions (`target_budget=None`) raise `effective_target_budget()` to `150,000` whenever `max_cjk_in_session` or `next_raw_cjk_chars` meets `10,000`, while explicit `target_budget` overrides remain fixed.
+4. **Stat-Cached YAML & `os.scandir` Protection (`glossary.py`, `workspace.py`, `orchestrator/graph.py`):**
+   - Cache `glossary.yaml` and `glossary-conflicts.yaml` by `(resolved_path, st_mtime_ns, st_size)` under a thread lock (`_GLOSSARY_CACHE`, `_CONFLICT_CACHE`, `clear_glossary_caches()`), returning deep copies on mutable paths and read-only views on scan paths.
+   - Add `include_glossary_context: bool = True` to `prepare_translation_context()` / `next_translation_work_item()` so `translate_node` passes `False` and avoids redundant YAML parses/writes.
+   - Replace full-directory `translations/*.txt` SHA-256 sweeps in `translate_node` with `_snapshot_dir_stats()` (`os.scandir` `(st_mtime_ns, st_size)`), hashing only changed/added files when directory stats differ.
+5. **`tien_hiep` Place-Suffix & Pronoun Guardrails (`templates/styles/tien_hiep.yaml`, `.harness/source/agents/translator.md`):**
+   - Standardize Sino-Vietnamese place/temple suffixes (`X Sơn`, `X Giang`, `X Đảo`, `Quán` for Taoist temples vs `Quan` for offices/passes) and explicitly ban `cậu ta`, `cậu ấy`, `bọn tôi` across `tien_hiep.yaml` and the synced translator prompt.
+6. **Failure Telemetry & `retry_summary` (`orchestrator/models.py`, `orchestrator/tracer.py`, `orchestrator/graph.py`):**
+   - Record scrubbed single-line `failure_reason` (`<= 240` chars) and `surgical_repairs` on invocations, and maintain `RunSummary.retry_summary` (`promoted_count`, `first_try_promoted_count`, `surgical_repair_promoted_count`, `repair_requested_count`, `failed_invocations`, `by_status`, `by_reason_bucket` via `classify_failure_bucket()`).
+
+#### Consequences
+
+- **Higher first-pass/warm-repair yield without extra tools:** Localized CJK/glossary/header glitches resolve inside the active warm session in a compact JSON turn while preserving `[view_file, write_to_file]` across all 5 harnesses.
+- **Scale stability on 1,000+ chapter novels:** Uncapped opening-chapter glossaries, side-effect-free validation, stat-cached YAML, `os.scandir` protection, and dynamic `150,000`-token ceilings eliminate `O(N^2)` bottlenecks and spurious single-turn session rotations.
+- **Actionable diagnostics:** `run_summary.json` exposes exact failure buckets and surgical-repair yield for benchmarking and postmortems.
+
+#### Verification
+
+- Dedicated unit and integration tests cover uncapped Turn-1 glossaries, side-effect-free conflict validation, cache invalidation, `normalize_staged_chapter_header()`, `verify_staged_chapter()` diagnostics, `150,000`-token dynamic ceiling, `16,384`-char `AgyStreamSession` responses, in-session surgical repair & fallback, `os.scandir` tampering detection, `retry_summary` / `failure_reason` telemetry, `tien_hiep.yaml` guardrails, and synced harness adapters.
+- Full offline quality gate passes via `uv lock --check --offline`, `ruff format --check`, `ruff check`, `tools/sync_harness_adapters.py --check`, and `uv run python -m pytest -q`.
 

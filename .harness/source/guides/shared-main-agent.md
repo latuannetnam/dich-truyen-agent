@@ -69,7 +69,7 @@ uv run python main.py orchestrate --workspace books/<book-slug> --resume --decis
 - `--agy-translation-model <slug>`: Bulk chapter translation model (default `gemini-4-hydrogen-medium`).
 - `--agy-fallback-model <slug>`: Cross-family fallback model for Attempt 3 and fast-fail API recitation/copyright blocks (default `claude-sonnet-5-5-medium`; pass `none` to disable).
 - `--seed-chapters <int>`: Opening chapters routed to `--agy-escalation-model` before switching to bulk (default `3`; `0` disables).
-- `--batch-size <int>`: Optional fixed checkpoint override. Default is **Zero-Config Adaptive** (`batch_size` unset / `None`), sizing warm `AgyStreamSession` windows to `TARGET_SESSION_CONTEXT_TOKENS = 120,000` (`BASE_SESSION_FIXED_TOKENS = 34,000`) via exact last-call `context_tokens` telemetry, tiered Turn-1 lookahead glossaries (`<= 120` terms), lean warm turns (`prev_tail_path: null` and delta/`null` glossary), and mid-session 0-token `/usage` probes.
+- `--batch-size <int>`: Optional fixed checkpoint override. Default is **Zero-Config Adaptive** (`batch_size` unset / `None`), sizing warm `AgyStreamSession` windows to `TARGET_SESSION_CONTEXT_TOKENS = 120,000` (`150,000` for long chapters `>= 10,000` CJK chars; `BASE_SESSION_FIXED_TOKENS = 34,000`) via exact last-call `context_tokens` telemetry, uncapped opening-chapter glossary terms plus `<= 120` lookahead terms on Turn 1, lean warm turns (`prev_tail_path: null` and delta/`null` glossary), in-session `[SURGICAL REPAIR — JSON PATCH ONLY]` patching, and mid-session 0-token `/usage` probes.
 - `--quota-floor-5h <float>` / `--quota-floor-weekly <float>` (default `0.10`): Release workspace lock on breach; 5h auto-sleeps outside the graph until reset unless `--no-quota-wait` pauses (`exit code 2`); weekly always pauses (`exit code 2`). All sessions validate model slugs upfront and enforce `"useG1Credits": false`.
 
 ### Token & Context Protection
@@ -84,7 +84,7 @@ uv run python main.py orchestrate --workspace books/<book-slug> --resume --decis
 
 ### Architecture and Ownership
 
-- **Design references:** [ARCHITECTURE.md](ARCHITECTURE.md) (`v2.9` / `ADR-0001..ADR-0010`) and [2026-11-28-adaptive-lean-session-engine-design.md](docs/superpowers/specs/2026-11-28-adaptive-lean-session-engine-design.md).
+- **Design references:** [ARCHITECTURE.md](ARCHITECTURE.md) (`v2.10` / `ADR-0001..ADR-0011`), [2026-11-28-adaptive-lean-session-engine-design.md](docs/superpowers/specs/2026-11-28-adaptive-lean-session-engine-design.md), and [2026-12-01-v210-surgical-repair-and-scale-design.md](docs/superpowers/specs/2026-12-01-v210-surgical-repair-and-scale-design.md).
 - **Domain operations (`src/dich_truyen_agent/`):** Own crawler/scope validation, glossary/typography (`text_norm.py`), atomic staging/promotion, QA, hash-backed approvals, and export.
 - **Orchestrator (`src/dich_truyen_agent/orchestrator/`):** Owns LangGraph phase routing (`graph.py`), adaptive token budgeting (`session_budget.py`), quota governance (`quota.py`), attempt journals, SQLite checkpoints (`reports/runs/<run_id>/checkpoint.sqlite`), and workspace locking.
 - **Harness runners (`src/dich_truyen_agent/orchestrator/runners/agy.py`, `agy_stream.py`):** Supervise Antigravity CLI processes and extract turn usage/context telemetry; never decide domain success independently.
