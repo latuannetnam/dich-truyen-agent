@@ -388,7 +388,7 @@ class AgyStreamSession:
                         "error": scrubbed_err_msg,
                         "response": scrub_sensitive_text(
                             str(res.get("response") or "")
-                        )[:2000],
+                        )[:16384],
                     },
                 )
 

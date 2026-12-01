@@ -754,3 +754,72 @@ def test_stream_session_posix_terminate_escalates_to_sigkill(
     assert fake_proc.stdin.closed
     assert fake_proc.stdout.closed
     assert fake_proc.stderr.closed
+
+
+def test_stream_session_preserves_response_up_to_16384_chars(tmp_path: Path) -> None:
+    payload_obj = {
+        "status": "success",
+        "patches": [{"line": i, "text": "x" * 100} for i in range(45)],
+    }
+    raw_json = json.dumps(payload_obj)
+    pad_needed = 6_000 - len(raw_json)
+    assert pad_needed > 0
+    payload_obj["pad"] = "a" * (pad_needed - len(', "pad": ""'))
+    response_6k = json.dumps(payload_obj)
+    assert len(response_6k) == 6_000
+
+    response_20k = "z" * 20_000
+    turn_lines = [
+        json.dumps({"event": "init", "conversation_id": "conv-buf"}) + "\n",
+        json.dumps(
+            {
+                "event": "result",
+                "result": {
+                    "conversation_id": "conv-buf",
+                    "status": "SUCCESS",
+                    "response": response_6k,
+                    "duration_seconds": 1.0,
+                    "usage": {"input_tokens": 100, "output_tokens": 50},
+                },
+            }
+        )
+        + "\n",
+        json.dumps(
+            {
+                "event": "result",
+                "result": {
+                    "conversation_id": "conv-buf",
+                    "status": "SUCCESS",
+                    "response": response_20k,
+                    "duration_seconds": 2.0,
+                    "usage": {"input_tokens": 200, "output_tokens": 100},
+                },
+            }
+        )
+        + "\n",
+    ]
+
+    fake_proc = MagicMock()
+    fake_proc.stdin = io.StringIO()
+    fake_proc.stdout = io.StringIO("".join(turn_lines))
+    fake_proc.stderr = io.BytesIO(b"")
+    fake_proc.poll.return_value = None
+    fake_proc.wait.return_value = 0
+
+    session = AgyStreamSession(
+        argv=["agy", "--input-format", "stream-json", "--output-format", "stream-json"],
+        cwd=tmp_path,
+        log_dir=tmp_path / "logs_buf",
+        proc_factory=lambda *a, **kw: fake_proc,
+    )
+    try:
+        res1 = session.send_turn("Turn 1", timeout_seconds=10)
+        assert res1.exit_code == 0
+        assert len(res1.data["response"]) == 6_000
+        assert res1.data["response"] == response_6k
+
+        res2 = session.send_turn("Turn 2", timeout_seconds=10)
+        assert res2.exit_code == 0
+        assert len(res2.data["response"]) == 16_384
+    finally:
+        session.close()

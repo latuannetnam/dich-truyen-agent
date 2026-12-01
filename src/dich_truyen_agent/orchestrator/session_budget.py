@@ -9,6 +9,8 @@ BASE_SESSION_FIXED_TOKENS = 34_000
 FIXED_TURN_FRAMING_TOKENS = 2_200
 CJK_TOKEN_WEIGHT = 2.8
 TARGET_SESSION_CONTEXT_TOKENS = 120_000
+LONG_CHAPTER_CJK_THRESHOLD = 10_000
+LONG_CHAPTER_TARGET_CONTEXT_TOKENS = 150_000
 TIGHT_QUOTA_HEADROOM = 0.08
 MAX_UNPROBED_WALL_SECONDS = 420.0
 
@@ -67,11 +69,13 @@ class AdaptiveSessionController:
     """Tracks warm stream-json session token budget and triggers clean rotation."""
 
     def __init__(self, *, target_budget: int | None = None) -> None:
+        self._dynamic_ceiling = target_budget is None
         resolved_budget = (
             TARGET_SESSION_CONTEXT_TOKENS if target_budget is None else target_budget
         )
         self.target_budget = max(1, int(resolved_budget))
         self.session_turns: int = 0
+        self.max_cjk_in_session: int = 0
         self.est_cumulative_tokens: int = BASE_SESSION_FIXED_TOKENS
         self.effective_context_tokens: int = BASE_SESSION_FIXED_TOKENS
 
@@ -79,6 +83,7 @@ class AdaptiveSessionController:
         """Reset all per-session counters and baseline context depth."""
         base = compute_base_session_overhead(glossary_chars)
         self.session_turns = 0
+        self.max_cjk_in_session = 0
         self.est_cumulative_tokens = base
         self.effective_context_tokens = base
 
@@ -86,6 +91,15 @@ class AdaptiveSessionController:
         """Update Turn-1 baseline once session glossary size is known before first turn."""
         if self.session_turns == 0:
             self.reset(glossary_chars=glossary_chars)
+
+    def effective_target_budget(self, next_raw_cjk_chars: int = 0) -> int:
+        """Return active ceiling, widening to 150k for long chapters when dynamic."""
+        if not self._dynamic_ceiling:
+            return self.target_budget
+        peak_cjk = max(self.max_cjk_in_session, _non_neg_int(next_raw_cjk_chars))
+        if peak_cjk >= LONG_CHAPTER_CJK_THRESHOLD:
+            return max(self.target_budget, LONG_CHAPTER_TARGET_CONTEXT_TOKENS)
+        return self.target_budget
 
     def record_turn(
         self,
@@ -98,6 +112,9 @@ class AdaptiveSessionController:
     ) -> int:
         """Update context depth after a promoted chapter turn and return effective tokens."""
         self.session_turns += 1
+        self.max_cjk_in_session = max(
+            self.max_cjk_in_session, _non_neg_int(raw_cjk_chars)
+        )
 
         exact_ctx = _non_neg_int(context_tokens)
         if exact_ctx > 0:
@@ -137,7 +154,9 @@ class AdaptiveSessionController:
         if explicit_batch_size is not None:
             return self.session_turns >= explicit_batch_size
         next_cost = estimate_chapter_cost(next_raw_cjk_chars)
-        return self.effective_context_tokens + next_cost > self.target_budget
+        return self.effective_context_tokens + next_cost > self.effective_target_budget(
+            next_raw_cjk_chars
+        )
 
     def plan_session_window(
         self,
@@ -157,9 +176,13 @@ class AdaptiveSessionController:
 
         planned: list[int] = []
         running_tokens = compute_base_session_overhead(glossary_chars)
+        window_max_cjk = 0
         for ch_id, cjk_len in upcoming_cjk_by_chapter:
             cost = estimate_chapter_cost(cjk_len)
-            if planned and running_tokens + cost > self.target_budget:
+            window_max_cjk = max(window_max_cjk, _non_neg_int(cjk_len))
+            if planned and running_tokens + cost > self.effective_target_budget(
+                window_max_cjk
+            ):
                 break
             planned.append(ch_id)
             running_tokens += cost

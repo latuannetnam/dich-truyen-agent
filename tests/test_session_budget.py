@@ -255,6 +255,41 @@ def test_adaptive_controller_explicit_batch_size_and_window_planning() -> None:
     assert capped == [1, 2]
 
 
+def test_adaptive_ceiling_widens_for_long_chapters() -> None:
+    ctrl = AdaptiveSessionController()
+    ctrl.reset(glossary_chars=0)
+    ctrl.record_turn(12_500, context_tokens=90_000)
+    assert ctrl.effective_target_budget(12_500) == 150_000
+    assert ctrl.should_rotate_before_next(12_500) is False
+
+    short_ctrl = AdaptiveSessionController()
+    assert short_ctrl.effective_target_budget(3_000) == 120_000
+
+    fixed = AdaptiveSessionController(target_budget=100_000)
+    assert fixed.effective_target_budget(15_000) == 100_000
+    fixed.record_turn(15_000, context_tokens=90_000)
+    assert fixed.effective_target_budget(15_000) == 100_000
+    assert fixed.should_rotate_before_next(15_000) is True
+
+
+def test_plan_session_window_widens_for_long_chapter_pair() -> None:
+    ctrl = AdaptiveSessionController()
+    assert ctrl.plan_session_window(
+        [(1, 12_500), (2, 12_500)], glossary_chars=12_000
+    ) == [1, 2]
+    assert ctrl.plan_session_window(
+        [(1, 14_500), (2, 14_500)], glossary_chars=12_000
+    ) == [1, 2]
+    assert ctrl.plan_session_window(
+        [(1, 12_500), (2, 12_500), (3, 12_500)], glossary_chars=12_000
+    ) == [1, 2, 3]
+
+    fixed_120k = AdaptiveSessionController(target_budget=120_000)
+    assert fixed_120k.plan_session_window(
+        [(1, 14_500), (2, 14_500)], glossary_chars=12_000
+    ) == [1]
+
+
 def test_mid_session_quota_probe_triggers() -> None:
     now = datetime.now(UTC)
 
