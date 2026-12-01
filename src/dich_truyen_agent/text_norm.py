@@ -151,3 +151,52 @@ def normalize_cjk_punctuation(text: str) -> str:
     if text.endswith("\n"):
         result += "\n"
     return result
+
+
+def _unwrap_balanced_emphasis(text: str) -> str:
+    """Strip balanced outer bold/italic wrappers when present."""
+    stripped = text.strip()
+    for marker in ("**", "__", "*", "_"):
+        if (
+            len(stripped) > len(marker) * 2
+            and stripped.startswith(marker)
+            and stripped.endswith(marker)
+        ):
+            return stripped[len(marker) : -len(marker)].strip()
+    return stripped
+
+
+def normalize_staged_chapter_header(text: str, chapter_id: int) -> str:
+    """Safely normalize safe chapter header formatting variants without altering mismatched chapter IDs."""
+    if not text or not text.strip():
+        return text
+
+    trailing_newline = text.endswith(("\n", "\r"))
+    cleaned = text.lstrip("\ufeff")
+    lines = cleaned.splitlines()
+    while lines and not lines[0].strip():
+        lines.pop(0)
+    if not lines:
+        return text
+
+    header_re = re.compile(rf"^(Chương|Chuong)\s+{chapter_id}(?!\d)(.*)$")
+    candidate = _unwrap_balanced_emphasis(lines[0])
+    candidate = re.sub(r"^#+\s*", "", candidate)
+    candidate = _unwrap_balanced_emphasis(candidate)
+    match = header_re.match(candidate)
+    if match is not None:
+        lines[0] = f"# {match.group(1)} {chapter_id}{match.group(2).rstrip()}"
+
+    if (
+        re.match(rf"^# (?:Chương|Chuong) {chapter_id}(?!\d)", lines[0])
+        and len(lines) >= 2
+    ):
+        if lines[1].strip() != "":
+            lines.insert(1, "")
+        elif lines[1] != "":
+            lines[1] = ""
+
+    result = "\n".join(lines)
+    if trailing_newline:
+        result += "\n"
+    return result

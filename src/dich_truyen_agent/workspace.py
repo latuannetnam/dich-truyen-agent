@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 import yaml
 from pydantic import BaseModel
@@ -45,7 +47,11 @@ from dich_truyen_agent.storage import (
     sha256_file,
     atomic_write_text,
 )
-from dich_truyen_agent.text_norm import CJK_IDEOGRAPH_RE, normalize_cjk_punctuation
+from dich_truyen_agent.text_norm import (
+    CJK_IDEOGRAPH_RE,
+    normalize_cjk_punctuation,
+    normalize_staged_chapter_header,
+)
 
 
 class PromotionFailpoint:
@@ -304,7 +310,10 @@ def _write_prev_tail_excerpt(
 
 
 def prepare_translation_context(
-    workspace_root: Path, chapter_id: int
+    workspace_root: Path,
+    chapter_id: int,
+    *,
+    include_glossary_context: bool = True,
 ) -> OperationResult:
     """Validate gates and return absolute context paths for the translation worker."""
     import json
@@ -353,10 +362,14 @@ def prepare_translation_context(
                 reason=f"raw chapter file not found: {raw_path}",
             )
 
-        glossary_context_path = write_chapter_glossary_context(
-            workspace_root,
-            chapter_id,
-            raw_path,
+        glossary_context_path = (
+            write_chapter_glossary_context(
+                workspace_root,
+                chapter_id,
+                raw_path,
+            )
+            if include_glossary_context
+            else None
         )
 
         # 5. Resolve predecessor translation context strictly (no null fallback for chapter > 1)
@@ -409,7 +422,11 @@ def prepare_translation_context(
             "raw_path": str(raw_path.resolve()),
             "style_path": str(paths.style.resolve()),
             "glossary_path": str(paths.glossary.resolve()),
-            "glossary_context_path": str(glossary_context_path.resolve()),
+            "glossary_context_path": (
+                str(glossary_context_path.resolve())
+                if glossary_context_path is not None
+                else None
+            ),
             "prev_translation_path": prev_translation_path,
             "prev_tail_path": prev_tail_path,
             "is_fallback": is_fallback,
@@ -517,6 +534,7 @@ def promote_chapter_translation(
                 status=OperationStatus.ERROR,
                 reason=f"staged translation file is empty or too short: {len(text)} characters",
             )
+        text = normalize_staged_chapter_header(text, chapter_id)
         text = normalize_cjk_punctuation(text)
 
         # 2. Validate glossary proposals YAML if present
@@ -922,6 +940,7 @@ def next_translation_work_item(
     *,
     run_id: str | None = None,
     attempt: int | None = None,
+    include_glossary_context: bool = True,
 ) -> OperationResult:
     """Return a compact, deterministic payload for the next translation task."""
     try:
@@ -1009,7 +1028,11 @@ def next_translation_work_item(
                 },
             )
 
-        context = prepare_translation_context(workspace_root, target.chapter_id)
+        context = prepare_translation_context(
+            workspace_root,
+            target.chapter_id,
+            include_glossary_context=include_glossary_context,
+        )
         if context.status is not OperationStatus.OK:
             state_name = (
                 "blocked" if context.status is OperationStatus.BLOCKED else "error"
@@ -1082,6 +1105,33 @@ def next_translation_work_item(
         )
 
 
+def _verify_staged_error(
+    chapter_id: int,
+    reason: str,
+    *,
+    error_kind: str,
+    first_line: str | None = None,
+    cjk_char_count: int = 0,
+    bad_lines: list[dict[str, Any]] | None = None,
+    length_ratio_ok: bool = True,
+) -> OperationResult:
+    """Build a consistent OperationResult payload for failed staged chapter checks."""
+    return OperationResult(
+        status=OperationStatus.ERROR,
+        reason=reason,
+        data={
+            "ok": False,
+            "chapter_id": chapter_id,
+            "first_line": first_line,
+            "reason": reason,
+            "error_kind": error_kind,
+            "cjk_char_count": cjk_char_count,
+            "bad_lines": bad_lines if bad_lines is not None else [],
+            "length_ratio_ok": length_ratio_ok,
+        },
+    )
+
+
 def verify_staged_chapter(
     workspace_root: Path,
     chapter_id: int,
@@ -1102,129 +1152,112 @@ def verify_staged_chapter(
             else:
                 staged_txt = staged_txt.resolve()
                 if not _is_beneath(paths.root, staged_txt):
-                    reason = f"staged translation path escapes workspace: {staged_txt}"
-                    return OperationResult(
-                        status=OperationStatus.ERROR,
-                        reason=reason,
-                        data={
-                            "ok": False,
-                            "chapter_id": chapter_id,
-                            "first_line": None,
-                            "reason": reason,
-                        },
+                    return _verify_staged_error(
+                        chapter_id,
+                        f"staged translation path escapes workspace: {staged_txt}",
+                        error_kind="invalid_path",
                     )
             if run_id is not None:
                 expected_dir = (
                     paths.root / "reports" / "runs" / run_id / "staging"
                 ).resolve()
                 if staged_txt.parent.resolve() != expected_dir:
-                    reason = f"staged translation path {staged_txt} is outside canonical run staging {expected_dir}"
-                    return OperationResult(
-                        status=OperationStatus.ERROR,
-                        reason=reason,
-                        data={
-                            "ok": False,
-                            "chapter_id": chapter_id,
-                            "first_line": None,
-                            "reason": reason,
-                        },
+                    return _verify_staged_error(
+                        chapter_id,
+                        f"staged translation path {staged_txt} is outside canonical run staging {expected_dir}",
+                        error_kind="invalid_path",
                     )
                 if attempt is not None:
                     expected_name = (
                         f"chuong-{chapter_id:04d}-attempt-{attempt:02d}-staged.txt"
                     )
                     if staged_txt.name != expected_name:
-                        reason = f"staged translation filename {staged_txt.name} does not match expected {expected_name}"
-                        return OperationResult(
-                            status=OperationStatus.ERROR,
-                            reason=reason,
-                            data={
-                                "ok": False,
-                                "chapter_id": chapter_id,
-                                "first_line": None,
-                                "reason": reason,
-                            },
+                        return _verify_staged_error(
+                            chapter_id,
+                            f"staged translation filename {staged_txt.name} does not match expected {expected_name}",
+                            error_kind="invalid_path",
                         )
         else:
             staged_txt, _ = get_staging_paths(
                 paths, chapter_id, run_id=run_id, attempt=attempt
             )
 
-        if (
-            not staged_txt.is_file()
-            or not staged_txt.read_text(encoding="utf-8").strip()
-        ):
-            reason = f"staged translation missing or empty: {staged_txt}"
-            return OperationResult(
-                status=OperationStatus.ERROR,
-                reason=reason,
-                data={
-                    "ok": False,
-                    "chapter_id": chapter_id,
-                    "first_line": None,
-                    "reason": reason,
-                },
+        if not staged_txt.is_file():
+            return _verify_staged_error(
+                chapter_id,
+                f"staged translation missing or empty: {staged_txt}",
+                error_kind="missing_or_empty",
+                length_ratio_ok=False,
             )
 
         text = staged_txt.read_text(encoding="utf-8")
+        if not text.strip():
+            return _verify_staged_error(
+                chapter_id,
+                f"staged translation missing or empty: {staged_txt}",
+                error_kind="missing_or_empty",
+                length_ratio_ok=False,
+            )
+
+        normalized_text = normalize_staged_chapter_header(text, chapter_id)
+        if normalized_text != text:
+            atomic_write_text(staged_txt, normalized_text)
+            text = normalized_text
+
         lines = text.splitlines()
         first_line = lines[0] if lines else ""
-        accepted_prefixes = (f"# Chương {chapter_id}", f"# Chuong {chapter_id}")
-        if not first_line.startswith(accepted_prefixes):
-            reason = f"line 1 must start with '# Chương {chapter_id}'"
-            return OperationResult(
-                status=OperationStatus.ERROR,
-                reason=reason,
-                data={
-                    "ok": False,
-                    "chapter_id": chapter_id,
-                    "first_line": first_line,
-                    "reason": reason,
-                },
+        if not re.match(rf"^# (?:Chương|Chuong) {chapter_id}(?!\d)", first_line):
+            return _verify_staged_error(
+                chapter_id,
+                f"line 1 must start with '# Chương {chapter_id}'",
+                error_kind="bad_header",
+                first_line=first_line,
             )
         if len(lines) < 2 or lines[1] != "":
-            reason = "line 2 must be blank"
-            return OperationResult(
-                status=OperationStatus.ERROR,
-                reason=reason,
-                data={
-                    "ok": False,
-                    "chapter_id": chapter_id,
-                    "first_line": first_line,
-                    "reason": reason,
-                },
+            return _verify_staged_error(
+                chapter_id,
+                "line 2 must be blank",
+                error_kind="bad_header",
+                first_line=first_line,
             )
 
-        cjk_match = CJK_IDEOGRAPH_RE.search(text)
-        if cjk_match is not None:
-            line_no = text[: cjk_match.start()].count("\n") + 1
+        cjk_char_count = 0
+        bad_lines: list[dict[str, Any]] = []
+        bad_lines_by_no: dict[int, dict[str, Any]] = {}
+        first_cjk_reason: str | None = None
+
+        for match in CJK_IDEOGRAPH_RE.finditer(text):
+            cjk_char_count += 1
+            ch = match.group()
+            line_no = text[: match.start()].count("\n") + 1
             line_text = lines[line_no - 1] if 0 <= line_no - 1 < len(lines) else ""
-            char_pos = line_text.find(cjk_match.group())
-            snippet_start = max(0, char_pos - 15)
-            snippet_end = min(len(line_text), char_pos + 16)
-            snippet = line_text[snippet_start:snippet_end]
-            reason = (
-                f"Chinese ideograph '{cjk_match.group()}' detected at line {line_no}: "
-                f"...{snippet}..."
-            )
-            return OperationResult(
-                status=OperationStatus.ERROR,
-                reason=reason,
-                data={
-                    "ok": False,
-                    "chapter_id": chapter_id,
-                    "first_line": first_line,
-                    "reason": reason,
-                },
-            )
+            if first_cjk_reason is None:
+                char_pos = line_text.find(ch)
+                snippet_start = max(0, char_pos - 15)
+                snippet_end = min(len(line_text), char_pos + 16)
+                snippet = line_text[snippet_start:snippet_end]
+                first_cjk_reason = (
+                    f"Chinese ideograph '{ch}' detected at line {line_no}: "
+                    f"...{snippet}..."
+                )
+            line_entry = bad_lines_by_no.get(line_no)
+            if line_entry is None:
+                if len(bad_lines) < 15:
+                    line_entry = {"line": line_no, "text": line_text, "chars": [ch]}
+                    bad_lines_by_no[line_no] = line_entry
+                    bad_lines.append(line_entry)
+            elif ch not in line_entry["chars"]:
+                line_entry["chars"].append(ch)
 
-        if run_id is not None and paths.chapters.is_file():
+        length_ratio_ok = True
+        length_ratio_reason: str | None = None
+        if paths.chapters.is_file():
             catalog = load_yaml_model(paths.chapters, ChapterCatalog)
-            entry = next(
+            catalog_entry = next(
                 (ch for ch in catalog.chapters if ch.chapter_id == chapter_id), None
             )
-            if entry is not None:
-                raw_path = paths.raw / entry.raw_filename
+            if catalog_entry is not None:
+                raw_path = paths.raw / catalog_entry.raw_filename
                 if raw_path.is_file():
                     raw_text = raw_path.read_text(encoding="utf-8")
                     raw_cjk_count = len(CJK_IDEOGRAPH_RE.findall(raw_text))
@@ -1232,20 +1265,33 @@ def verify_staged_chapter(
                     if raw_cjk_count >= 200 and raw_stripped_len > 0:
                         ratio = len(text.strip()) / raw_stripped_len
                         if ratio < 1.5 or ratio > 6.0:
-                            reason = (
+                            length_ratio_ok = False
+                            length_ratio_reason = (
                                 f"abnormal length ratio {ratio:.2f} "
                                 f"(expected 1.50..6.00 for {raw_cjk_count} CJK chars)"
                             )
-                            return OperationResult(
-                                status=OperationStatus.ERROR,
-                                reason=reason,
-                                data={
-                                    "ok": False,
-                                    "chapter_id": chapter_id,
-                                    "first_line": first_line,
-                                    "reason": reason,
-                                },
-                            )
+
+        if not length_ratio_ok and length_ratio_reason is not None:
+            return _verify_staged_error(
+                chapter_id,
+                length_ratio_reason,
+                error_kind="length_ratio",
+                first_line=first_line,
+                cjk_char_count=cjk_char_count,
+                bad_lines=bad_lines,
+                length_ratio_ok=False,
+            )
+
+        if cjk_char_count > 0 and first_cjk_reason is not None:
+            return _verify_staged_error(
+                chapter_id,
+                first_cjk_reason,
+                error_kind="cjk_residue",
+                first_line=first_line,
+                cjk_char_count=cjk_char_count,
+                bad_lines=bad_lines,
+                length_ratio_ok=True,
+            )
 
         return OperationResult(
             status=OperationStatus.OK,
@@ -1256,17 +1302,15 @@ def verify_staged_chapter(
                 "first_line": first_line,
                 "character_count": len(text),
                 "reason": None,
+                "error_kind": None,
+                "cjk_char_count": 0,
+                "bad_lines": [],
+                "length_ratio_ok": True,
             },
         )
     except Exception as error:
-        reason = f"Failed to verify staged chapter: {error}"
-        return OperationResult(
-            status=OperationStatus.ERROR,
-            reason=reason,
-            data={
-                "ok": False,
-                "chapter_id": chapter_id,
-                "first_line": None,
-                "reason": reason,
-            },
+        return _verify_staged_error(
+            chapter_id,
+            f"Failed to verify staged chapter: {error}",
+            error_kind="unexpected_error",
         )

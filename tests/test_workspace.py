@@ -237,3 +237,141 @@ def test_workspace_yaml_is_validated_on_resume(
     assert result.status is OperationStatus.BLOCKED
     assert "invalid workspace" in result.reason
     assert load_yaml_model(paths.book, BookMetadata) == metadata
+
+
+def _setup_crawl_approved_workspace(
+    books_root: Path,
+    metadata: BookMetadata,
+    catalog: ChapterCatalog,
+    style: TranslationStyle,
+    *,
+    raw_text: str,
+) -> Path:
+    from datetime import UTC, datetime
+
+    from dich_truyen_agent.checkpoints import approve_checkpoint
+    from dich_truyen_agent.models import CheckpointType
+    from dich_truyen_agent.workspace import (
+        initialize_workspace as init_ws,
+    )
+
+    init_ws(books_root, metadata, catalog, style)
+    paths = workspace_paths(books_root, metadata.book_slug)
+    raw_file = paths.raw / catalog.chapters[0].raw_filename
+    raw_file.write_text(raw_text, encoding="utf-8")
+
+    state = load_yaml_model(paths.state, BookState)
+    state.chapters[0].raw = StageRecord(
+        status=StageStatus.COMPLETED,
+        canonical_path=f"raw/{catalog.chapters[0].raw_filename}",
+        sha256=sha256_file(raw_file),
+        updated_at=datetime.now(UTC),
+    )
+    atomic_write_yaml(paths.state, state)
+    (paths.reports / "crawl.yaml").write_text("review", encoding="utf-8")
+    approve_checkpoint(
+        paths.root,
+        CheckpointType.CRAWL_APPROVED,
+        "reports/crawl.yaml",
+        [f"raw/{catalog.chapters[0].raw_filename}"],
+    )
+    return paths.root
+
+
+def test_verify_staged_chapter_normalizes_header_and_reports_cjk_bad_lines(
+    books_root: Path,
+    metadata: BookMetadata,
+    catalog: ChapterCatalog,
+    style: TranslationStyle,
+) -> None:
+    from dich_truyen_agent.workspace import verify_staged_chapter
+
+    ws = _setup_crawl_approved_workspace(
+        books_root, metadata, catalog, style, raw_text="仙人指路"
+    )
+    paths = workspace_paths(books_root, metadata.book_slug)
+    run_staging = paths.root / "reports" / "runs" / "r1" / "staging"
+    run_staging.mkdir(parents=True, exist_ok=True)
+    staged_txt = run_staging / "chuong-0001-attempt-01-staged.txt"
+    staged_txt.write_text(
+        "Chương 1: Khởi đầu\n"
+        "Dòng 3 có chữ 仙.\n"
+        "Dòng 4 bình thường.\n"
+        "Dòng 5 có 炼 và 气.\n",
+        encoding="utf-8",
+    )
+
+    res = verify_staged_chapter(ws, 1, run_id="r1", attempt=1)
+
+    assert staged_txt.read_text(encoding="utf-8") == (
+        "# Chương 1: Khởi đầu\n"
+        "\n"
+        "Dòng 3 có chữ 仙.\n"
+        "Dòng 4 bình thường.\n"
+        "Dòng 5 có 炼 và 气.\n"
+    )
+    assert res.status is OperationStatus.ERROR
+    assert res.data["ok"] is False
+    assert res.data["error_kind"] == "cjk_residue"
+    assert res.data["cjk_char_count"] == 3
+    assert res.data["length_ratio_ok"] is True
+    assert res.data["bad_lines"] == [
+        {"line": 3, "text": "Dòng 3 có chữ 仙.", "chars": ["仙"]},
+        {"line": 5, "text": "Dòng 5 có 炼 và 气.", "chars": ["炼", "气"]},
+    ]
+
+
+def test_verify_staged_chapter_prioritizes_length_ratio_over_small_cjk_residue(
+    books_root: Path,
+    metadata: BookMetadata,
+    catalog: ChapterCatalog,
+    style: TranslationStyle,
+) -> None:
+    from dich_truyen_agent.workspace import verify_staged_chapter
+
+    ws = _setup_crawl_approved_workspace(
+        books_root,
+        metadata,
+        catalog,
+        style,
+        raw_text="仙人指路炼气入体" * 38,
+    )
+    paths = workspace_paths(books_root, metadata.book_slug)
+    run_staging = paths.root / "reports" / "runs" / "r1" / "staging"
+    run_staging.mkdir(parents=True, exist_ok=True)
+    staged_txt = run_staging / "chuong-0001-attempt-01-staged.txt"
+    staged_txt.write_text(
+        "# Chương 1: Khởi đầu\n\nBản dịch quá ngắn sót 仙 và 气.",
+        encoding="utf-8",
+    )
+
+    res = verify_staged_chapter(ws, 1, run_id="r1", attempt=1)
+
+    assert res.status is OperationStatus.ERROR
+    assert res.data["ok"] is False
+    assert res.data["error_kind"] == "length_ratio"
+    assert res.data["length_ratio_ok"] is False
+    assert res.data["cjk_char_count"] == 2
+    assert len(res.data["bad_lines"]) == 1
+
+
+def test_next_translation_work_item_skip_glossary_context(
+    books_root: Path,
+    metadata: BookMetadata,
+    catalog: ChapterCatalog,
+    style: TranslationStyle,
+) -> None:
+    from dich_truyen_agent.workspace import next_translation_work_item
+
+    ws = _setup_crawl_approved_workspace(
+        books_root, metadata, catalog, style, raw_text="仙人指路"
+    )
+    paths = workspace_paths(books_root, metadata.book_slug)
+
+    res = next_translation_work_item(
+        ws, run_id="r1", attempt=1, include_glossary_context=False
+    )
+
+    assert res.status is OperationStatus.OK
+    assert res.data["glossary_context_path"] is None
+    assert list(paths.staging.glob("*-glossary-context.yaml")) == []

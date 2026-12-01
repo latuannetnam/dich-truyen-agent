@@ -252,8 +252,8 @@ def test_promote_chapter_validation_and_success(test_workspace: Path) -> None:
     # Check outputs exist and are promoted
     promoted_file = paths.translations / "0001-chuong-0001.txt"
     assert promoted_file.is_file()
-    assert promoted_file.read_text(encoding="utf-8").startswith(
-        "Chương 1: Tiên Nhân Chỉ Lộ"
+    assert promoted_file.read_text(encoding="utf-8") == (
+        "# Chương 1: Tiên Nhân Chỉ Lộ\n\nHắn nhẹ nhàng bước lên…"
     )
 
     # State is updated
@@ -313,10 +313,11 @@ def test_promote_chapter_blocks_conflicting_glossary_proposal(
     state = load_yaml_model(paths.state, BookState)
     ch1_state = next(c for c in state.chapters if c.chapter_id == 1)
     assert ch1_state.translation.status is StageStatus.PENDING
-    conflict_report = load_yaml_model(paths.glossary_conflicts, GlossaryConflictReport)
-    assert len(conflict_report.conflicts) == 1
-    assert conflict_report.conflicts[0].term == "修炼"
-    assert conflict_report.conflicts[0].proposed_translation == "tu hành"
+    assert not paths.glossary_conflicts.exists()
+    assert result.data["error_kind"] == "glossary_proposal_conflict"
+    assert len(result.data["proposal_conflicts"]) == 1
+    assert result.data["proposal_conflicts"][0]["term"] == "修炼"
+    assert result.data["proposal_conflicts"][0]["proposed_translation"] == "tu hành"
 
 
 def test_promote_chapter_blocks_rejected_alias_in_staged_text(
@@ -554,8 +555,9 @@ def test_verify_staged_chapter_is_structural_only(test_workspace: Path) -> None:
     ("contents", "reason_fragment"),
     [
         ("", "missing or empty"),
-        ("Chương 1\n\nThiếu markdown header.", "must start with '# Chương 1'"),
-        ("# Chương 1\nBody without blank separator.", "line 2 must be blank"),
+        ("# Chương 2\n\nSai số chương.", "must start with '# Chương 1'"),
+        ("Chương 10\n\nSai số chương.", "must start with '# Chương 1'"),
+        ("# Chương 1", "line 2 must be blank"),
     ],
 )
 def test_verify_staged_chapter_rejects_missing_or_malformed_output(
@@ -974,3 +976,48 @@ def test_normalize_cjk_punctuation_apostrophes_spacing_dividers_and_idempotency(
         once = normalize_cjk_punctuation(sample)
         twice = normalize_cjk_punctuation(once)
         assert twice == once
+
+
+def test_normalize_staged_chapter_header_fixes_safe_variants() -> None:
+    from dich_truyen_agent.text_norm import normalize_staged_chapter_header
+
+    raw = "\ufeff\n\n#Chương 985: Tiêu đề\nNội dung đoạn một.\n"
+    assert (
+        normalize_staged_chapter_header(raw, 985)
+        == "# Chương 985: Tiêu đề\n\nNội dung đoạn một.\n"
+    )
+
+    assert (
+        normalize_staged_chapter_header("**Chương 985: Kiếm Khí**", 985)
+        == "# Chương 985: Kiếm Khí"
+    )
+    assert (
+        normalize_staged_chapter_header("__# Chương 985: Kiếm Khí__\nNội dung.", 985)
+        == "# Chương 985: Kiếm Khí\n\nNội dung."
+    )
+    assert (
+        normalize_staged_chapter_header("# **Chuong 985: Tieu de**\n\nBody.", 985)
+        == "# Chuong 985: Tieu de\n\nBody."
+    )
+
+
+def test_normalize_staged_chapter_header_leaves_mismatched_chapter_id_untouched() -> (
+    None
+):
+    from dich_truyen_agent.text_norm import normalize_staged_chapter_header
+
+    wrong_id = "# Chương 984: Sai\n\nNội dung.\n"
+    digit_prefix_collision = "Chương 9850: Sai\n\nNội dung.\n"
+    digit_prefix_no_blank = "# Chương 9850: Sai\nNội dung."
+    no_chapter_label = "Tiêu đề tự do\nNội dung."
+
+    assert normalize_staged_chapter_header(wrong_id, 985) == wrong_id
+    assert (
+        normalize_staged_chapter_header(digit_prefix_collision, 985)
+        == digit_prefix_collision
+    )
+    assert (
+        normalize_staged_chapter_header(digit_prefix_no_blank, 985)
+        == digit_prefix_no_blank
+    )
+    assert normalize_staged_chapter_header(no_chapter_label, 985) == no_chapter_label
