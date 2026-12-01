@@ -1,5 +1,9 @@
 from pathlib import Path
 import yaml
+
+from dich_truyen_agent.checkpoints import CheckpointType, check_orchestrator_gate
+from dich_truyen_agent.models import OperationStatus
+from dich_truyen_agent.storage import sha256_file
 from tools.clone_book_benchmark import clone_book_for_benchmark
 
 
@@ -96,3 +100,161 @@ def test_clone_book_for_benchmark(tmp_path: Path):
     assert target_state["chapters"][0]["translation"]["status"] == "pending"
     assert target_state["chapters"][0]["translation"]["canonical_path"] is None
     assert (target_dir / "checkpoints" / "crawl-approved.yaml").exists()
+
+
+def test_clone_book_range_slice_with_snapshot(tmp_path: Path):
+    source_dir = tmp_path / "source"
+    target_dir = tmp_path / "target"
+    source_dir.mkdir()
+    (source_dir / "raw").mkdir()
+    (source_dir / "translations").mkdir()
+    (source_dir / "reports").mkdir()
+    (source_dir / "checkpoints").mkdir()
+
+    source_book = {
+        "schema_version": 1,
+        "book_slug": "source-slug",
+        "source_url": "https://www.piaotia.com/html/8/8717/index.html",
+        "title": "剑来",
+        "author": "烽火",
+        "translated_title": "Kiếm Lai",
+        "translated_author": "Phong Hỏa",
+        "scope_managed": True,
+    }
+    with open(source_dir / "book.yaml", "w", encoding="utf-8") as f:
+        yaml.safe_dump(source_book, f, allow_unicode=True, sort_keys=False)
+
+    (source_dir / "reports" / "source-scope.yaml").write_text(
+        "schema_version: 1\n", encoding="utf-8"
+    )
+
+    chapters = []
+    state_chapters = []
+    for cid in range(1, 6):
+        fname = f"{cid:04d}-chuong-{cid}.txt"
+        raw_path = source_dir / "raw" / fname
+        trans_path = source_dir / "translations" / fname
+        raw_path.write_text(f"第{cid}章\n" + ("内容" * 200), encoding="utf-8")
+        trans_path.write_text(
+            f"# Chương {cid}: Tiêu đề\n\n" + ("Nội dung dịch. " * 40),
+            encoding="utf-8",
+        )
+        chapters.append(
+            {
+                "chapter_id": cid,
+                "slug": f"chuong-{cid}",
+                "source_url": f"https://www.piaotia.com/html/8/8717/{1000 + cid}.html",
+                "original_title": f"第{cid}章",
+                "raw_filename": fname,
+                "translation_filename": fname,
+            }
+        )
+        state_chapters.append(
+            {
+                "chapter_id": cid,
+                "raw": {
+                    "status": "completed",
+                    "canonical_path": f"raw/{fname}",
+                    "sha256": sha256_file(raw_path),
+                    "updated_at": "2026-12-01T00:00:00Z",
+                    "error": None,
+                },
+                "translation": {
+                    "status": "completed",
+                    "canonical_path": f"translations/{fname}",
+                    "sha256": sha256_file(trans_path),
+                    "updated_at": "2026-12-01T00:00:00Z",
+                    "error": None,
+                },
+            }
+        )
+
+    with open(source_dir / "chapters.yaml", "w", encoding="utf-8") as f:
+        yaml.safe_dump(
+            {"schema_version": 1, "chapters": chapters}, f, allow_unicode=True
+        )
+    with open(source_dir / "state.yaml", "w", encoding="utf-8") as f:
+        yaml.safe_dump(
+            {"schema_version": 1, "chapters": state_chapters}, f, allow_unicode=True
+        )
+
+    snapshot_glossary = {
+        "schema_version": 1,
+        "terms": {
+            "陈平安": {
+                "translation": "Trần Bình An",
+                "category": "character",
+                "source": "chapter_1_proposal",
+                "is_canonical": False,
+            },
+            "齐静春": {
+                "translation": "Tề Tĩnh Xuân",
+                "category": "character",
+                "source": "chapter_3_proposal",
+                "is_canonical": False,
+            },
+            "剑气长城": {
+                "translation": "Kiếm Khí Trường Thành",
+                "category": "location",
+                "source": "chapter_4_proposal",
+                "is_canonical": False,
+            },
+        },
+    }
+    with open(source_dir / "glossary.yaml", "w", encoding="utf-8") as f:
+        yaml.safe_dump(snapshot_glossary, f, allow_unicode=True, sort_keys=False)
+
+    clone_book_for_benchmark(
+        source_dir,
+        target_dir,
+        "slice-test",
+        reset_glossary=False,
+        start_chapter=3,
+        end_chapter=4,
+        glossary_snapshot=source_dir / "glossary.yaml",
+    )
+
+    with open(target_dir / "chapters.yaml", encoding="utf-8") as f:
+        target_chapters = yaml.safe_load(f)
+    assert [c["chapter_id"] for c in target_chapters["chapters"]] == [1, 2, 3, 4]
+
+    with open(target_dir / "state.yaml", encoding="utf-8") as f:
+        target_state = yaml.safe_load(f)
+    assert [c["chapter_id"] for c in target_state["chapters"]] == [1, 2, 3, 4]
+
+    for ch in target_state["chapters"]:
+        cid = ch["chapter_id"]
+        fname = f"{cid:04d}-chuong-{cid}.txt"
+        assert (target_dir / "raw" / fname).is_file()
+        if cid < 3:
+            assert ch["translation"]["status"] == "completed"
+            assert ch["translation"]["canonical_path"] == f"translations/{fname}"
+            copied_trans = target_dir / "translations" / fname
+            assert copied_trans.is_file()
+            assert ch["translation"]["sha256"] == sha256_file(copied_trans)
+        else:
+            assert ch["translation"]["status"] == "pending"
+            assert ch["translation"]["canonical_path"] is None
+            assert ch["translation"]["sha256"] is None
+            assert not (target_dir / "translations" / fname).exists()
+
+    assert not (target_dir / "raw" / "0005-chuong-5.txt").exists()
+    assert not (target_dir / "translations" / "0005-chuong-5.txt").exists()
+
+    with open(target_dir / "glossary.yaml", encoding="utf-8") as f:
+        target_glossary = yaml.safe_load(f)
+    assert list(target_glossary["terms"].keys()) == ["陈平安"]
+
+    with open(target_dir / "book.yaml", encoding="utf-8") as f:
+        target_book = yaml.safe_load(f)
+    assert target_book["book_slug"] == "slice-test"
+    assert target_book["scope_managed"] is False
+    assert not (target_dir / "reports" / "source-scope.yaml").exists()
+
+    with open(target_dir / "reports" / "crawl.yaml", encoding="utf-8") as f:
+        crawl_report = yaml.safe_load(f)
+    assert crawl_report["discovered_count"] == 4
+    assert crawl_report["completed_count"] == 4
+
+    gate = check_orchestrator_gate(target_dir, CheckpointType.CRAWL_APPROVED)
+    assert gate.status == OperationStatus.OK

@@ -2,8 +2,78 @@ from __future__ import annotations
 
 import argparse
 from pathlib import Path
+import re
 import shutil
+import sys
 import yaml
+
+_SRC_DIR = Path(__file__).resolve().parents[1] / "src"
+if str(_SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(_SRC_DIR))
+
+from dich_truyen_agent.checkpoints import approve_full_crawl  # noqa: E402
+from dich_truyen_agent.crawl_profiles import load_active_crawl_profile  # noqa: E402
+from dich_truyen_agent.crawl_reports import build_crawl_report  # noqa: E402
+from dich_truyen_agent.models import (  # noqa: E402
+    CrawlChapterProfile,
+    CrawlIndexProfile,
+    CrawlProfile,
+    CrawlSettings,
+    OperationStatus,
+)
+from dich_truyen_agent.paths import find_project_root  # noqa: E402
+from dich_truyen_agent.storage import sha256_file  # noqa: E402
+
+_PROPOSAL_SOURCE_RE = re.compile(r"^chapter_(\d+)_proposal$")
+
+
+def _pending_translation_record() -> dict[str, object]:
+    return {
+        "status": "pending",
+        "canonical_path": None,
+        "sha256": None,
+        "updated_at": None,
+        "error": None,
+    }
+
+
+def _filter_glossary_for_start_chapter(
+    glossary_data: dict,
+    start_chapter: int,
+) -> dict:
+    terms = glossary_data.get("terms")
+    if start_chapter <= 1 or not isinstance(terms, dict):
+        return glossary_data
+
+    filtered_terms: dict = {}
+    for term_key, term_val in terms.items():
+        if isinstance(term_val, dict):
+            source_val = str(term_val.get("source") or "")
+            match = _PROPOSAL_SOURCE_RE.fullmatch(source_val.strip())
+            if match and int(match.group(1)) >= start_chapter:
+                continue
+        filtered_terms[term_key] = term_val
+
+    return {
+        "schema_version": glossary_data.get("schema_version", 1),
+        "terms": filtered_terms,
+    }
+
+
+def _resolve_crawl_profile(target_dir: Path, source_url: str) -> CrawlProfile:
+    if source_url:
+        try:
+            project_root = find_project_root(target_dir)
+            return load_active_crawl_profile(
+                project_root, target_dir, source_url
+            ).profile
+        except Exception:
+            pass
+    return CrawlProfile(
+        domain="example.com",
+        index=CrawlIndexProfile(chapter_link_selector="a"),
+        chapter=CrawlChapterProfile(title_selector="h1", content_selector="#content"),
+    )
 
 
 def clone_book_for_benchmark(
@@ -11,76 +81,130 @@ def clone_book_for_benchmark(
     target_dir: Path,
     new_slug: str,
     reset_glossary: bool = True,
+    *,
+    start_chapter: int = 1,
+    end_chapter: int | None = None,
+    glossary_snapshot: Path | None = None,
 ) -> None:
     """Clone an existing novel workspace into a new target workspace for benchmarking."""
+    if start_chapter < 1:
+        raise ValueError(f"start_chapter must be >= 1, got {start_chapter}")
+    if end_chapter is not None and end_chapter < start_chapter:
+        raise ValueError(
+            f"end_chapter ({end_chapter}) must be >= start_chapter ({start_chapter})"
+        )
+
     source_dir = Path(source_dir).resolve()
     target_dir = Path(target_dir).resolve()
+    is_sliced = start_chapter > 1 or end_chapter is not None
 
     if target_dir.exists():
         shutil.rmtree(target_dir)
     target_dir.mkdir(parents=True, exist_ok=True)
 
-    # 1. Copy raw chapters
-    if (source_dir / "raw").exists():
-        shutil.copytree(source_dir / "raw", target_dir / "raw")
+    # Load chapters.yaml if present to support slicing
+    src_chapters_path = source_dir / "chapters.yaml"
+    chapters_data: dict | None = None
+    if src_chapters_path.exists():
+        with open(src_chapters_path, encoding="utf-8") as f:
+            chapters_data = yaml.safe_load(f) or {}
 
-    # 2. Empty translations directory
+    # 1. Copy raw chapters & write sliced chapters.yaml if applicable
+    if not is_sliced:
+        if (source_dir / "raw").exists():
+            shutil.copytree(source_dir / "raw", target_dir / "raw")
+        if src_chapters_path.exists():
+            shutil.copy2(src_chapters_path, target_dir / "chapters.yaml")
+    else:
+        (target_dir / "raw").mkdir(parents=True, exist_ok=True)
+        if chapters_data is not None:
+            all_chapters = chapters_data.get("chapters", [])
+            sliced_chapters = [
+                ch
+                for ch in all_chapters
+                if 1 <= int(ch["chapter_id"])
+                and (end_chapter is None or int(ch["chapter_id"]) <= end_chapter)
+            ]
+            chapters_data["chapters"] = sliced_chapters
+            with open(target_dir / "chapters.yaml", "w", encoding="utf-8") as f:
+                yaml.safe_dump(chapters_data, f, allow_unicode=True, sort_keys=False)
+
+            for ch in sliced_chapters:
+                raw_fname = ch.get("raw_filename")
+                if raw_fname:
+                    src_raw = source_dir / "raw" / raw_fname
+                    if src_raw.is_file():
+                        shutil.copy2(src_raw, target_dir / "raw" / raw_fname)
+
+    # 2. Prepare translations directory
     (target_dir / "translations").mkdir(parents=True, exist_ok=True)
 
     # 3. Copy metadata and config files
-    for fname in ["chapters.yaml", "style.yaml", "crawl-profile.yaml"]:
+    for fname in ["style.yaml", "crawl-profile.yaml"]:
         src_file = source_dir / fname
         if src_file.exists():
             shutil.copy2(src_file, target_dir / fname)
 
-    # 4. Copy reports (crawl reports for gate passing)
+    # 4. Copy reports (or skip stale scope/crawl reports when sliced)
     if (source_dir / "reports").exists():
         target_reports = target_dir / "reports"
         target_reports.mkdir(parents=True, exist_ok=True)
-        for rname in ["crawl.yaml", "source-scope.yaml", "catalog_intro.txt"]:
+        report_names = (
+            ["catalog_intro.txt"]
+            if is_sliced
+            else ["crawl.yaml", "source-scope.yaml", "catalog_intro.txt"]
+        )
+        for rname in report_names:
             src_rep = source_dir / "reports" / rname
             if src_rep.exists():
                 shutil.copy2(src_rep, target_reports / rname)
 
-    # 4b. Copy crawl-approved checkpoint
-    src_crawl_approved = source_dir / "checkpoints" / "crawl-approved.yaml"
-    if src_crawl_approved.exists():
-        (target_dir / "checkpoints").mkdir(parents=True, exist_ok=True)
-        shutil.copy2(
-            src_crawl_approved, target_dir / "checkpoints" / "crawl-approved.yaml"
-        )
+    # 4b. Copy crawl-approved checkpoint when unsliced (sliced rebuilds fresh approval)
+    if not is_sliced:
+        src_crawl_approved = source_dir / "checkpoints" / "crawl-approved.yaml"
+        if src_crawl_approved.exists():
+            (target_dir / "checkpoints").mkdir(parents=True, exist_ok=True)
+            shutil.copy2(
+                src_crawl_approved, target_dir / "checkpoints" / "crawl-approved.yaml"
+            )
 
     # 5. Process book.yaml
+    source_url = ""
     src_book_path = source_dir / "book.yaml"
     if src_book_path.exists():
         with open(src_book_path, encoding="utf-8") as f:
             book_data = yaml.safe_load(f) or {}
         book_data["book_slug"] = new_slug
+        if is_sliced:
+            book_data["scope_managed"] = False
+        source_url = str(book_data.get("source_url") or "")
         with open(target_dir / "book.yaml", "w", encoding="utf-8") as f:
             yaml.safe_dump(book_data, f, allow_unicode=True, sort_keys=False)
 
-    # 6. Process glossary.yaml
-    src_glossary_path = source_dir / "glossary.yaml"
-    glossary_schema = 1
-    if src_glossary_path.exists():
-        with open(src_glossary_path, encoding="utf-8") as f:
-            g_data = yaml.safe_load(f) or {}
-            glossary_schema = g_data.get("schema_version", 1)
+    # 6. Process glossary.yaml (supports snapshot & start_chapter filtering)
+    glossary_src = (
+        Path(glossary_snapshot).resolve()
+        if glossary_snapshot is not None
+        else source_dir / "glossary.yaml"
+    )
+    if not glossary_src.exists():
+        if glossary_snapshot is not None:
+            raise FileNotFoundError(f"glossary snapshot not found: {glossary_src}")
+        g_data: dict = {"schema_version": 1, "terms": {}}
+    else:
+        with open(glossary_src, encoding="utf-8") as f:
+            g_data = yaml.safe_load(f) or {"schema_version": 1, "terms": {}}
+
+    glossary_schema = g_data.get("schema_version", 1)
+    if reset_glossary:
+        out_glossary = {"schema_version": glossary_schema, "terms": {}}
+    else:
+        out_glossary = _filter_glossary_for_start_chapter(g_data, start_chapter)
 
     with open(target_dir / "glossary.yaml", "w", encoding="utf-8") as f:
-        yaml.safe_dump(
-            {"schema_version": glossary_schema, "terms": {}}
-            if reset_glossary
-            else (
-                yaml.safe_load(open(src_glossary_path, encoding="utf-8"))
-                or {"schema_version": 1, "terms": {}}
-            ),
-            f,
-            allow_unicode=True,
-            sort_keys=False,
-        )
+        yaml.safe_dump(out_glossary, f, allow_unicode=True, sort_keys=False)
 
-    # 7. Process state.yaml (keep raw completed, reset translation to not_started)
+    # 7. Process state.yaml (keep raw completed; preserve completed 1..start_chapter-1 translations when sliced)
     src_state_path = source_dir / "state.yaml"
     if src_state_path.exists():
         with open(src_state_path, encoding="utf-8") as f:
@@ -88,22 +212,66 @@ def clone_book_for_benchmark(
 
         new_chapters = []
         for ch in state_data.get("chapters", []):
-            new_ch = {
-                "chapter_id": ch.get("chapter_id"),
-                "raw": ch.get("raw"),
-                "translation": {
-                    "status": "pending",
-                    "canonical_path": None,
-                    "sha256": None,
-                    "updated_at": None,
-                    "error": None,
-                },
-            }
-            new_chapters.append(new_ch)
+            cid = ch.get("chapter_id")
+            if is_sliced and cid is not None:
+                cid_int = int(cid)
+                if end_chapter is not None and cid_int > end_chapter:
+                    continue
+                if chapters_data is None:
+                    raw_rel = (ch.get("raw") or {}).get("canonical_path")
+                    if raw_rel:
+                        src_raw = (source_dir / raw_rel).resolve()
+                        if src_raw.is_file():
+                            dst_raw = target_dir / raw_rel
+                            dst_raw.parent.mkdir(parents=True, exist_ok=True)
+                            shutil.copy2(src_raw, dst_raw)
+
+            translation_record = _pending_translation_record()
+            if is_sliced and cid is not None and int(cid) < start_chapter:
+                src_trans_state = dict(ch.get("translation") or {})
+                rel_trans = src_trans_state.get("canonical_path")
+                if src_trans_state.get("status") != "completed" or not rel_trans:
+                    raise ValueError(
+                        f"predecessor chapter {cid} translation must be completed for start_chapter={start_chapter}"
+                    )
+                src_trans = (source_dir / rel_trans).resolve()
+                if not src_trans.is_file():
+                    raise FileNotFoundError(
+                        f"predecessor chapter {cid} translation file missing: {src_trans}"
+                    )
+                dst_trans = target_dir / rel_trans
+                dst_trans.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src_trans, dst_trans)
+                actual_sha = sha256_file(dst_trans)
+                expected_sha = src_trans_state.get("sha256")
+                if expected_sha and expected_sha != actual_sha:
+                    raise ValueError(
+                        f"predecessor chapter {cid} translation SHA256 mismatch"
+                    )
+                src_trans_state["sha256"] = actual_sha
+                translation_record = src_trans_state
+
+            new_chapters.append(
+                {
+                    "chapter_id": cid,
+                    "raw": ch.get("raw"),
+                    "translation": translation_record,
+                }
+            )
 
         state_data["chapters"] = new_chapters
         with open(target_dir / "state.yaml", "w", encoding="utf-8") as f:
             yaml.safe_dump(state_data, f, allow_unicode=True, sort_keys=False)
+
+    # 8. Rebuild crawl report and fresh crawl-approved checkpoint when sliced
+    if is_sliced:
+        profile = _resolve_crawl_profile(target_dir, source_url)
+        report = build_crawl_report(target_dir, profile, CrawlSettings(max_chapters=0))
+        result = approve_full_crawl(target_dir, report=report)
+        if result.status != OperationStatus.OK:
+            raise RuntimeError(
+                f"failed to approve crawl for sliced benchmark clone: {result.reason}"
+            )
 
 
 def main() -> None:
@@ -118,6 +286,24 @@ def main() -> None:
     parser.add_argument(
         "--keep-glossary", action="store_true", help="Keep glossary terms"
     )
+    parser.add_argument(
+        "--start-chapter",
+        type=int,
+        default=1,
+        help="First chapter to reset for translation (preserves 1..N-1)",
+    )
+    parser.add_argument(
+        "--end-chapter",
+        type=int,
+        default=None,
+        help="Last chapter to include in sliced workspace",
+    )
+    parser.add_argument(
+        "--glossary-snapshot",
+        type=str,
+        default=None,
+        help="Path to glossary snapshot YAML to load instead of source glossary.yaml",
+    )
     args = parser.parse_args()
 
     clone_book_for_benchmark(
@@ -125,6 +311,11 @@ def main() -> None:
         target_dir=Path(args.target),
         new_slug=args.slug,
         reset_glossary=not args.keep_glossary,
+        start_chapter=args.start_chapter,
+        end_chapter=args.end_chapter,
+        glossary_snapshot=(
+            Path(args.glossary_snapshot) if args.glossary_snapshot else None
+        ),
     )
     print(f"Successfully cloned {args.source} -> {args.target} with slug '{args.slug}'")
 
