@@ -1,9 +1,14 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 import logging
 import os
 from pathlib import Path
+import re
+import threading
+from typing import Any, TypeVar
 
+from pydantic import BaseModel
 import yaml
 
 from dich_truyen_agent.models import (
@@ -19,11 +24,75 @@ from dich_truyen_agent.models import (
 from dich_truyen_agent.paths import temp_sibling_path, workspace_paths
 from dich_truyen_agent.storage import (
     _replace_with_retry,
+    atomic_write_text,
     atomic_write_yaml,
     load_yaml_model,
 )
 
 logger = logging.getLogger(__name__)
+
+ModelT = TypeVar("ModelT", bound=BaseModel)
+
+_CACHE_LOCK = threading.Lock()
+_GLOSSARY_CACHE: dict[Path, tuple[tuple[int, int], BookGlossary]] = {}
+_CONFLICT_CACHE: dict[Path, tuple[tuple[int, int], GlossaryConflictReport]] = {}
+
+
+def clear_glossary_caches() -> None:
+    """Clear in-memory stat-keyed glossary and conflict caches."""
+    with _CACHE_LOCK:
+        _GLOSSARY_CACHE.clear()
+        _CONFLICT_CACHE.clear()
+
+
+def _load_cached_yaml_model(
+    path: Path,
+    model_type: type[ModelT],
+    cache: dict[Path, tuple[tuple[int, int], Any]],
+    default_factory: Callable[[], ModelT],
+    *,
+    copy: bool = False,
+) -> ModelT:
+    resolved = path.resolve()
+    if not path.is_file():
+        with _CACHE_LOCK:
+            cache.pop(resolved, None)
+        return default_factory()
+    try:
+        st = resolved.stat()
+    except FileNotFoundError:
+        with _CACHE_LOCK:
+            cache.pop(resolved, None)
+        return default_factory()
+
+    stat_key = (st.st_mtime_ns, st.st_size)
+    with _CACHE_LOCK:
+        cached = cache.get(resolved)
+        if cached is not None and cached[0] == stat_key:
+            model = cached[1]
+        else:
+            model = load_yaml_model(path, model_type)
+            cache[resolved] = (stat_key, model)
+    return model.model_copy(deep=True) if copy else model
+
+
+def _update_cached_yaml_model(
+    path: Path,
+    model: Any,
+    cache: dict[Path, tuple[tuple[int, int], Any]],
+) -> None:
+    resolved = path.resolve()
+    try:
+        st = resolved.stat()
+    except OSError:
+        with _CACHE_LOCK:
+            cache.pop(resolved, None)
+        return
+    with _CACHE_LOCK:
+        cache[resolved] = (
+            (st.st_mtime_ns, st.st_size),
+            model.model_copy(deep=True),
+        )
 
 
 def normalize_glossary_translation(value: str) -> str:
@@ -44,16 +113,24 @@ def _backfill_glossary_metadata(
         existing.dialogue_pronouns = proposed.dialogue_pronouns
 
 
-def _load_glossary(paths) -> BookGlossary:
-    if paths.glossary.is_file():
-        return load_yaml_model(paths.glossary, BookGlossary)
-    return BookGlossary(terms={})
+def _load_glossary(paths, *, copy: bool = False) -> BookGlossary:
+    return _load_cached_yaml_model(
+        paths.glossary,
+        BookGlossary,
+        _GLOSSARY_CACHE,
+        lambda: BookGlossary(terms={}),
+        copy=copy,
+    )
 
 
-def _load_conflict_report(paths) -> GlossaryConflictReport:
-    if paths.glossary_conflicts.is_file():
-        return load_yaml_model(paths.glossary_conflicts, GlossaryConflictReport)
-    return GlossaryConflictReport(conflicts=[])
+def _load_conflict_report(paths, *, copy: bool = False) -> GlossaryConflictReport:
+    return _load_cached_yaml_model(
+        paths.glossary_conflicts,
+        GlossaryConflictReport,
+        _CONFLICT_CACHE,
+        lambda: GlossaryConflictReport(conflicts=[]),
+        copy=copy,
+    )
 
 
 def _dedupe_preserving_order(values: list[str]) -> list[str]:
@@ -244,7 +321,7 @@ def write_session_glossary_context(
     window_raw_paths: list[Path],
     *,
     max_terms: int = MAX_SESSION_GLOSSARY_TERMS,
-    max_opening_terms: int = MAX_OPENING_CHAPTER_GLOSSARY_TERMS,
+    max_opening_terms: int = 0,
 ) -> tuple[Path, GlossaryBaselineSnapshot, int]:
     """Write tiered Turn-1 session glossary across upcoming chapters and return baseline snapshot."""
     paths = workspace_paths(workspace_root.parent, workspace_root.name)
@@ -358,7 +435,7 @@ def append_glossary_conflicts(
         return
 
     paths = workspace_paths(workspace_root.parent, workspace_root.name)
-    conflict_report = _load_conflict_report(paths)
+    conflict_report = _load_conflict_report(paths, copy=True)
     existing_keys = {
         (
             conflict.term,
@@ -383,15 +460,41 @@ def append_glossary_conflicts(
         existing_keys.add(key)
 
     atomic_write_yaml(paths.glossary_conflicts, conflict_report)
+    _update_cached_yaml_model(
+        paths.glossary_conflicts, conflict_report, _CONFLICT_CACHE
+    )
+
+
+def _find_phrase_lines(staged_text: str, phrase: str) -> list[dict[str, Any]]:
+    """Find 1-based line matches for phrase via exact substring or regex fallback."""
+    if not phrase:
+        return []
+    lines = staged_text.splitlines()
+    exact_matches = [
+        {"line": idx, "text": line}
+        for idx, line in enumerate(lines, start=1)
+        if phrase in line
+    ]
+    if exact_matches:
+        return exact_matches
+    pattern = re.compile(rf"(?<!\w){re.escape(phrase)}(?!\w)", re.IGNORECASE)
+    return [
+        {"line": idx, "text": line}
+        for idx, line in enumerate(lines, start=1)
+        if pattern.search(line)
+    ]
 
 
 def find_proposal_conflicts(
     workspace_root: Path,
     chapter_id: int,
     proposals: dict[str, GlossaryTerm],
+    *,
+    glossary: BookGlossary | None = None,
 ) -> list[GlossaryConflict]:
-    paths = workspace_paths(workspace_root.parent, workspace_root.name)
-    glossary = _load_glossary(paths)
+    if glossary is None:
+        paths = workspace_paths(workspace_root.parent, workspace_root.name)
+        glossary = _load_glossary(paths)
     conflicts = []
     for term, proposed_term in proposals.items():
         existing_term = glossary.terms.get(term)
@@ -438,50 +541,206 @@ def validate_staged_glossary_consistency(
     proposals: dict[str, GlossaryTerm],
     staged_text: str,
     raw_path: Path,
+    *,
+    glossary: BookGlossary | None = None,
+    conflict_report: GlossaryConflictReport | None = None,
+    rejected_aliases: dict[str, list[str]] | None = None,
 ) -> OperationResult:
     paths = workspace_paths(workspace_root.parent, workspace_root.name)
-    proposal_conflicts = find_proposal_conflicts(workspace_root, chapter_id, proposals)
-    if proposal_conflicts:
-        append_glossary_conflicts(workspace_root, proposal_conflicts)
-        first = proposal_conflicts[0]
-        return OperationResult(
-            status=OperationStatus.BLOCKED,
-            reason=(
-                "glossary consistency blocked: proposal for "
-                f"'{first.term}' uses '{first.proposed_translation}', but glossary "
-                f"requires '{first.existing_translation}'"
-            ),
-            report_paths=[str(paths.glossary_conflicts)],
-        )
+    has_overrides = (
+        glossary is not None
+        or conflict_report is not None
+        or rejected_aliases is not None
+    )
+    if glossary is None:
+        glossary = _load_glossary(paths)
+
+    proposal_conflicts = find_proposal_conflicts(
+        workspace_root,
+        chapter_id,
+        proposals,
+        glossary=glossary,
+    )
 
     context_path = glossary_context_path(workspace_root, chapter_id)
-    if context_path.is_file():
+    if context_path.is_file() and not has_overrides:
         context = load_yaml_model(context_path, GlossaryContext)
     else:
         context = build_chapter_glossary_context(
             workspace_root,
             chapter_id,
             raw_path.read_text(encoding="utf-8"),
+            glossary=glossary,
+            conflict_report=conflict_report,
+            rejected_aliases=rejected_aliases,
         )
-        atomic_write_yaml(context_path, context)
 
     alias_usages = find_rejected_alias_usages(context, staged_text)
-    if alias_usages:
-        first = alias_usages[0]
+    if not proposal_conflicts and not alias_usages:
         return OperationResult(
-            status=OperationStatus.BLOCKED,
-            reason=(
-                "glossary consistency blocked: rejected glossary alias "
-                f"'{first['rejected_alias']}' used for '{first['term']}', expected "
-                f"'{first['expected_translation']}'"
-            ),
-            report_paths=[str(context_path)],
+            status=OperationStatus.OK,
+            reason="staged glossary consistency validated",
+        )
+
+    proposal_conflict_items = []
+    for conflict in proposal_conflicts:
+        matches = _find_phrase_lines(staged_text, conflict.proposed_translation)
+        proposal_conflict_items.append(
+            {
+                "term": conflict.term,
+                "existing_translation": conflict.existing_translation,
+                "existing_source": conflict.existing_source,
+                "proposed_translation": conflict.proposed_translation,
+                "lines": [match["line"] for match in matches],
+                "matches": matches,
+            }
+        )
+
+    rejected_alias_items = []
+    for usage in alias_usages:
+        matches = _find_phrase_lines(staged_text, usage["rejected_alias"])
+        rejected_alias_items.append(
+            {
+                "term": usage["term"],
+                "expected_translation": usage["expected_translation"],
+                "rejected_alias": usage["rejected_alias"],
+                "lines": [match["line"] for match in matches],
+                "matches": matches,
+            }
+        )
+
+    if proposal_conflicts and alias_usages:
+        error_kind = "glossary_and_alias"
+        first_c = proposal_conflicts[0]
+        first_a = alias_usages[0]
+        reason = (
+            "glossary consistency blocked: proposal for "
+            f"'{first_c.term}' uses '{first_c.proposed_translation}', but glossary "
+            f"requires '{first_c.existing_translation}'; also rejected glossary alias "
+            f"'{first_a['rejected_alias']}' used for '{first_a['term']}', expected "
+            f"'{first_a['expected_translation']}'"
+        )
+    elif proposal_conflicts:
+        error_kind = "glossary_proposal_conflict"
+        first_c = proposal_conflicts[0]
+        reason = (
+            "glossary consistency blocked: proposal for "
+            f"'{first_c.term}' uses '{first_c.proposed_translation}', but glossary "
+            f"requires '{first_c.existing_translation}'"
+        )
+    else:
+        error_kind = "rejected_alias"
+        first_a = alias_usages[0]
+        reason = (
+            "glossary consistency blocked: rejected glossary alias "
+            f"'{first_a['rejected_alias']}' used for '{first_a['term']}', expected "
+            f"'{first_a['expected_translation']}'"
         )
 
     return OperationResult(
-        status=OperationStatus.OK,
-        reason="staged glossary consistency validated",
+        status=OperationStatus.BLOCKED,
+        reason=reason,
+        report_paths=(
+            [str(context_path)] if (alias_usages and context_path.is_file()) else []
+        ),
+        data={
+            "error_kind": error_kind,
+            "proposal_conflicts": proposal_conflict_items,
+            "rejected_alias_usages": rejected_alias_items,
+        },
     )
+
+
+def _normalize_optional_str(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    cleaned = " ".join(value.split())
+    return cleaned or None
+
+
+def reconcile_staged_proposals_yaml(
+    staged_yaml_path: Path,
+    workspace_root: Path,
+) -> bool:
+    """Reconcile staged proposal YAML against canonical glossary terms."""
+    if not staged_yaml_path.is_file():
+        return False
+    try:
+        loaded = yaml.safe_load(staged_yaml_path.read_text(encoding="utf-8"))
+    except Exception:
+        return False
+
+    if loaded is None:
+        staged_yaml_path.unlink(missing_ok=True)
+        return True
+    if not isinstance(loaded, dict):
+        return False
+    if not loaded:
+        staged_yaml_path.unlink(missing_ok=True)
+        return True
+
+    paths = workspace_paths(workspace_root.parent, workspace_root.name)
+    glossary = _load_glossary(paths)
+
+    reconciled: dict[str, Any] = {}
+    for term, raw_entry in loaded.items():
+        existing = glossary.terms.get(term)
+        if existing is None:
+            reconciled[term] = raw_entry
+            continue
+        if not isinstance(raw_entry, dict):
+            continue
+
+        raw_note = raw_entry.get("note")
+        new_note = (
+            raw_note.strip()
+            if (not existing.note and isinstance(raw_note, str) and raw_note.strip())
+            else None
+        )
+        new_narrator = (
+            _normalize_optional_str(
+                raw_entry.get("narrator_pronoun") or raw_entry.get("pronoun")
+            )
+            if not existing.narrator_pronoun
+            else None
+        )
+        new_dialogue = (
+            _normalize_optional_str(
+                raw_entry.get("dialogue_pronouns") or raw_entry.get("address")
+            )
+            if not existing.dialogue_pronouns
+            else None
+        )
+
+        if not (new_note or new_narrator or new_dialogue):
+            continue
+
+        cleaned_entry: dict[str, Any] = {
+            "translation": existing.translation,
+            "category": existing.category,
+        }
+        if new_note:
+            cleaned_entry["note"] = new_note
+        if new_narrator:
+            cleaned_entry["narrator_pronoun"] = new_narrator
+        if new_dialogue:
+            cleaned_entry["dialogue_pronouns"] = new_dialogue
+        reconciled[term] = cleaned_entry
+
+    if reconciled == loaded:
+        return False
+
+    if not reconciled:
+        staged_yaml_path.unlink(missing_ok=True)
+        return True
+
+    serialized = yaml.safe_dump(
+        reconciled,
+        allow_unicode=True,
+        sort_keys=False,
+    )
+    atomic_write_text(staged_yaml_path, serialized)
+    return True
 
 
 def initialize_glossary_file(
@@ -506,6 +765,7 @@ def initialize_glossary_file(
 
         glossary = BookGlossary(terms=glossary_terms)
         atomic_write_yaml(paths.glossary, glossary)
+        _update_cached_yaml_model(paths.glossary, glossary, _GLOSSARY_CACHE)
 
         return OperationResult(
             status=OperationStatus.OK,
@@ -527,17 +787,8 @@ def prepare_glossary_merge(
 ) -> tuple[BookGlossary, GlossaryConflictReport | None]:
     """Compute the merged glossary and conflict report without writing files."""
     paths = workspace_paths(workspace_root.parent, workspace_root.name)
-    if paths.glossary.is_file():
-        glossary = load_yaml_model(paths.glossary, BookGlossary)
-    else:
-        glossary = BookGlossary(terms={})
-
-    if paths.glossary_conflicts.is_file():
-        conflict_report = load_yaml_model(
-            paths.glossary_conflicts, GlossaryConflictReport
-        )
-    else:
-        conflict_report = GlossaryConflictReport(conflicts=[])
+    glossary = _load_glossary(paths, copy=True)
+    conflict_report = _load_conflict_report(paths, copy=True)
 
     conflicts_changed = False
     for term, proposed_term in proposals.items():
@@ -580,10 +831,7 @@ def merge_glossary_proposals(
         paths = workspace_paths(workspace_root.parent, workspace_root.name)
 
         # 1. Load existing BookGlossary or initialize a new one
-        if paths.glossary.is_file():
-            glossary = load_yaml_model(paths.glossary, BookGlossary)
-        else:
-            glossary = BookGlossary(terms={})
+        glossary = _load_glossary(paths, copy=True)
 
         # 2. Automatically create snapshot backup prior to merge
         snapshot_filename = f"chapter-{chapter_id:04d}.yaml"
@@ -591,12 +839,7 @@ def merge_glossary_proposals(
         atomic_write_yaml(snapshot_path, glossary)
 
         # 3. Load or initialize GlossaryConflictReport
-        if paths.glossary_conflicts.is_file():
-            conflict_report = load_yaml_model(
-                paths.glossary_conflicts, GlossaryConflictReport
-            )
-        else:
-            conflict_report = GlossaryConflictReport(conflicts=[])
+        conflict_report = _load_conflict_report(paths, copy=True)
 
         # 4. Process proposals
         new_terms_count = 0
@@ -639,8 +882,12 @@ def merge_glossary_proposals(
 
         # 5. Write updated glossary and conflict report atomically
         atomic_write_yaml(paths.glossary, glossary)
+        _update_cached_yaml_model(paths.glossary, glossary, _GLOSSARY_CACHE)
         if conflict_report.conflicts:
             atomic_write_yaml(paths.glossary_conflicts, conflict_report)
+            _update_cached_yaml_model(
+                paths.glossary_conflicts, conflict_report, _CONFLICT_CACHE
+            )
 
         reason = f"Merged glossary proposals for chapter {chapter_id}: added {new_terms_count} terms, recorded {conflicts_count} conflicts."
 
@@ -669,7 +916,7 @@ def lock_glossary_term(workspace_root: Path, term: str) -> OperationResult:
                 reason="Glossary file does not exist. Initialize glossary first.",
             )
 
-        glossary = load_yaml_model(paths.glossary, BookGlossary)
+        glossary = _load_glossary(paths, copy=True)
         if term not in glossary.terms:
             return OperationResult(
                 status=OperationStatus.ERROR,
@@ -679,6 +926,7 @@ def lock_glossary_term(workspace_root: Path, term: str) -> OperationResult:
         glossary.terms[term].is_canonical = True
         glossary.terms[term].source = "manual"
         atomic_write_yaml(paths.glossary, glossary)
+        _update_cached_yaml_model(paths.glossary, glossary, _GLOSSARY_CACHE)
 
         return OperationResult(
             status=OperationStatus.OK,

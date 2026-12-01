@@ -805,7 +805,11 @@ def test_session_glossary_compacts_yaml_and_caps_giant_opening_chapter(
     r1.write_text(" ".join(parts), encoding="utf-8")
 
     sess_path, baseline, _ = write_session_glossary_context(
-        workspace, 786, [r1], max_terms=120
+        workspace,
+        786,
+        [r1],
+        max_terms=120,
+        max_opening_terms=MAX_OPENING_CHAPTER_GLOSSARY_TERMS,
     )
     sess_ctx = load_yaml_model(sess_path, GlossaryContext)
     assert len(sess_ctx.terms) == 160
@@ -832,3 +836,263 @@ def test_session_glossary_compacts_yaml_and_caps_giant_opening_chapter(
     uncapped_ctx = load_yaml_model(uncapped_path, GlossaryContext)
     assert len(uncapped_ctx.terms) == 220
     assert len(uncapped_baseline) == 220
+
+
+def test_write_session_glossary_context_keeps_all_active_chapter_terms(
+    tmp_path: Path,
+) -> None:
+    from dich_truyen_agent.glossary import (
+        initialize_glossary_file,
+        write_session_glossary_context,
+    )
+    from dich_truyen_agent.models import GlossaryContext
+    from dich_truyen_agent.storage import load_yaml_model
+
+    workspace = tmp_path / "books" / "uncapped-default-book"
+    paths = workspace_paths(workspace.parent, workspace.name)
+    paths.raw.mkdir(parents=True, exist_ok=True)
+    paths.staging.mkdir(parents=True, exist_ok=True)
+
+    init_terms: dict[str, dict] = {}
+    for i in range(220):
+        init_terms[f"现章词{i:03d}"] = {
+            "translation": f"Hiện Chương {i:03d}",
+            "category": "location",
+        }
+    for i in range(20):
+        init_terms[f"后章词{i:03d}"] = {
+            "translation": f"Hậu Chương {i:03d}",
+            "category": "character",
+        }
+    initialize_glossary_file(workspace, init_terms)
+
+    raw1 = paths.raw / "0001.txt"
+    raw2 = paths.raw / "0002.txt"
+    raw1.write_text(" ".join(f"现章词{i:03d}" for i in range(220)), encoding="utf-8")
+    raw2.write_text(" ".join(f"后章词{i:03d}" for i in range(20)), encoding="utf-8")
+
+    sess_path, baseline, _ = write_session_glossary_context(workspace, 1, [raw1, raw2])
+    sess_ctx = load_yaml_model(sess_path, GlossaryContext)
+
+    assert len(sess_ctx.terms) == 220
+    assert len(baseline) == 220
+    for i in range(220):
+        assert f"现章词{i:03d}" in sess_ctx.terms
+    for i in range(20):
+        assert f"后章词{i:03d}" not in sess_ctx.terms
+
+
+def test_validate_staged_glossary_side_effect_free_and_collects_all_lines(
+    tmp_path: Path,
+) -> None:
+    from dich_truyen_agent.glossary import (
+        initialize_glossary_file,
+        validate_staged_glossary_consistency,
+    )
+
+    workspace = tmp_path / "books" / "side-effect-free-book"
+    paths = workspace_paths(workspace.parent, workspace.name)
+    paths.raw.mkdir(parents=True, exist_ok=True)
+    paths.staging.mkdir(parents=True, exist_ok=True)
+    paths.reports.mkdir(parents=True, exist_ok=True)
+
+    initialize_glossary_file(
+        workspace,
+        {
+            "修炼": {"translation": "tu luyện", "category": "cultivation"},
+            "青云宗": {"translation": "Thanh Vân Tông", "category": "location"},
+            "仙人": {"translation": "Tiên Nhân", "category": "character"},
+        },
+    )
+
+    raw_path = paths.raw / "0001.txt"
+    raw_path.write_text("修炼 青云宗 仙人", encoding="utf-8")
+
+    staged_text = "\n".join(
+        [
+            "# Chương 1",
+            "Hắn bắt đầu tu hành ngay.",
+            "Tiên Ông bước tới.",
+            "Rồi đi về Thanh Vân Phái.",
+            "Lại gặp Tiên Ông lần nữa.",
+        ]
+    )
+    proposals = {
+        "修炼": GlossaryTerm(
+            translation="tu hành",
+            category="cultivation",
+            source="chapter_1_proposal",
+        ),
+        "青云宗": GlossaryTerm(
+            translation="Thanh Vân Phái",
+            category="location",
+            source="chapter_1_proposal",
+        ),
+    }
+
+    assert not paths.glossary_conflicts.exists()
+    res = validate_staged_glossary_consistency(
+        workspace,
+        1,
+        proposals,
+        staged_text,
+        raw_path,
+        rejected_aliases={"仙人": ["Tiên Ông"]},
+    )
+
+    assert res.status is OperationStatus.BLOCKED
+    assert not paths.glossary_conflicts.exists()
+    assert res.data["error_kind"] == "glossary_and_alias"
+    assert len(res.data["proposal_conflicts"]) == 2
+    by_term = {entry["term"]: entry for entry in res.data["proposal_conflicts"]}
+    assert by_term["修炼"]["lines"] == [2]
+    assert by_term["青云宗"]["lines"] == [4]
+    assert len(res.data["rejected_alias_usages"]) == 1
+    assert res.data["rejected_alias_usages"][0]["term"] == "仙人"
+    assert res.data["rejected_alias_usages"][0]["rejected_alias"] == "Tiên Ông"
+    assert res.data["rejected_alias_usages"][0]["lines"] == [3, 5]
+
+
+def test_reconcile_staged_proposals_yaml_preserves_backfills_and_drops_conflicts(
+    tmp_path: Path,
+) -> None:
+    import yaml
+
+    from dich_truyen_agent.glossary import (
+        initialize_glossary_file,
+        reconcile_staged_proposals_yaml,
+    )
+
+    workspace = tmp_path / "books" / "reconcile-book"
+    paths = workspace_paths(workspace.parent, workspace.name)
+    paths.staging.mkdir(parents=True, exist_ok=True)
+
+    initialize_glossary_file(
+        workspace,
+        {
+            "林枫": {
+                "translation": "Lâm Phong",
+                "category": "character",
+            },
+            "青云宗": {
+                "translation": "Thanh Vân Tông",
+                "category": "location",
+                "note": "Tông môn lớn",
+            },
+        },
+    )
+
+    staged_yaml = paths.staging / "chuong-0001-proposals.yaml"
+    staged_yaml.write_text(
+        yaml.safe_dump(
+            {
+                "林枫": {
+                    "translation": "Lâm Phong Khác",
+                    "category": "character",
+                    "narrator_pronoun": "hắn",
+                },
+                "青云宗": {
+                    "translation": "Thanh Vân Phái",
+                    "category": "location",
+                },
+                "苏颜": {
+                    "translation": "Tô Nhan",
+                    "category": "character",
+                },
+            },
+            allow_unicode=True,
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+
+    assert reconcile_staged_proposals_yaml(staged_yaml, workspace) is True
+    assert staged_yaml.is_file()
+    cleaned = yaml.safe_load(staged_yaml.read_text(encoding="utf-8"))
+    assert set(cleaned) == {"林枫", "苏颜"}
+    assert cleaned["林枫"]["translation"] == "Lâm Phong"
+    assert cleaned["林枫"]["narrator_pronoun"] == "hắn"
+    assert cleaned["苏颜"]["translation"] == "Tô Nhan"
+
+    only_conflicts_yaml = paths.staging / "chuong-0002-proposals.yaml"
+    only_conflicts_yaml.write_text(
+        yaml.safe_dump(
+            {
+                "青云宗": {
+                    "translation": "Thanh Vân Tông",
+                    "category": "location",
+                },
+            },
+            allow_unicode=True,
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    assert reconcile_staged_proposals_yaml(only_conflicts_yaml, workspace) is True
+    assert not only_conflicts_yaml.exists()
+
+
+def test_glossary_stat_cache_hits_and_invalidates_without_mutating_cached_model(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    import dich_truyen_agent.glossary as glossary_mod
+    from dich_truyen_agent.storage import atomic_write_yaml
+
+    workspace = tmp_path / "books" / "stat-cache-book"
+    paths = workspace_paths(workspace.parent, workspace.name)
+    paths.staging.mkdir(parents=True, exist_ok=True)
+    paths.glossary_snapshots.mkdir(parents=True, exist_ok=True)
+
+    glossary_mod.initialize_glossary_file(
+        workspace,
+        {"林枫": {"translation": "Lâm Phong", "category": "character"}},
+    )
+    glossary_mod.clear_glossary_caches()
+
+    parse_calls = 0
+    original_load = glossary_mod.load_yaml_model
+
+    def spied_load(path: Path, model_type):
+        nonlocal parse_calls
+        parse_calls += 1
+        return original_load(path, model_type)
+
+    monkeypatch.setattr(glossary_mod, "load_yaml_model", spied_load)
+
+    first = glossary_mod._load_glossary(paths)
+    second = glossary_mod._load_glossary(paths)
+    assert parse_calls == 1
+    assert first is second
+    assert set(second.terms) == {"林枫"}
+
+    prepared, _ = glossary_mod.prepare_glossary_merge(
+        workspace,
+        1,
+        {
+            "苏颜": GlossaryTerm(
+                translation="Tô Nhan",
+                category="character",
+                source="chapter_1_proposal",
+            )
+        },
+    )
+    assert "苏颜" in prepared.terms
+    assert parse_calls == 1
+    assert "苏颜" not in glossary_mod._load_glossary(paths).terms
+
+    updated = original_load(paths.glossary, BookGlossary)
+    updated.terms["青云宗"] = GlossaryTerm(
+        translation="Thanh Vân Tông",
+        category="location",
+        source="manual",
+    )
+    atomic_write_yaml(paths.glossary, updated)
+
+    reloaded = glossary_mod._load_glossary(paths)
+    assert "青云宗" in reloaded.terms
+    assert parse_calls == 2
+
+    glossary_mod.clear_glossary_caches()
+    glossary_mod._load_glossary(paths)
+    assert parse_calls == 3
