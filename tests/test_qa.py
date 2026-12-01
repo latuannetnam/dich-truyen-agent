@@ -992,3 +992,90 @@ def test_qa_curly_single_quotes_apostrophes_and_wrapped_raw_punctuation(
 
     ch4_msgs = [f.message for f in report.findings if f.chapter_id == 4]
     assert any("missing terminal punctuation" in m for m in ch4_msgs)
+
+
+def test_qa_preloads_glossary_once_across_chapters(
+    qa_workspace: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import dich_truyen_agent.glossary as glossary_mod
+
+    paths = workspace_paths(qa_workspace.parent, qa_workspace.name)
+    (paths.raw / "0001-c1.txt").write_text("第一章 测试内容。", encoding="utf-8")
+    (paths.raw / "0002-c2.txt").write_text("第二章 剑气长城风云。", encoding="utf-8")
+    (paths.translations / "0001-c1.txt").write_text(
+        "# Chương 1\n\nNội dung kiểm thử đầy đủ dài hơn để kiểm tra.",
+        encoding="utf-8",
+    )
+    (paths.translations / "0002-c2.txt").write_text(
+        "# Chương 2\n\nPhong vân nơi Trường Thành Kiếm Khí cuộn trào.",
+        encoding="utf-8",
+    )
+
+    book_state = BookState(
+        chapters=[
+            ChapterState(
+                chapter_id=1,
+                translation={
+                    "status": StageStatus.COMPLETED,
+                    "canonical_path": "translations/0001-c1.txt",
+                    "sha256": "d1",
+                },
+            ),
+            ChapterState(
+                chapter_id=2,
+                translation={
+                    "status": StageStatus.COMPLETED,
+                    "canonical_path": "translations/0002-c2.txt",
+                    "sha256": "d2",
+                },
+            ),
+        ]
+    )
+    atomic_write_yaml(paths.state, book_state)
+    atomic_write_yaml(
+        paths.glossary,
+        BookGlossary(
+            terms={
+                "剑气长城": GlossaryTerm(
+                    translation="Kiếm Khí Trường Thành",
+                    category="place",
+                    source="chapter_1_proposal",
+                )
+            }
+        ),
+    )
+    atomic_write_yaml(
+        paths.glossary_conflicts,
+        GlossaryConflictReport(
+            conflicts=[
+                GlossaryConflict(
+                    term="剑气长城",
+                    existing_translation="Kiếm Khí Trường Thành",
+                    existing_source="chapter_1_proposal",
+                    proposed_translation="Trường Thành Kiếm Khí",
+                    proposed_source="chapter_2_proposal",
+                    chapter_id=2,
+                )
+            ]
+        ),
+    )
+
+    load_calls = 0
+    original_load = glossary_mod._load_glossary
+
+    def counted_load(p):
+        nonlocal load_calls
+        load_calls += 1
+        return original_load(p)
+
+    monkeypatch.setattr(glossary_mod, "_load_glossary", counted_load)
+
+    report = run_qa_check(qa_workspace)
+    assert load_calls == 1
+    assert any(
+        f.finding_type == QAFindingType.GLOSSARY
+        and f.chapter_id == 2
+        and "Trường Thành Kiếm Khí" in f.message
+        for f in report.findings
+    )

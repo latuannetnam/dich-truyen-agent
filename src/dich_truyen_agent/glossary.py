@@ -148,15 +148,38 @@ def delta_glossary_context_path(workspace_root: Path, chapter_id: int) -> Path:
     return paths.staging / f"chuong-{chapter_id:04d}-delta-glossary-context.yaml"
 
 
-def build_chapter_glossary_context(
+def load_rejected_alias_glossary(
     workspace_root: Path,
-    chapter_id: int,
-    raw_text: str,
-) -> GlossaryContext:
+) -> tuple[BookGlossary, dict[str, list[str]]]:
+    """Load glossary and rejected aliases once for batch QA scanning across chapters."""
     paths = workspace_paths(workspace_root.parent, workspace_root.name)
     glossary = _load_glossary(paths)
     conflict_report = _load_conflict_report(paths)
     aliases = _rejected_aliases_by_term(glossary, conflict_report)
+    alias_glossary = BookGlossary(
+        terms={term: glossary.terms[term] for term in aliases if term in glossary.terms}
+    )
+    return alias_glossary, aliases
+
+
+def build_chapter_glossary_context(
+    workspace_root: Path,
+    chapter_id: int,
+    raw_text: str,
+    *,
+    glossary: BookGlossary | None = None,
+    conflict_report: GlossaryConflictReport | None = None,
+    rejected_aliases: dict[str, list[str]] | None = None,
+) -> GlossaryContext:
+    paths = workspace_paths(workspace_root.parent, workspace_root.name)
+    if glossary is None:
+        glossary = _load_glossary(paths)
+    if rejected_aliases is None:
+        if conflict_report is None:
+            conflict_report = _load_conflict_report(paths)
+        aliases = _rejected_aliases_by_term(glossary, conflict_report)
+    else:
+        aliases = rejected_aliases
 
     relevant_terms = {}
     for term, glossary_term in glossary.terms.items():

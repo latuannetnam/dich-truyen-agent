@@ -8,6 +8,7 @@ import re
 from dich_truyen_agent.glossary import (
     build_chapter_glossary_context,
     find_rejected_alias_usages,
+    load_rejected_alias_glossary,
 )
 from dich_truyen_agent.models import (
     BookState,
@@ -123,6 +124,14 @@ def run_qa_check(workspace_root: Path) -> QAReport:
                     message=f"Out-of-order gap: Chapter {mid} is missing from chapters catalog.",
                 )
             )
+
+    alias_glossary = None
+    preloaded_aliases: dict[str, list[str]] = {}
+    glossary_load_error: Exception | None = None
+    try:
+        alias_glossary, preloaded_aliases = load_rejected_alias_glossary(workspace_root)
+    except Exception as e:
+        glossary_load_error = e
 
     # 3. Chapter-by-chapter validation
     for entry in catalog.chapters:
@@ -344,31 +353,47 @@ def run_qa_check(workspace_root: Path) -> QAReport:
 
         # G. Rejected glossary alias checks
         if raw_text is not None:
-            try:
-                context = build_chapter_glossary_context(workspace_root, cid, raw_text)
-                for usage in find_rejected_alias_usages(context, vi_text):
-                    findings.append(
-                        QAFinding(
-                            chapter_id=cid,
-                            finding_type=QAFindingType.GLOSSARY,
-                            severity="error",
-                            message=(
-                                f"Rejected glossary alias '{usage['rejected_alias']}' "
-                                f"used for '{usage['term']}'. Expected "
-                                f"'{usage['expected_translation']}'."
-                            ),
-                            details=usage,
-                        )
-                    )
-            except Exception as e:
+            if glossary_load_error is not None:
                 findings.append(
                     QAFinding(
                         chapter_id=cid,
                         finding_type=QAFindingType.GLOSSARY,
                         severity="warning",
-                        message=f"Failed to build glossary context for alias check: {e}",
+                        message=f"Failed to build glossary context for alias check: {glossary_load_error}",
                     )
                 )
+            elif preloaded_aliases:
+                try:
+                    context = build_chapter_glossary_context(
+                        workspace_root,
+                        cid,
+                        raw_text,
+                        glossary=alias_glossary,
+                        rejected_aliases=preloaded_aliases,
+                    )
+                    for usage in find_rejected_alias_usages(context, vi_text):
+                        findings.append(
+                            QAFinding(
+                                chapter_id=cid,
+                                finding_type=QAFindingType.GLOSSARY,
+                                severity="error",
+                                message=(
+                                    f"Rejected glossary alias '{usage['rejected_alias']}' "
+                                    f"used for '{usage['term']}'. Expected "
+                                    f"'{usage['expected_translation']}'."
+                                ),
+                                details=usage,
+                            )
+                        )
+                except Exception as e:
+                    findings.append(
+                        QAFinding(
+                            chapter_id=cid,
+                            finding_type=QAFindingType.GLOSSARY,
+                            severity="warning",
+                            message=f"Failed to build glossary context for alias check: {e}",
+                        )
+                    )
 
         # G2. Style guardrail: modern pronouns inside archaic/xianxia prose
         if style is not None and style.tone == "archaic":
