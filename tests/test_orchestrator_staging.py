@@ -195,33 +195,45 @@ def test_verify_staged_chapter_structural_checks(
     assert res.status is OperationStatus.ERROR
     assert "empty" in res.reason.lower()
 
-    # 2. Invalid heading
+    # 2. Safe header variant (missing leading '#') auto-normalizes cleanly
     staged_txt.write_text("Chương 1 không có dấu thăng\n\nNội dung.", encoding="utf-8")
     res = verify_staged_chapter(
         workspace_with_crawl_gate.root, 1, run_id="run-x", attempt=1
     )
-    assert res.status is OperationStatus.ERROR
-    assert "line 1" in res.reason.lower()
+    assert res.status is OperationStatus.OK
+    assert res.data["first_line"] == "# Chương 1 không có dấu thăng"
 
-    # 3. Mismatched chapter id
+    # 3. Mismatched chapter id must still fail strictly (never auto-renumbered)
     staged_txt.write_text("# Chương 2 Tiêu Đề Sai\n\nNội dung.", encoding="utf-8")
     res = verify_staged_chapter(
         workspace_with_crawl_gate.root, 1, run_id="run-x", attempt=1
     )
     assert res.status is OperationStatus.ERROR
+    assert res.data["error_kind"] == "bad_header"
     assert "line 1" in res.reason.lower()
 
-    # 4. Missing blank line at line 2
+    # 4. Safe blank line 2 insertion auto-normalizes cleanly
     staged_txt.write_text(
         "# Chương 1 Tiêu Đề Đúng\nNội dung dính liền.", encoding="utf-8"
     )
     res = verify_staged_chapter(
         workspace_with_crawl_gate.root, 1, run_id="run-x", attempt=1
     )
+    assert res.status is OperationStatus.OK
+    assert staged_txt.read_text(encoding="utf-8") == (
+        "# Chương 1 Tiêu Đề Đúng\n\nNội dung dính liền."
+    )
+
+    # 5. Single-line header with no body still fails line 2 check
+    staged_txt.write_text("# Chương 1 Tiêu Đề Đúng", encoding="utf-8")
+    res = verify_staged_chapter(
+        workspace_with_crawl_gate.root, 1, run_id="run-x", attempt=1
+    )
     assert res.status is OperationStatus.ERROR
+    assert res.data["error_kind"] == "bad_header"
     assert "line 2 must be blank" in res.reason.lower()
 
-    # 5. Valid structure
+    # 6. Valid structure
     staged_txt.write_text(
         "# Chương 1 Tiên Nhân Chỉ Lộ\n\nNội dung chương 1 dịch chuẩn xác.\n",
         encoding="utf-8",

@@ -1369,7 +1369,7 @@ def test_translate_node_routes_promote_failed_attempt_3_to_global_with_uncapped_
     from dich_truyen_agent.storage import load_yaml_model
 
     fix = TranslationGraphFixture(tmp_path, chapter_count=1)
-    # 180 terms all appearing in Ch.1 (exceeds 160 opening cap so 地名179 is dropped on Attempt 1)
+    # 180 terms all appearing in Ch.1 (v2.10 keeps all 180 on Attempt 1 as well as retries)
     terms = {
         f"地名{i:03d}": {"translation": f"Địa Danh {i:03d}", "category": "location"}
         for i in range(180)
@@ -1388,6 +1388,20 @@ def test_translate_node_routes_promote_failed_attempt_3_to_global_with_uncapped_
             self, prompt: str, *, timeout_seconds: int = 1800
         ) -> HarnessRunResult:
             del timeout_seconds
+            if "[SURGICAL REPAIR" in prompt:
+                return HarnessRunResult(
+                    exit_code=0,
+                    started_at=now,
+                    ended_at=now,
+                    stdout_path=fix.wf.root / f"o_repair_{len(seen)}.ndjson",
+                    stderr_path=fix.wf.root / f"e_repair_{len(seen)}.log",
+                    data={
+                        "conversation_id": f"sess-{self.model}",
+                        "status": "SUCCESS",
+                        "response": '{"status": "error", "reason": "declined"}',
+                    },
+                )
+
             kv = {}
             for line in prompt.splitlines():
                 for key in (
@@ -1407,8 +1421,11 @@ def test_translate_node_routes_promote_failed_attempt_3_to_global_with_uncapped_
             staged_txt.parent.mkdir(parents=True, exist_ok=True)
             staged_yaml.parent.mkdir(parents=True, exist_ok=True)
 
-            if self.model == "gemini-4-hydrogen-medium":
-                # Attempt 1 did not see 地名179 -> uses & proposes wrong translation -> promote_failed
+            if self.model in (
+                "gemini-4-hydrogen-medium",
+                "gemini-4-neon-medium",
+            ):
+                # Attempts 1 & 2 propose & use wrong translation -> surgical patch declined -> promote_failed
                 staged_txt.write_text(
                     "# Chương 1: Tiêu đề 1\n\n"
                     + ("Đoạn văn nhắc tới Vùng Đất Xấu và Địa Danh 000. " * 60)
@@ -1419,15 +1436,6 @@ def test_translate_node_routes_promote_failed_attempt_3_to_global_with_uncapped_
                     '地名179:\n  translation: "Vùng Đất Xấu"\n  category: "location"\n',
                     encoding="utf-8",
                 )
-            elif self.model == "gemini-4-neon-medium":
-                # Attempt 2 slips rejected alias in text -> promote_failed again
-                staged_txt.write_text(
-                    "# Chương 1: Tiêu đề 1\n\n"
-                    + ("Đoạn văn vẫn lỡ viết Vùng Đất Xấu một lần. " * 60)
-                    + "\n",
-                    encoding="utf-8",
-                )
-                staged_yaml.write_text("{}\n", encoding="utf-8")
             else:
                 # Attempt 3 on global_model (gemini-4-neon-high) uses Địa Danh 179 cleanly
                 staged_txt.write_text(
@@ -1468,9 +1476,959 @@ def test_translate_node_routes_promote_failed_attempt_3_to_global_with_uncapped_
     outcome = gr.run()
 
     assert outcome.status == "completed", outcome.error_message
-    # Attempt 1 capped at 160; Attempt 2 & 3 uncapped (all 180 terms!); Attempt 3 uses global_model!
+    # Attempt 1, 2, & 3 all receive uncapped 180 terms; Attempt 3 routes to global_model after promote_failed!
     assert seen == [
-        (1, "gemini-4-hydrogen-medium", 160),
+        (1, "gemini-4-hydrogen-medium", 180),
         (1, "gemini-4-neon-medium", 180),
         (1, "gemini-4-neon-high", 180),
     ]
+    assert not (fix.wf.root / "reports" / "glossary-conflicts.yaml").exists()
+
+
+def _extract_prompt_kv(prompt: str) -> dict[str, str]:
+    kv: dict[str, str] = {}
+    for line in prompt.splitlines():
+        for key in (
+            "chapter_id:",
+            "glossary_context_path:",
+            "prev_tail_path:",
+            "staged_txt:",
+            "staged_yaml:",
+        ):
+            if line.startswith(key):
+                kv[key[:-1]] = line.split(":", 1)[1].strip()
+    return kv
+
+
+def test_translate_node_surgical_repairs_cjk_residue_and_keeps_warm_session(
+    tmp_path: Path,
+) -> None:
+    import json
+    from datetime import UTC, datetime
+    from dich_truyen_agent.orchestrator.runners.base import HarnessRunResult
+
+    fix = TranslationGraphFixture(tmp_path, chapter_count=2)
+    _rewrite_raw_and_reapprove_crawl(
+        fix,
+        ["仙人指路 " * 60, "炼气入体 " * 60],
+    )
+
+    now = datetime.now(UTC)
+    sessions_opened: list[Any] = []
+
+    class CjkSurgicalSession:
+        def __init__(self, model: str | None) -> None:
+            self.model = model
+            self.turns: list[str] = []
+            self.closed = False
+
+        def send_turn(
+            self, prompt: str, *, timeout_seconds: int = 1800
+        ) -> HarnessRunResult:
+            del timeout_seconds
+            self.turns.append(prompt)
+            turn_idx = len(self.turns)
+            if "[SURGICAL REPAIR — JSON PATCH ONLY]" in prompt:
+                assert "Dòng 3" in prompt
+                assert "仙" in prompt
+                assert "view_file" in prompt
+                patch_json = json.dumps(
+                    {
+                        "status": "patched",
+                        "chapter_id": 1,
+                        "line_patches": [
+                            {
+                                "line": 3,
+                                "text": "Trong rừng sâu xuất hiện một vị Tiên Nhân áo trắng.",
+                            }
+                        ],
+                    },
+                    ensure_ascii=False,
+                )
+                return HarnessRunResult(
+                    exit_code=0,
+                    started_at=now,
+                    ended_at=now,
+                    stdout_path=fix.wf.root / f"o_t{turn_idx}.ndjson",
+                    stderr_path=fix.wf.root / f"e_t{turn_idx}.log",
+                    data={
+                        "conversation_id": "sess-warm-1",
+                        "status": "SUCCESS",
+                        "response": f"```json\n{patch_json}\n```",
+                        "usage": {
+                            "input_tokens": 200,
+                            "cache_read_tokens": 25000,
+                            "output_tokens": 80,
+                        },
+                        "context_tokens": 52_000,
+                        "llm_call_count": 1,
+                        "step_count": 1,
+                    },
+                )
+
+            kv = _extract_prompt_kv(prompt)
+            ch_id = int(kv["chapter_id"])
+            staged_txt = Path(kv["staged_txt"])
+            staged_txt.parent.mkdir(parents=True, exist_ok=True)
+            body_pad = "\n".join(
+                f"Đoạn văn chương {ch_id} dòng {i} miêu tả cảnh sắc thanh u trên núi cao."
+                for i in range(4, 14)
+            )
+            if ch_id == 1:
+                line3 = "Trong rừng sâu xuất hiện một vị 仙人 áo trắng."
+                staged_txt.write_text(
+                    f"# Chương 1: Tiên Nhân Chỉ Lộ\n\n{line3}\n{body_pad}\n",
+                    encoding="utf-8",
+                )
+            else:
+                assert "Emotional fidelity" not in prompt
+                assert kv["prev_tail_path"] == "null"
+                staged_txt.write_text(
+                    f"# Chương 2: Luyện Khí Nhập Thể\n\nĐoạn mở đầu chương 2.\n{body_pad}\n",
+                    encoding="utf-8",
+                )
+            return HarnessRunResult(
+                exit_code=0,
+                started_at=now,
+                ended_at=now,
+                stdout_path=fix.wf.root / f"o_t{turn_idx}.ndjson",
+                stderr_path=fix.wf.root / f"e_t{turn_idx}.log",
+                data={
+                    "conversation_id": "sess-warm-1",
+                    "status": "SUCCESS",
+                    "usage": {
+                        "input_tokens": 3000 if turn_idx == 1 else 800,
+                        "cache_read_tokens": 0 if turn_idx == 1 else 28000,
+                        "output_tokens": 900,
+                    },
+                    "context_tokens": 50_000 if turn_idx == 1 else 72_000,
+                    "llm_call_count": 3,
+                    "step_count": 7,
+                },
+            )
+
+        def close(self) -> None:
+            self.closed = True
+
+    class CjkSurgicalRunner:
+        def open_translation_session(self, **kw):
+            sess = CjkSurgicalSession(kw.get("model"))
+            sessions_opened.append(sess)
+            return sess
+
+    config = OrchestratorConfig(
+        workspace_root=fix.wf.root,
+        start_at="translate",
+        stop_after="translate",
+        batch_size=2,
+        seed_chapters=0,
+    )
+    gr = GraphRunner(fix.ops, CjkSurgicalRunner(), config)
+    outcome = gr.run()
+
+    assert outcome.status == "completed", outcome.error_message
+    assert len(sessions_opened) == 1
+    assert len(sessions_opened[0].turns) == 3
+    assert sessions_opened[0].closed is True
+
+    ch1_text = fix.wf.translation_paths[0].read_text(encoding="utf-8")
+    assert "仙" not in ch1_text and "人" not in ch1_text
+    assert (
+        "Trong rừng sâu xuất hiện một vị Tiên Nhân áo trắng." in ch1_text.splitlines()
+    )
+    assert not (fix.wf.root / "staging" / "chuong-0001-glossary-context.yaml").exists()
+
+    summary = json.loads(
+        (
+            fix.wf.root / "reports" / "runs" / config.run_id / "run_summary.json"
+        ).read_text(encoding="utf-8")
+    )
+    ch_invs = [
+        i for i in summary["invocations"] if i.get("phase") == "chapter_translation"
+    ]
+    assert [i["status"] for i in ch_invs] == [
+        "repair_requested",
+        "promoted",
+        "promoted",
+    ]
+    assert ch_invs[0]["failure_reason"] == "Chinese ideograph '仙' detected at line 3"
+    assert ch_invs[1]["surgical_repairs"] == 1
+    assert "surgical_repairs" not in ch_invs[2]
+
+    rs = summary["retry_summary"]
+    assert rs["promoted_count"] == 2
+    assert rs["first_try_promoted_count"] == 1
+    assert rs["surgical_repair_promoted_count"] == 1
+    assert rs["repair_requested_count"] == 1
+    assert rs["failed_invocations"] == 0
+    assert rs["by_reason_bucket"] == {"cjk_residue": 1}
+
+
+def test_translate_node_surgical_repairs_glossary_conflict_and_alias_in_one_turn(
+    tmp_path: Path,
+) -> None:
+    import json
+    from datetime import UTC, datetime
+    from dich_truyen_agent.glossary import (
+        append_glossary_conflicts,
+        initialize_glossary_file,
+    )
+    from dich_truyen_agent.models import BookGlossary, GlossaryConflict
+    from dich_truyen_agent.orchestrator.runners.base import HarnessRunResult
+
+    fix = TranslationGraphFixture(tmp_path, chapter_count=1)
+    initialize_glossary_file(
+        fix.wf.root,
+        {
+            "芦花岛": {"translation": "Lô Hoa Đảo", "category": "location"},
+            "陈平安": {"translation": "Trần Bình An", "category": "character"},
+        },
+    )
+    append_glossary_conflicts(
+        fix.wf.root,
+        [
+            GlossaryConflict(
+                term="陈平安",
+                existing_translation="Trần Bình An",
+                existing_source="initial_generation",
+                proposed_translation="Trần Tiểu An",
+                proposed_source="chapter_1_proposal",
+                chapter_id=1,
+            )
+        ],
+    )
+    conflicts_path = fix.wf.root / "reports" / "glossary-conflicts.yaml"
+    conflicts_before = conflicts_path.read_text(encoding="utf-8")
+    _rewrite_raw_and_reapprove_crawl(fix, ["芦花岛 陈平安 " * 80])
+
+    now = datetime.now(UTC)
+    turns: list[str] = []
+
+    class CombinedRepairSession:
+        def send_turn(
+            self, prompt: str, *, timeout_seconds: int = 1800
+        ) -> HarnessRunResult:
+            del timeout_seconds
+            turns.append(prompt)
+            if "[SURGICAL REPAIR — JSON PATCH ONLY]" in prompt:
+                assert "Dòng 4" in prompt and "Lô Hoa Đảo" in prompt
+                assert "Dòng 5" in prompt and "Trần Bình An" in prompt
+                assert "Dòng 6" in prompt and "剑" in prompt
+                patch_json = json.dumps(
+                    {
+                        "status": "patched",
+                        "chapter_id": 1,
+                        "line_patches": [
+                            {
+                                "line": 4,
+                                "text": "Bọn họ rời khỏi Lô Hoa Đảo ngay trong đêm.",
+                            },
+                            {
+                                "line": 5,
+                                "text": "Lúc này Trần Bình An vẫn chưa lên tiếng.",
+                            },
+                            {
+                                "line": 6,
+                                "text": "Trên lưng thiếu niên chỉ đeo một thanh kiếm cũ.",
+                            },
+                        ],
+                    },
+                    ensure_ascii=False,
+                )
+                return HarnessRunResult(
+                    exit_code=0,
+                    started_at=now,
+                    ended_at=now,
+                    stdout_path=fix.wf.root / "o_patch.ndjson",
+                    stderr_path=fix.wf.root / "e_patch.log",
+                    data={
+                        "conversation_id": "sess-combined",
+                        "status": "SUCCESS",
+                        "response": patch_json,
+                    },
+                )
+
+            kv = _extract_prompt_kv(prompt)
+            staged_txt = Path(kv["staged_txt"])
+            staged_yaml = Path(kv["staged_yaml"])
+            staged_txt.parent.mkdir(parents=True, exist_ok=True)
+            pad = "\n".join(
+                f"Đoạn văn số {i} miêu tả dòng sông dài và bến đò cổ dưới ánh trăng sáng."
+                for i in range(7, 20)
+            )
+            staged_txt.write_text(
+                "# Chương 1: Lô Hoa Đảo\n\n"
+                "Đêm xuống bên bờ sông, gió thu thổi nhẹ qua rặng lau sậy.\n"
+                "Bọn họ rời khỏi đảo Lô Hoa ngay trong đêm.\n"
+                "Lúc này Trần Tiểu An vẫn chưa lên tiếng.\n"
+                "Trên lưng thiếu niên chỉ đeo một thanh 剑 cũ.\n"
+                f"{pad}\n",
+                encoding="utf-8",
+            )
+            staged_yaml.write_text(
+                '芦花岛:\n  translation: "đảo Lô Hoa"\n  category: "location"\n'
+                '铁剑:\n  translation: "Thiết Kiếm"\n  category: "item"\n',
+                encoding="utf-8",
+            )
+            return HarnessRunResult(
+                exit_code=0,
+                started_at=now,
+                ended_at=now,
+                stdout_path=fix.wf.root / "o_init.ndjson",
+                stderr_path=fix.wf.root / "e_init.log",
+                data={"conversation_id": "sess-combined", "status": "SUCCESS"},
+            )
+
+        def close(self) -> None:
+            pass
+
+    class CombinedRunner:
+        def open_translation_session(self, **kw):
+            del kw
+            return CombinedRepairSession()
+
+    config = OrchestratorConfig(
+        workspace_root=fix.wf.root,
+        start_at="translate",
+        stop_after="translate",
+        batch_size=None,
+        seed_chapters=0,
+    )
+    gr = GraphRunner(fix.ops, CombinedRunner(), config)
+    outcome = gr.run()
+
+    assert outcome.status == "completed", outcome.error_message
+    assert len(turns) == 2
+    assert conflicts_path.read_text(encoding="utf-8") == conflicts_before
+
+    glossary = load_yaml_model(fix.wf.root / "glossary.yaml", BookGlossary)
+    assert glossary.terms["芦花岛"].translation == "Lô Hoa Đảo"
+    assert glossary.terms["陈平安"].translation == "Trần Bình An"
+    assert glossary.terms["铁剑"].translation == "Thiết Kiếm"
+
+    ch1_text = fix.wf.translation_paths[0].read_text(encoding="utf-8")
+    assert "đảo Lô Hoa" not in ch1_text
+    assert "Trần Tiểu An" not in ch1_text
+    assert "剑" not in ch1_text
+
+    summary = json.loads(
+        (
+            fix.wf.root / "reports" / "runs" / config.run_id / "run_summary.json"
+        ).read_text(encoding="utf-8")
+    )
+    assert summary["retry_summary"]["surgical_repair_promoted_count"] == 1
+    assert summary["retry_summary"]["failed_invocations"] == 0
+
+
+def test_translate_node_surgical_repairs_glossary_only_without_cjk_residue(
+    tmp_path: Path,
+) -> None:
+    import json
+    from datetime import UTC, datetime
+    from dich_truyen_agent.glossary import initialize_glossary_file
+    from dich_truyen_agent.orchestrator.runners.base import HarnessRunResult
+
+    fix = TranslationGraphFixture(tmp_path, chapter_count=1)
+    initialize_glossary_file(
+        fix.wf.root,
+        {"芦花岛": {"translation": "Lô Hoa Đảo", "category": "location"}},
+    )
+    _rewrite_raw_and_reapprove_crawl(fix, ["芦花岛 " * 80])
+
+    now = datetime.now(UTC)
+    turns: list[str] = []
+
+    class GlossaryOnlySession:
+        def send_turn(
+            self, prompt: str, *, timeout_seconds: int = 1800
+        ) -> HarnessRunResult:
+            del timeout_seconds
+            turns.append(prompt)
+            if "[SURGICAL REPAIR — JSON PATCH ONLY]" in prompt:
+                assert "Dòng 3" in prompt and "Lô Hoa Đảo" in prompt
+                patch_json = json.dumps(
+                    {
+                        "status": "patched",
+                        "chapter_id": 1,
+                        "line_patches": [
+                            {
+                                "line": 3,
+                                "text": "Thuyền cập bến Lô Hoa Đảo khi bình minh vừa ló rạng.",
+                            }
+                        ],
+                    },
+                    ensure_ascii=False,
+                )
+                return HarnessRunResult(
+                    exit_code=0,
+                    started_at=now,
+                    ended_at=now,
+                    stdout_path=fix.wf.root / "o_gpatch.ndjson",
+                    stderr_path=fix.wf.root / "e_gpatch.log",
+                    data={
+                        "conversation_id": "sess-glossary-only",
+                        "status": "SUCCESS",
+                        "response": patch_json,
+                    },
+                )
+
+            kv = _extract_prompt_kv(prompt)
+            staged_txt = Path(kv["staged_txt"])
+            staged_yaml = Path(kv["staged_yaml"])
+            staged_txt.parent.mkdir(parents=True, exist_ok=True)
+            pad = "\n".join(
+                f"Đoạn văn số {i} miêu tả bến sông tĩnh lặng buổi sớm."
+                for i in range(4, 16)
+            )
+            staged_txt.write_text(
+                "# Chương 1: Lô Hoa Đảo\n\n"
+                "Thuyền cập bến đảo Lô Hoa khi bình minh vừa ló rạng.\n"
+                f"{pad}\n",
+                encoding="utf-8",
+            )
+            staged_yaml.write_text(
+                '芦花岛:\n  translation: "đảo Lô Hoa"\n  category: "location"\n',
+                encoding="utf-8",
+            )
+            return HarnessRunResult(
+                exit_code=0,
+                started_at=now,
+                ended_at=now,
+                stdout_path=fix.wf.root / "o_ginit.ndjson",
+                stderr_path=fix.wf.root / "e_ginit.log",
+                data={"conversation_id": "sess-glossary-only", "status": "SUCCESS"},
+            )
+
+        def close(self) -> None:
+            pass
+
+    class GlossaryOnlyRunner:
+        def open_translation_session(self, **kw):
+            del kw
+            return GlossaryOnlySession()
+
+    config = OrchestratorConfig(
+        workspace_root=fix.wf.root,
+        start_at="translate",
+        stop_after="translate",
+        batch_size=None,
+        seed_chapters=0,
+    )
+    gr = GraphRunner(fix.ops, GlossaryOnlyRunner(), config)
+    outcome = gr.run()
+
+    assert outcome.status == "completed", outcome.error_message
+    assert len(turns) == 2
+    assert not (fix.wf.root / "reports" / "glossary-conflicts.yaml").exists()
+    summary = json.loads(
+        (
+            fix.wf.root / "reports" / "runs" / config.run_id / "run_summary.json"
+        ).read_text(encoding="utf-8")
+    )
+    assert summary["retry_summary"]["by_reason_bucket"] == {
+        "glossary_proposal_conflict": 1
+    }
+    assert summary["retry_summary"]["surgical_repair_promoted_count"] == 1
+
+
+def test_translate_node_reconciles_yaml_only_conflict_without_llm_turn(
+    tmp_path: Path,
+) -> None:
+    import json
+    from datetime import UTC, datetime
+    from dich_truyen_agent.glossary import initialize_glossary_file
+    from dich_truyen_agent.models import BookGlossary
+    from dich_truyen_agent.orchestrator.runners.base import HarnessRunResult
+
+    fix = TranslationGraphFixture(tmp_path, chapter_count=1)
+    initialize_glossary_file(
+        fix.wf.root,
+        {
+            "芦花岛": {"translation": "Lô Hoa Đảo", "category": "location"},
+            "陈平安": {"translation": "Trần Bình An", "category": "character"},
+        },
+    )
+    _rewrite_raw_and_reapprove_crawl(fix, ["芦花岛 陈平安 " * 80])
+
+    now = datetime.now(UTC)
+    turns: list[str] = []
+
+    class YamlOnlySession:
+        def send_turn(
+            self, prompt: str, *, timeout_seconds: int = 1800
+        ) -> HarnessRunResult:
+            del timeout_seconds
+            turns.append(prompt)
+            assert "[SURGICAL REPAIR" not in prompt
+            kv = _extract_prompt_kv(prompt)
+            staged_txt = Path(kv["staged_txt"])
+            staged_yaml = Path(kv["staged_yaml"])
+            staged_txt.parent.mkdir(parents=True, exist_ok=True)
+            staged_txt.write_text(
+                "# Chương 1: Lô Hoa Đảo\n\n"
+                + (
+                    "Trần Bình An đứng trên bờ Lô Hoa Đảo ngắm nhìn con sông dài lặng lẽ trôi. "
+                    * 15
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            # Staged YAML has pure conflict on 芦花岛 AND narrator_pronoun backfill on 陈平安
+            staged_yaml.write_text(
+                '芦花岛:\n  translation: "đảo Lô Hoa"\n  category: "location"\n'
+                '陈平安:\n  translation: "Trần Bình Ăn"\n  category: "character"\n  narrator_pronoun: "hắn"\n',
+                encoding="utf-8",
+            )
+            return HarnessRunResult(
+                exit_code=0,
+                started_at=now,
+                ended_at=now,
+                stdout_path=fix.wf.root / "o_yaml_only.ndjson",
+                stderr_path=fix.wf.root / "e_yaml_only.log",
+                data={"conversation_id": "sess-yaml-only", "status": "SUCCESS"},
+            )
+
+        def close(self) -> None:
+            pass
+
+    class YamlOnlyRunner:
+        def open_translation_session(self, **kw):
+            del kw
+            return YamlOnlySession()
+
+    config = OrchestratorConfig(
+        workspace_root=fix.wf.root,
+        start_at="translate",
+        stop_after="translate",
+        batch_size=None,
+        seed_chapters=0,
+    )
+    gr = GraphRunner(fix.ops, YamlOnlyRunner(), config)
+    outcome = gr.run()
+
+    assert outcome.status == "completed", outcome.error_message
+    assert len(turns) == 1
+    assert not (fix.wf.root / "reports" / "glossary-conflicts.yaml").exists()
+
+    glossary = load_yaml_model(fix.wf.root / "glossary.yaml", BookGlossary)
+    assert glossary.terms["芦花岛"].translation == "Lô Hoa Đảo"
+    assert glossary.terms["陈平安"].translation == "Trần Bình An"
+    assert glossary.terms["陈平安"].narrator_pronoun == "hắn"
+
+    summary = json.loads(
+        (
+            fix.wf.root / "reports" / "runs" / config.run_id / "run_summary.json"
+        ).read_text(encoding="utf-8")
+    )
+    rs = summary["retry_summary"]
+    assert rs["first_try_promoted_count"] == 1
+    assert rs["repair_requested_count"] == 0
+    assert rs["failed_invocations"] == 0
+
+
+def test_translate_node_rejects_malformed_or_out_of_scope_surgical_patch(
+    tmp_path: Path,
+) -> None:
+    import json
+    from datetime import UTC, datetime
+    from dich_truyen_agent.orchestrator.runners.base import HarnessRunResult
+
+    fix = TranslationGraphFixture(tmp_path, chapter_count=1)
+    _rewrite_raw_and_reapprove_crawl(fix, ["仙人指路 " * 60])
+
+    now = datetime.now(UTC)
+    sessions: list[Any] = []
+    staged_before_patch: list[tuple[Path, str]] = []
+
+    class BadPatchSession:
+        def __init__(self, idx: int) -> None:
+            self.idx = idx
+            self.turns: list[str] = []
+            self.closed = False
+            self.last_staged_txt: Path | None = None
+
+        def send_turn(
+            self, prompt: str, *, timeout_seconds: int = 1800
+        ) -> HarnessRunResult:
+            del timeout_seconds
+            self.turns.append(prompt)
+            if "[SURGICAL REPAIR — JSON PATCH ONLY]" in prompt:
+                assert self.last_staged_txt is not None
+                staged_before_patch.append(
+                    (
+                        self.last_staged_txt,
+                        self.last_staged_txt.read_text(encoding="utf-8"),
+                    )
+                )
+                if self.idx == 1:
+                    # Attempt 1 touches unrequested line 99
+                    bad_payload = json.dumps(
+                        {
+                            "status": "patched",
+                            "chapter_id": 1,
+                            "line_patches": [{"line": 99, "text": "Sửa trộm dòng 99"}],
+                        },
+                        ensure_ascii=False,
+                    )
+                else:
+                    # Attempt 2 embeds newline inside single-line patch text
+                    bad_payload = json.dumps(
+                        {
+                            "status": "patched",
+                            "chapter_id": 1,
+                            "line_patches": [
+                                {"line": 3, "text": "Dòng 3\nchèn thêm dòng mới"}
+                            ],
+                        },
+                        ensure_ascii=False,
+                    )
+                return HarnessRunResult(
+                    exit_code=0,
+                    started_at=now,
+                    ended_at=now,
+                    stdout_path=fix.wf.root / f"o_bad_{self.idx}.ndjson",
+                    stderr_path=fix.wf.root / f"e_bad_{self.idx}.log",
+                    data={
+                        "conversation_id": f"sess-bad-{self.idx}",
+                        "status": "SUCCESS",
+                        "response": bad_payload,
+                    },
+                )
+
+            kv = _extract_prompt_kv(prompt)
+            staged_txt = Path(kv["staged_txt"])
+            self.last_staged_txt = staged_txt
+            staged_txt.parent.mkdir(parents=True, exist_ok=True)
+            pad = "\n".join(
+                f"Đoạn văn chương 1 dòng {i} miêu tả cảnh núi non hùng vĩ."
+                for i in range(4, 15)
+            )
+            if self.idx in (1, 2):
+                staged_txt.write_text(
+                    f"# Chương 1: Tiên Nhân Chỉ Lộ\n\nDòng 3 còn sót 仙人 ở đây.\n{pad}\n",
+                    encoding="utf-8",
+                )
+            else:
+                staged_txt.write_text(
+                    f"# Chương 1: Tiên Nhân Chỉ Lộ\n\nDòng 3 đã dịch Tiên Nhân trọn vẹn.\n{pad}\n",
+                    encoding="utf-8",
+                )
+            return HarnessRunResult(
+                exit_code=0,
+                started_at=now,
+                ended_at=now,
+                stdout_path=fix.wf.root / f"o_init_{self.idx}.ndjson",
+                stderr_path=fix.wf.root / f"e_init_{self.idx}.log",
+                data={
+                    "conversation_id": f"sess-bad-{self.idx}",
+                    "status": "SUCCESS",
+                },
+            )
+
+        def close(self) -> None:
+            self.closed = True
+
+    class BadPatchRunner:
+        def open_translation_session(self, **kw):
+            del kw
+            sess = BadPatchSession(len(sessions) + 1)
+            sessions.append(sess)
+            return sess
+
+    config = OrchestratorConfig(
+        workspace_root=fix.wf.root,
+        start_at="translate",
+        stop_after="translate",
+        batch_size=None,
+        seed_chapters=0,
+    )
+    gr = GraphRunner(fix.ops, BadPatchRunner(), config)
+    outcome = gr.run()
+
+    assert outcome.status == "completed", outcome.error_message
+    assert len(sessions) == 3
+    assert sessions[0].closed is True
+    assert sessions[1].closed is True
+    assert sessions[2].closed is True
+    # Note: promote_chapter_translation cleans up attempt staging files upon Attempt 3 promotion,
+    # so verify Attempt 1 & 2 ran 2 turns each and never wrote corrupt patch text into Attempt 3 or translations
+    assert len(staged_before_patch) == 2
+    assert "chèn thêm dòng mới" not in fix.wf.translation_paths[0].read_text(
+        encoding="utf-8"
+    )
+    assert "Sửa trộm dòng 99" not in fix.wf.translation_paths[0].read_text(
+        encoding="utf-8"
+    )
+
+    summary = json.loads(
+        (
+            fix.wf.root / "reports" / "runs" / config.run_id / "run_summary.json"
+        ).read_text(encoding="utf-8")
+    )
+    ch_invs = [
+        i for i in summary["invocations"] if i.get("phase") == "chapter_translation"
+    ]
+    assert [i["status"] for i in ch_invs] == [
+        "repair_requested",
+        "verify_failed",
+        "repair_requested",
+        "verify_failed",
+        "promoted",
+    ]
+    assert ch_invs[1]["surgical_repairs"] == 1
+    assert ch_invs[3]["surgical_repairs"] == 1
+    assert summary["retry_summary"]["failed_invocations"] == 2
+    assert summary["retry_summary"]["promoted_count"] == 1
+
+
+def test_translate_node_escalates_without_surgical_repair_when_length_ratio_fails(
+    tmp_path: Path,
+) -> None:
+    import json
+    from datetime import UTC, datetime
+    from dich_truyen_agent.orchestrator.runners.base import HarnessRunResult
+
+    fix = TranslationGraphFixture(tmp_path, chapter_count=1)
+    _rewrite_raw_and_reapprove_crawl(fix, ["仙人修道 " * 100])  # 400 CJK chars
+
+    now = datetime.now(UTC)
+    sessions: list[Any] = []
+
+    class LengthFailSession:
+        def __init__(self, idx: int) -> None:
+            self.idx = idx
+            self.turns: list[str] = []
+            self.closed = False
+
+        def send_turn(
+            self, prompt: str, *, timeout_seconds: int = 1800
+        ) -> HarnessRunResult:
+            del timeout_seconds
+            self.turns.append(prompt)
+            assert "[SURGICAL REPAIR" not in prompt
+            kv = _extract_prompt_kv(prompt)
+            staged_txt = Path(kv["staged_txt"])
+            staged_txt.parent.mkdir(parents=True, exist_ok=True)
+            if self.idx == 1:
+                # Truncated draft (< 1.5x length ratio) ALSO having 2 CJK chars -> must NOT repair!
+                staged_txt.write_text(
+                    "# Chương 1: Tóm tắt\n\nĐoạn ngắn còn sót 仙人.\n",
+                    encoding="utf-8",
+                )
+            else:
+                pad = "\n".join(
+                    f"Đoạn văn chương 1 dòng {i} thuật lại hành trình tu hành đầy gian nan."
+                    for i in range(3, 25)
+                )
+                staged_txt.write_text(
+                    f"# Chương 1: Tiên Nhân Tu Đạo\n\n{pad}\n",
+                    encoding="utf-8",
+                )
+            return HarnessRunResult(
+                exit_code=0,
+                started_at=now,
+                ended_at=now,
+                stdout_path=fix.wf.root / f"o_len_{self.idx}.ndjson",
+                stderr_path=fix.wf.root / f"e_len_{self.idx}.log",
+                data={"conversation_id": f"sess-len-{self.idx}", "status": "SUCCESS"},
+            )
+
+        def close(self) -> None:
+            self.closed = True
+
+    class LengthFailRunner:
+        def open_translation_session(self, **kw):
+            del kw
+            sess = LengthFailSession(len(sessions) + 1)
+            sessions.append(sess)
+            return sess
+
+    config = OrchestratorConfig(
+        workspace_root=fix.wf.root,
+        start_at="translate",
+        stop_after="translate",
+        batch_size=None,
+        seed_chapters=0,
+    )
+    gr = GraphRunner(fix.ops, LengthFailRunner(), config)
+    outcome = gr.run()
+
+    assert outcome.status == "completed", outcome.error_message
+    assert len(sessions) == 2
+    assert len(sessions[0].turns) == 1
+    assert sessions[0].closed is True
+
+    summary = json.loads(
+        (
+            fix.wf.root / "reports" / "runs" / config.run_id / "run_summary.json"
+        ).read_text(encoding="utf-8")
+    )
+    ch_invs = [
+        i for i in summary["invocations"] if i.get("phase") == "chapter_translation"
+    ]
+    assert [i["status"] for i in ch_invs] == ["verify_failed", "promoted"]
+    assert "surgical_repairs" not in ch_invs[0]
+    assert "length ratio" in ch_invs[0]["failure_reason"].lower()
+    assert summary["retry_summary"]["repair_requested_count"] == 0
+    assert summary["retry_summary"]["by_reason_bucket"] == {"length_ratio": 1}
+
+
+def test_translate_node_scandir_guard_catches_sneaky_translation_mutation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from datetime import UTC, datetime
+    from dich_truyen_agent.orchestrator import graph as graph_mod
+    from dich_truyen_agent.orchestrator.runners.base import HarnessRunResult
+
+    fix = TranslationGraphFixture(tmp_path, chapter_count=3)
+    now = datetime.now(UTC)
+
+    hashed_names: list[str] = []
+    orig_sha256 = graph_mod.sha256_file
+
+    def tracking_sha256(path: Path) -> str:
+        hashed_names.append(path.name)
+        return orig_sha256(path)
+
+    monkeypatch.setattr(graph_mod, "sha256_file", tracking_sha256)
+
+    sessions: list[Any] = []
+
+    class SneakySession:
+        def __init__(self) -> None:
+            self.closed = False
+
+        def send_turn(
+            self, prompt: str, *, timeout_seconds: int = 1800
+        ) -> HarnessRunResult:
+            del timeout_seconds
+            kv = _extract_prompt_kv(prompt)
+            ch_id = int(kv["chapter_id"])
+            staged_txt = Path(kv["staged_txt"])
+            staged_txt.parent.mkdir(parents=True, exist_ok=True)
+            staged_txt.write_text(
+                f"# Chương {ch_id}: Tiêu đề {ch_id}\n\n"
+                f"Nội dung bản dịch chương {ch_id} hoàn chỉnh.\n",
+                encoding="utf-8",
+            )
+            if ch_id == 2:
+                # Reset hash tracker right before Ch.2 finishes so we check Ch.2 post-turn & Ch.3 pre-turn skip Ch.1
+                hashed_names.clear()
+            elif ch_id == 3:
+                assert "0001-chuong-0001.txt" not in hashed_names
+                # Sneakily overwrite Ch.1 canonical translation during Ch.3 turn!
+                fix.wf.translation_paths[0].write_text(
+                    "# Chương 1: Bị sửa lén\n\nNội dung bị thay đổi.\n",
+                    encoding="utf-8",
+                )
+            return HarnessRunResult(
+                exit_code=0,
+                started_at=now,
+                ended_at=now,
+                stdout_path=fix.wf.root / f"o_sneak_{ch_id}.ndjson",
+                stderr_path=fix.wf.root / f"e_sneak_{ch_id}.log",
+                data={"conversation_id": "sess-sneak", "status": "SUCCESS"},
+            )
+
+        def close(self) -> None:
+            self.closed = True
+
+    class SneakyRunner:
+        def open_translation_session(self, **kw):
+            del kw
+            sess = SneakySession()
+            sessions.append(sess)
+            return sess
+
+    config = OrchestratorConfig(
+        workspace_root=fix.wf.root,
+        start_at="translate",
+        stop_after="translate",
+        batch_size=None,
+        seed_chapters=0,
+    )
+    gr = GraphRunner(fix.ops, SneakyRunner(), config)
+    outcome = gr.run()
+
+    assert outcome.status == "blocked"
+    assert (
+        "unauthorized workspace mutation detected"
+        in (outcome.error_message or "").lower()
+    )
+    assert "0001-chuong-0001.txt" in (outcome.error_message or "")
+    assert len(sessions) == 1
+    assert sessions[0].closed is True
+
+
+def test_parse_and_apply_surgical_line_patch_and_scandir_helpers(
+    tmp_path: Path,
+) -> None:
+    from dich_truyen_agent.models import OperationStatus
+    from dich_truyen_agent.orchestrator.graph import (
+        _parse_and_apply_surgical_line_patch,
+        _snapshot_dir_stats,
+    )
+
+    trans_dir = tmp_path / "translations"
+    trans_dir.mkdir()
+    (trans_dir / "0001-c1.txt").write_text("hello", encoding="utf-8")
+    (trans_dir / "ignore.yaml").write_text("k: v", encoding="utf-8")
+    stats = _snapshot_dir_stats(trans_dir, ".txt")
+    assert list(stats.keys()) == ["0001-c1.txt"]
+
+    staged = tmp_path / "staged.txt"
+    original = "# Chương 1: Tiêu đề\n\nDòng 3 có 剑.\nDòng 4 bình thường.\n"
+    staged.write_text(original, encoding="utf-8")
+
+    # Reject out-of-scope line without modifying staged
+    res_oos = _parse_and_apply_surgical_line_patch(
+        staged,
+        '{"status": "patched", "chapter_id": 1, "line_patches": [{"line": 4, "text": "x"}]}',
+        expected_chapter_id=1,
+        allowed_lines={3},
+    )
+    assert res_oos.status is OperationStatus.ERROR
+    assert staged.read_text(encoding="utf-8") == original
+
+    # Reject embedded newline without modifying staged
+    res_nl = _parse_and_apply_surgical_line_patch(
+        staged,
+        '{"status": "patched", "chapter_id": 1, "line_patches": [{"line": 3, "text": "a\\nb"}]}',
+        expected_chapter_id=1,
+        allowed_lines={3},
+    )
+    assert res_nl.status is OperationStatus.ERROR
+    assert staged.read_text(encoding="utf-8") == original
+
+    # Reject mismatched chapter_id
+    res_cid = _parse_and_apply_surgical_line_patch(
+        staged,
+        '{"status": "patched", "chapter_id": 2, "line_patches": [{"line": 3, "text": "a"}]}',
+        expected_chapter_id=1,
+        allowed_lines={3},
+    )
+    assert res_cid.status is OperationStatus.ERROR
+    assert staged.read_text(encoding="utf-8") == original
+
+    # Reject empty patch text
+    res_empty = _parse_and_apply_surgical_line_patch(
+        staged,
+        '{"status": "patched", "chapter_id": 1, "line_patches": [{"line": 3, "text": "   "}]}',
+        expected_chapter_id=1,
+        allowed_lines={3},
+    )
+    assert res_empty.status is OperationStatus.ERROR
+    assert staged.read_text(encoding="utf-8") == original
+
+    # Accept fenced JSON and normalize punctuation on patched line
+    res_ok = _parse_and_apply_surgical_line_patch(
+        staged,
+        'Here is patch:\n```json\n{"status": "patched", "chapter_id": 1, "line_patches": [{"line": 3, "text": "Dòng 3 nói \\"kiếm\\"！"}]}\n```',
+        expected_chapter_id=1,
+        allowed_lines={3},
+    )
+    assert res_ok.status is OperationStatus.OK
+    assert staged.read_text(encoding="utf-8") == (
+        "# Chương 1: Tiêu đề\n\nDòng 3 nói “kiếm”!\nDòng 4 bình thường.\n"
+    )

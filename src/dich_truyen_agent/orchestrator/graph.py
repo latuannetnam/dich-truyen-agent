@@ -1,9 +1,13 @@
 from __future__ import annotations
 
+import json
+import os
+import re
 import time
 from pathlib import Path
 from typing import Any
 
+import yaml
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import interrupt
@@ -19,6 +23,8 @@ from dich_truyen_agent.crawl_reports import build_crawl_report
 from dich_truyen_agent.export import export_book
 from dich_truyen_agent.glossary import (
     GlossaryBaselineSnapshot,
+    reconcile_staged_proposals_yaml,
+    validate_staged_glossary_consistency,
     write_delta_glossary_context,
     write_session_glossary_context,
 )
@@ -30,6 +36,8 @@ from dich_truyen_agent.models import (
     CheckpointType,
     CrawlReport,
     CrawlSettings,
+    GlossaryTerm,
+    OperationResult,
     OperationStatus,
     QAReport,
     StageStatus,
@@ -59,10 +67,22 @@ from dich_truyen_agent.orchestrator.session_budget import (
     should_probe_quota_mid_session,
 )
 from dich_truyen_agent.orchestrator.state import BookOrchestratorState
-from dich_truyen_agent.orchestrator.tracer import ActivityTracer
+from dich_truyen_agent.orchestrator.tracer import (
+    ActivityTracer,
+    format_bounded_failure_reason,
+)
 from dich_truyen_agent.orchestrator.workspace_ops import WorkspaceOps
 from dich_truyen_agent.paths import find_project_root, workspace_paths
-from dich_truyen_agent.storage import atomic_write_yaml, load_yaml_model, sha256_file
+from dich_truyen_agent.storage import (
+    atomic_write_text,
+    atomic_write_yaml,
+    load_yaml_model,
+    sha256_file,
+)
+from dich_truyen_agent.text_norm import (
+    normalize_cjk_punctuation,
+    normalize_staged_chapter_header,
+)
 from dich_truyen_agent.workspace import (
     _write_prev_tail_excerpt,
     get_staging_paths,
@@ -106,12 +126,387 @@ _LEAN_TRANSLATION_OVERRIDE = """\
 - Turn 2: Apply the register and universal craft guidelines above, format line 1 as `# Chương <chapter_id>: <Tiêu đề Hán-Việt>` with full Vietnamese diacritics, perform an internal mental self-check (do NOT call `view_file` on `staged_txt` again), write `staged_txt` (and `staged_yaml` only when proposing new terms) using `write_to_file`, and immediately return the final JSON block."""
 
 
+_FENCED_JSON_BLOCK_RE = re.compile(
+    r"```(?:json)?\s*\r?\n?(.*?)\r?\n?```",
+    re.DOTALL | re.IGNORECASE,
+)
+
+
 def _unlink_if_exists(path: Path) -> None:
     if path.is_file():
         try:
             path.unlink()
         except OSError:
             pass
+
+
+def _snapshot_dir_stats(
+    directory: Path, pattern_suffix: str = ".txt"
+) -> dict[str, tuple[int, int]]:
+    """Snapshot (st_mtime_ns, st_size) for matching files via os.scandir without opening files."""
+    if not directory.is_dir():
+        return {}
+    stats: dict[str, tuple[int, int]] = {}
+    with os.scandir(directory) as entries:
+        for entry in entries:
+            if pattern_suffix and not entry.name.endswith(pattern_suffix):
+                continue
+            try:
+                if not entry.is_file():
+                    continue
+                st = entry.stat()
+            except OSError:
+                continue
+            stats[entry.name] = (st.st_mtime_ns, st.st_size)
+    return stats
+
+
+def _build_translation_sha_map(
+    catalog: ChapterCatalog, bstate: BookState
+) -> dict[str, str]:
+    """Map completed translation filenames to their recorded SHA-256 digests in state.yaml."""
+    filename_by_id = {ch.chapter_id: ch.translation_filename for ch in catalog.chapters}
+    shas: dict[str, str] = {}
+    for ch_state in bstate.chapters:
+        if (
+            ch_state.translation.status is StageStatus.COMPLETED
+            and ch_state.translation.sha256
+        ):
+            fname = filename_by_id.get(ch_state.chapter_id)
+            if fname:
+                shas[fname] = ch_state.translation.sha256
+    return shas
+
+
+def _find_mutated_translation(
+    translations_dir: Path,
+    pre_stats: dict[str, tuple[int, int]],
+    post_stats: dict[str, tuple[int, int]],
+    expected_shas: dict[str, str],
+) -> str | None:
+    """Detect added, deleted, or modified translation files with targeted SHA-256 checks."""
+    if post_stats == pre_stats:
+        return None
+    for name in sorted(set(pre_stats) | set(post_stats)):
+        if name not in post_stats or name not in pre_stats:
+            return f"translations/{name}"
+        if post_stats[name] != pre_stats[name]:
+            expected = expected_shas.get(name)
+            if expected is None:
+                return f"translations/{name}"
+            file_path = translations_dir / name
+            curr = sha256_file(file_path) if file_path.is_file() else None
+            if curr != expected:
+                return f"translations/{name}"
+    return None
+
+
+def _extract_surgical_patch_json(response_text: str) -> dict[str, Any] | None:
+    """Extract a JSON object from raw or markdown-fenced LLM output."""
+    for match in _FENCED_JSON_BLOCK_RE.finditer(response_text):
+        candidate = match.group(1).strip()
+        if not candidate:
+            continue
+        try:
+            parsed = json.loads(candidate)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(parsed, dict):
+            return parsed
+
+    stripped = response_text.strip()
+    try:
+        parsed = json.loads(stripped)
+        if isinstance(parsed, dict):
+            return parsed
+    except json.JSONDecodeError:
+        pass
+
+    start = stripped.find("{")
+    end = stripped.rfind("}")
+    if start != -1 and end > start:
+        try:
+            parsed = json.loads(stripped[start : end + 1])
+            if isinstance(parsed, dict):
+                return parsed
+        except json.JSONDecodeError:
+            pass
+    return None
+
+
+def _parse_and_apply_surgical_line_patch(
+    staged_txt: Path,
+    response_text: str,
+    *,
+    expected_chapter_id: int,
+    allowed_lines: set[int],
+) -> OperationResult:
+    """Validate and apply an in-session JSON line patch to staged_txt atomically."""
+    if not response_text or not response_text.strip():
+        return OperationResult(
+            status=OperationStatus.ERROR,
+            reason="empty surgical patch response",
+        )
+    if not staged_txt.is_file():
+        return OperationResult(
+            status=OperationStatus.ERROR,
+            reason=f"staged translation file missing before surgical patch: {staged_txt}",
+        )
+
+    payload = _extract_surgical_patch_json(response_text)
+    if payload is None:
+        return OperationResult(
+            status=OperationStatus.ERROR,
+            reason="invalid JSON in surgical patch response",
+        )
+
+    if payload.get("status") != "patched":
+        return OperationResult(
+            status=OperationStatus.ERROR,
+            reason=f"unexpected surgical patch status: {payload.get('status')!r}",
+        )
+
+    raw_cid = payload.get("chapter_id")
+    if raw_cid is not None:
+        if (
+            isinstance(raw_cid, bool)
+            or not isinstance(raw_cid, int)
+            or raw_cid != expected_chapter_id
+        ):
+            return OperationResult(
+                status=OperationStatus.ERROR,
+                reason=(
+                    f"surgical patch chapter_id mismatch: expected {expected_chapter_id}, "
+                    f"got {raw_cid!r}"
+                ),
+            )
+
+    patches = payload.get("line_patches")
+    if not isinstance(patches, list) or not patches:
+        return OperationResult(
+            status=OperationStatus.ERROR,
+            reason="surgical patch missing non-empty line_patches list",
+        )
+
+    original_text = staged_txt.read_text(encoding="utf-8")
+    trailing_newline = original_text.endswith(("\n", "\r"))
+    lines = original_text.splitlines()
+
+    updates: dict[int, str] = {}
+    for entry in patches:
+        if not isinstance(entry, dict):
+            return OperationResult(
+                status=OperationStatus.ERROR,
+                reason="surgical patch entry must be a JSON object",
+            )
+        line_no = entry.get("line")
+        if isinstance(line_no, bool) or not isinstance(line_no, int):
+            return OperationResult(
+                status=OperationStatus.ERROR,
+                reason=f"surgical patch line must be an integer, got {line_no!r}",
+            )
+        if line_no not in allowed_lines:
+            return OperationResult(
+                status=OperationStatus.ERROR,
+                reason=f"surgical patch targeted unrequested line {line_no}",
+            )
+        if line_no < 1 or line_no > len(lines):
+            return OperationResult(
+                status=OperationStatus.ERROR,
+                reason=f"surgical patch line {line_no} out of range 1..{len(lines)}",
+            )
+        if line_no in updates:
+            return OperationResult(
+                status=OperationStatus.ERROR,
+                reason=f"duplicate surgical patch for line {line_no}",
+            )
+        new_text = entry.get("text")
+        if not isinstance(new_text, str):
+            return OperationResult(
+                status=OperationStatus.ERROR,
+                reason=f"surgical patch text for line {line_no} must be a string",
+            )
+        if "\n" in new_text or "\r" in new_text:
+            return OperationResult(
+                status=OperationStatus.ERROR,
+                reason=f"surgical patch text for line {line_no} must not contain newlines",
+            )
+        if not new_text.strip():
+            return OperationResult(
+                status=OperationStatus.ERROR,
+                reason=f"surgical patch text for line {line_no} must be non-empty",
+            )
+        updates[line_no] = new_text
+
+    patched_lines = list(lines)
+    for line_no, new_text in updates.items():
+        patched_lines[line_no - 1] = new_text
+
+    rebuilt = "\n".join(patched_lines)
+    if trailing_newline:
+        rebuilt += "\n"
+    rebuilt = normalize_staged_chapter_header(rebuilt, expected_chapter_id)
+    rebuilt = normalize_cjk_punctuation(rebuilt)
+    atomic_write_text(staged_txt, rebuilt)
+
+    return OperationResult(
+        status=OperationStatus.OK,
+        reason=f"applied {len(updates)} surgical line patch(es)",
+        data={"patched_lines": sorted(updates.keys())},
+    )
+
+
+def _load_staged_proposals_for_check(
+    staged_yaml: Path, chapter_id: int
+) -> tuple[dict[str, GlossaryTerm] | None, str | None]:
+    """Load staged proposals YAML matching promote_chapter_translation semantics."""
+    proposals: dict[str, GlossaryTerm] = {}
+    if not staged_yaml.is_file():
+        return proposals, None
+    try:
+        with staged_yaml.open(encoding="utf-8") as stream:
+            proposals_raw = yaml.safe_load(stream)
+        if proposals_raw and isinstance(proposals_raw, dict):
+            for term, data in proposals_raw.items():
+                if not isinstance(data, dict):
+                    data = {}
+                proposals[term] = GlossaryTerm(
+                    translation=data.get("translation", ""),
+                    category=data.get("category", "other"),
+                    source=f"chapter_{chapter_id}_proposal",
+                    is_canonical=False,
+                    note=data.get("note"),
+                    narrator_pronoun=(
+                        data.get("narrator_pronoun") or data.get("pronoun")
+                    ),
+                    dialogue_pronouns=(
+                        data.get("dialogue_pronouns") or data.get("address")
+                    ),
+                )
+        return proposals, None
+    except Exception as err:
+        return None, f"invalid staged proposals YAML syntax: {err}"
+
+
+def _add_line_issue(
+    issues_by_line: dict[int, tuple[str, list[str]]],
+    line_no: int,
+    line_text: str,
+    note: str,
+) -> None:
+    if line_no not in issues_by_line:
+        issues_by_line[line_no] = (line_text, [note])
+        return
+    existing_text, notes = issues_by_line[line_no]
+    if note not in notes:
+        notes.append(note)
+    issues_by_line[line_no] = (existing_text, notes)
+
+
+def _record_glossary_entry_issues(
+    issues_by_line: dict[int, tuple[str, list[str]]],
+    entry: dict[str, Any],
+    staged_lines: list[str],
+    note: str,
+) -> None:
+    matches = entry.get("matches")
+    if isinstance(matches, list) and matches:
+        for m in matches:
+            line_no = m.get("line")
+            if isinstance(line_no, int) and line_no >= 1:
+                line_text = str(
+                    m.get("text")
+                    if m.get("text") is not None
+                    else (
+                        staged_lines[line_no - 1]
+                        if line_no <= len(staged_lines)
+                        else ""
+                    )
+                )
+                _add_line_issue(issues_by_line, line_no, line_text, note)
+        return
+    for line_no in entry.get("lines") or []:
+        if isinstance(line_no, int) and 1 <= line_no <= len(staged_lines):
+            _add_line_issue(issues_by_line, line_no, staged_lines[line_no - 1], note)
+
+
+def _collect_surgical_line_issues(
+    verify_res: OperationResult | None,
+    glossary_res: OperationResult | None,
+    staged_lines: list[str],
+) -> dict[int, tuple[str, list[str]]]:
+    """Aggregate 1-based line diagnostics from CJK and glossary checks."""
+    issues_by_line: dict[int, tuple[str, list[str]]] = {}
+
+    if verify_res is not None and verify_res.status is not OperationStatus.OK:
+        v_data = verify_res.data if isinstance(verify_res.data, dict) else {}
+        for item in v_data.get("bad_lines") or []:
+            line_no = item.get("line")
+            if not isinstance(line_no, int) or line_no < 1:
+                continue
+            chars = ", ".join(str(c) for c in (item.get("chars") or []))
+            line_text = str(
+                item.get("text")
+                if item.get("text") is not None
+                else (staged_lines[line_no - 1] if line_no <= len(staged_lines) else "")
+            )
+            _add_line_issue(
+                issues_by_line,
+                line_no,
+                line_text,
+                f"còn chữ Hán: {chars} -> Dịch nốt chữ Hán sang tiếng Việt hợp ngữ cảnh",
+            )
+
+    if glossary_res is not None and glossary_res.status is not OperationStatus.OK:
+        g_data = glossary_res.data if isinstance(glossary_res.data, dict) else {}
+        for conflict in g_data.get("proposal_conflicts") or []:
+            note = (
+                f'dùng sai "{conflict.get("proposed_translation", "")}", '
+                f'bắt buộc dùng "{conflict.get("existing_translation", "")}" '
+                f"cho {conflict.get('term', '')} -> "
+                f'Đổi sang "{conflict.get("existing_translation", "")}" '
+                f"và chỉnh loại từ xung quanh cho tự nhiên"
+            )
+            _record_glossary_entry_issues(issues_by_line, conflict, staged_lines, note)
+
+        for alias in g_data.get("rejected_alias_usages") or []:
+            note = (
+                f'dùng sai "{alias.get("rejected_alias", "")}", '
+                f'bắt buộc dùng "{alias.get("expected_translation", "")}" '
+                f"cho {alias.get('term', '')} -> "
+                f'Đổi sang "{alias.get("expected_translation", "")}" '
+                f"và chỉnh loại từ xung quanh cho tự nhiên"
+            )
+            _record_glossary_entry_issues(issues_by_line, alias, staged_lines, note)
+
+    return issues_by_line
+
+
+def _build_surgical_repair_prompt(
+    chapter_id: int, issues_by_line: dict[int, tuple[str, list[str]]]
+) -> str:
+    """Build the JSON-only surgical line-patch prompt for an active warm session."""
+    lines = [
+        "[SURGICAL REPAIR — JSON PATCH ONLY]",
+        "Không gọi bất kỳ tool nào (`view_file`, `write_to_file`, v.v.).",
+        "Giữ nguyên toàn bộ các dòng khác của bản nháp; chỉ sửa đúng các dòng được liệt kê dưới đây.",
+        "Chỉ xuất DUY NHẤT 1 khối JSON theo đúng schema sau (mỗi `text` nằm trên một dòng, không chứa ký tự xuống dòng):",
+        "```json",
+        "{",
+        '  "status": "patched",',
+        f'  "chapter_id": {chapter_id},',
+        '  "line_patches": [',
+        '    {"line": <số dòng 1-based>, "text": "<toàn bộ dòng đã sửa trên một dòng>"}',
+        "  ]",
+        "}",
+        "```",
+        "",
+        "Các dòng cần sửa:",
+    ]
+    for line_no in sorted(issues_by_line.keys()):
+        line_text, reasons = issues_by_line[line_no]
+        lines.append(f'Dòng {line_no} ({"; ".join(reasons)}): "{line_text}"')
+    return "\n".join(lines) + "\n"
 
 
 def _plan_session_window_raw_paths(
@@ -480,6 +875,8 @@ def build_orchestrator_graph(
         chapter_id: int | None = None,
         attempt: int | None = None,
         status: str = "completed",
+        failure_reason: str | None = None,
+        surgical_repairs: int = 0,
     ) -> None:
         if tracer is None or res is None:
             return
@@ -494,6 +891,12 @@ def build_orchestrator_graph(
             inv["attempt"] = attempt
         if model is not None:
             inv["model"] = model
+        if failure_reason is not None:
+            bounded_reason = format_bounded_failure_reason(failure_reason)
+            if bounded_reason:
+                inv["failure_reason"] = bounded_reason
+        if surgical_repairs > 0:
+            inv["surgical_repairs"] = surgical_repairs
         if res_data.get("conversation_id"):
             inv["conversation_id"] = res_data["conversation_id"]
         if isinstance(res_data.get("usage"), dict) and res_data["usage"]:
@@ -1113,7 +1516,10 @@ def build_orchestrator_graph(
 
                 # 2. Get next translation work item
                 work_res = next_translation_work_item(
-                    workspace_root, run_id=run_id, attempt=1
+                    workspace_root,
+                    run_id=run_id,
+                    attempt=1,
+                    include_glossary_context=False,
                 )
                 if work_res.status is not OperationStatus.OK:
                     return {"status": "blocked", "error_message": work_res.reason}
@@ -1178,12 +1584,15 @@ def build_orchestrator_graph(
                 )
 
                 # Adaptive / fixed session rotation check before reserving next chapter
-                if (
-                    controller.session_turns > 0
-                    and controller.should_rotate_before_next(
-                        raw_cjk, explicit_batch_size=explicit_batch_size
+                should_rotate = (
+                    translated_in_batch >= explicit_batch_size
+                    if explicit_batch_size is not None
+                    else (
+                        controller.session_turns > 0
+                        and controller.should_rotate_before_next(raw_cjk)
                     )
-                ):
+                )
+                if should_rotate:
                     _unlink_if_exists(generic_ctx_file)
                     _unlink_if_exists(generic_tail_file)
                     _close_session()
@@ -1239,6 +1648,7 @@ def build_orchestrator_graph(
                 last_err: str | None = None
                 last_failure_kind: str | None = None
                 force_fallback_for_chapter = False
+                expected_trans_shas = _build_translation_sha_map(catalog, bstate)
 
                 def _resolve_retry_feedback(
                     diag_text: str, active_model: str | None, fallback_err: str
@@ -1257,6 +1667,64 @@ def build_orchestrator_graph(
                         )
                     return fallback_err
 
+                def _int_or_none(v: Any) -> int | None:
+                    return v if isinstance(v, int) and not isinstance(v, bool) else None
+
+                def _is_failed_turn(turn_res: Any, turn_data: dict[str, Any]) -> bool:
+                    return (
+                        getattr(turn_res, "timed_out", False)
+                        or getattr(turn_res, "cancelled", False)
+                        or (getattr(turn_res, "exit_code", 0) not in (None, 0))
+                        or turn_data.get("status") == "ERROR"
+                    )
+
+                def _record_turn_telemetry(
+                    turn_res: Any, turn_data: dict[str, Any], turn_cjk: int
+                ) -> None:
+                    usage_val = (
+                        turn_data.get("usage")
+                        if isinstance(turn_data.get("usage"), dict)
+                        else None
+                    )
+                    step_val = _int_or_none(turn_data.get("step_count"))
+                    if step_val is None:
+                        step_val = _int_or_none(getattr(turn_res, "step_count", None))
+                    controller.record_turn(
+                        turn_cjk,
+                        usage=usage_val,
+                        step_count=step_val,
+                        llm_call_count=_int_or_none(turn_data.get("llm_call_count")),
+                        context_tokens=_int_or_none(turn_data.get("context_tokens")),
+                    )
+
+                def _check_protected_mutations(
+                    protected_hashes: dict[str, str | None],
+                    pre_trans_stats: dict[str, tuple[int, int]],
+                ) -> dict[str, Any] | None:
+                    for rel_p, orig_h in protected_hashes.items():
+                        f_path = paths.root / rel_p
+                        curr_h = sha256_file(f_path) if f_path.is_file() else None
+                        if curr_h != orig_h:
+                            _close_session()
+                            return {
+                                "status": "blocked",
+                                "error_message": f"unauthorized workspace mutation detected in {rel_p} during translation",
+                            }
+                    post_trans_stats = _snapshot_dir_stats(paths.translations, ".txt")
+                    mutated_rel = _find_mutated_translation(
+                        paths.translations,
+                        pre_trans_stats,
+                        post_trans_stats,
+                        expected_trans_shas,
+                    )
+                    if mutated_rel is not None:
+                        _close_session()
+                        return {
+                            "status": "blocked",
+                            "error_message": f"unauthorized workspace mutation detected in {mutated_rel} during translation",
+                        }
+                    return None
+
                 while not chapter_promoted:
                     try:
                         attempt = active_journal.reserve(
@@ -1274,8 +1742,9 @@ def build_orchestrator_graph(
                         paths, chapter_id, run_id=run_id, attempt=attempt
                     )
                     staged_txt.parent.mkdir(parents=True, exist_ok=True)
+                    surgical_repairs_used = 0
 
-                    # Snapshot protected hashes
+                    # Full SHA-256 on the 4 small root YAMLs + O(1) scandir stat guard on translations/*.txt
                     protected_hashes = {
                         "book.yaml": sha256_file(paths.book)
                         if paths.book.is_file()
@@ -1290,9 +1759,7 @@ def build_orchestrator_graph(
                         if paths.style.is_file()
                         else None,
                     }
-                    if paths.translations.is_dir():
-                        for f in paths.translations.glob("*.txt"):
-                            protected_hashes[f"translations/{f.name}"] = sha256_file(f)
+                    pre_trans_stats = _snapshot_dir_stats(paths.translations, ".txt")
 
                     model = (
                         resolve_model_for_phase(
@@ -1319,6 +1786,49 @@ def build_orchestrator_graph(
                             _close_session()
                             return q_stop
                     timeout = config.translation_timeout_seconds if config else 1800
+
+                    def _handle_attempt_failure(
+                        turn_res: Any,
+                        *,
+                        status: str,
+                        reason: str,
+                        diag_text: str,
+                        block_prefix: str,
+                        surgical_repairs: int = 0,
+                        check_journal: bool = False,
+                    ) -> dict[str, Any] | None:
+                        nonlocal last_failure_kind, last_err
+                        _close_session()
+                        _record_harness_invocation(
+                            "chapter_translation",
+                            turn_res,
+                            model=model,
+                            chapter_id=chapter_id,
+                            attempt=attempt,
+                            status=status,
+                            failure_reason=reason,
+                            surgical_repairs=surgical_repairs,
+                        )
+                        last_failure_kind = status
+                        last_err = _resolve_retry_feedback(diag_text, model, reason)
+                        j_exists = (
+                            check_journal
+                            and (
+                                paths.reports / f"promotion-journal-{chapter_id}.yaml"
+                            ).is_file()
+                        )
+                        if (
+                            not j_exists
+                            and active_journal.get_attempts(
+                                run_id, f"chapter_{chapter_id}"
+                            )
+                            < max_chapter_attempts
+                        ):
+                            return None
+                        return {
+                            "status": "blocked",
+                            "error_message": f"{block_prefix}: {last_err}",
+                        }
 
                     prompt_work = dict(work_data)
                     next_baseline: GlossaryBaselineSnapshot | None = None
@@ -1424,27 +1934,17 @@ def build_orchestrator_graph(
                             timeout_seconds=timeout,
                         )
 
-                    # Check for unauthorized mutations
-                    for rel_p, orig_h in protected_hashes.items():
-                        f_path = paths.root / rel_p
-                        curr_h = sha256_file(f_path) if f_path.is_file() else None
-                        if curr_h != orig_h:
-                            _close_session()
-                            return {
-                                "status": "blocked",
-                                "error_message": f"unauthorized workspace mutation detected in {rel_p} during translation",
-                            }
+                    mut_err = _check_protected_mutations(
+                        protected_hashes, pre_trans_stats
+                    )
+                    if mut_err is not None:
+                        return mut_err
 
                     res_data = (
                         res.data if isinstance(getattr(res, "data", None), dict) else {}
                     )
                     err_text = _combine_error_text(res, res_data)
-                    is_failed_turn = (
-                        getattr(res, "timed_out", False)
-                        or getattr(res, "cancelled", False)
-                        or (getattr(res, "exit_code", 0) not in (None, 0))
-                        or res_data.get("status") == "ERROR"
-                    )
+                    is_failed_turn = _is_failed_turn(res, res_data)
 
                     if is_failed_turn and is_quota_exhaustion_error(err_text):
                         _close_session()
@@ -1455,20 +1955,12 @@ def build_orchestrator_graph(
                             chapter_id=chapter_id,
                             attempt=attempt,
                             status="quota_exhausted",
+                            failure_reason=err_text,
                         )
                         active_journal.release(run_id, f"chapter_{chapter_id}")
                         return _handle_reactive_quota_error("translate", err_text)
 
                     if is_failed_turn:
-                        _close_session()
-                        _record_harness_invocation(
-                            "chapter_translation",
-                            res,
-                            model=model,
-                            chapter_id=chapter_id,
-                            attempt=attempt,
-                            status="failed",
-                        )
                         default_err = (
                             err_text
                             or f"turn failed (exit_code={getattr(res, 'exit_code', None)}, timed_out={getattr(res, 'timed_out', False)})"
@@ -1478,21 +1970,18 @@ def build_orchestrator_graph(
                             for p in (err_text, str(res_data.get("response") or ""))
                             if p
                         )
-                        last_failure_kind = "failed"
-                        last_err = _resolve_retry_feedback(
-                            diag_text, model, default_err
+                        blocked = _handle_attempt_failure(
+                            res,
+                            status="failed",
+                            reason=default_err,
+                            diag_text=diag_text,
+                            block_prefix=f"chapter {chapter_id} execution failed",
                         )
-                        if (
-                            active_journal.get_attempts(run_id, f"chapter_{chapter_id}")
-                            >= max_chapter_attempts
-                        ):
-                            return {
-                                "status": "blocked",
-                                "error_message": f"chapter {chapter_id} execution failed: {last_err}",
-                            }
+                        if blocked is not None:
+                            return blocked
                         continue
 
-                    # Verify staging
+                    # Verify staging + pre-check glossary consistency for surgical eligibility
                     verify_res = verify_staged_chapter(
                         workspace_root,
                         chapter_id,
@@ -1500,38 +1989,286 @@ def build_orchestrator_graph(
                         attempt=attempt,
                         staged_txt_path=staged_txt,
                     )
+                    issues_by_line: dict[int, tuple[str, list[str]]] = {}
+                    repair_reasons: list[str] = []
+                    initial_failure_kind = "verify_failed"
+
                     if verify_res.status is not OperationStatus.OK:
-                        _close_session()
+                        v_data = (
+                            verify_res.data if isinstance(verify_res.data, dict) else {}
+                        )
+                        cjk_count = int(v_data.get("cjk_char_count") or 0)
+                        can_repair_cjk = (
+                            supports_stream
+                            and session is not None
+                            and surgical_repairs_used == 0
+                            and v_data.get("error_kind") == "cjk_residue"
+                            and 1 <= cjk_count <= 5
+                            and v_data.get("length_ratio_ok") is True
+                            and bool(v_data.get("bad_lines"))
+                        )
+                        if not can_repair_cjk:
+                            diag_text = "\n".join(
+                                p
+                                for p in (
+                                    verify_res.reason,
+                                    err_text,
+                                    str(res_data.get("response") or ""),
+                                )
+                                if p
+                            )
+                            blocked = _handle_attempt_failure(
+                                res,
+                                status="verify_failed",
+                                reason=verify_res.reason,
+                                diag_text=diag_text,
+                                block_prefix=f"chapter {chapter_id} staging verification failed",
+                            )
+                            if blocked is not None:
+                                return blocked
+                            continue
+
+                        proposals, yaml_err = _load_staged_proposals_for_check(
+                            staged_yaml, chapter_id
+                        )
+                        if yaml_err is not None:
+                            bounded_v = (
+                                format_bounded_failure_reason(verify_res.reason)
+                                or verify_res.reason
+                            )
+                            combined_reason = f"{bounded_v}; {yaml_err}"
+                            blocked = _handle_attempt_failure(
+                                res,
+                                status="verify_failed",
+                                reason=combined_reason,
+                                diag_text=combined_reason,
+                                block_prefix=f"chapter {chapter_id} staging verification failed",
+                            )
+                            if blocked is not None:
+                                return blocked
+                            continue
+
+                        staged_text = staged_txt.read_text(encoding="utf-8")
+                        staged_lines = staged_text.splitlines()
+                        glossary_res = validate_staged_glossary_consistency(
+                            workspace_root,
+                            chapter_id,
+                            proposals or {},
+                            staged_text,
+                            raw_path,
+                        )
+                        issues_by_line = _collect_surgical_line_issues(
+                            verify_res, glossary_res, staged_lines
+                        )
+                        if not issues_by_line:
+                            blocked = _handle_attempt_failure(
+                                res,
+                                status="verify_failed",
+                                reason=verify_res.reason,
+                                diag_text=verify_res.reason,
+                                block_prefix=f"chapter {chapter_id} staging verification failed",
+                            )
+                            if blocked is not None:
+                                return blocked
+                            continue
+                        if verify_res.reason:
+                            repair_reasons.append(
+                                format_bounded_failure_reason(verify_res.reason)
+                                or verify_res.reason
+                            )
+                        if (
+                            glossary_res.status is not OperationStatus.OK
+                            and glossary_res.reason
+                        ):
+                            repair_reasons.append(
+                                format_bounded_failure_reason(glossary_res.reason)
+                                or glossary_res.reason
+                            )
+                        initial_failure_kind = "verify_failed"
+                    else:
+                        proposals, yaml_err = _load_staged_proposals_for_check(
+                            staged_yaml, chapter_id
+                        )
+                        if yaml_err is not None:
+                            blocked = _handle_attempt_failure(
+                                res,
+                                status="promote_failed",
+                                reason=yaml_err,
+                                diag_text=yaml_err,
+                                block_prefix=f"chapter {chapter_id} promotion failed",
+                            )
+                            if blocked is not None:
+                                return blocked
+                            continue
+
+                        staged_text = staged_txt.read_text(encoding="utf-8")
+                        staged_lines = staged_text.splitlines()
+                        glossary_res = validate_staged_glossary_consistency(
+                            workspace_root,
+                            chapter_id,
+                            proposals or {},
+                            staged_text,
+                            raw_path,
+                        )
+                        if glossary_res.status is not OperationStatus.OK:
+                            issues_by_line = _collect_surgical_line_issues(
+                                None, glossary_res, staged_lines
+                            )
+                            if not issues_by_line:
+                                # Zero-LLM-turn deterministic staged_yaml reconciliation
+                                reconcile_staged_proposals_yaml(
+                                    staged_yaml, workspace_root
+                                )
+                            elif (
+                                supports_stream
+                                and session is not None
+                                and surgical_repairs_used == 0
+                            ):
+                                if glossary_res.reason:
+                                    repair_reasons.append(
+                                        format_bounded_failure_reason(
+                                            glossary_res.reason
+                                        )
+                                        or glossary_res.reason
+                                    )
+                                initial_failure_kind = "promote_failed"
+                            else:
+                                blocked = _handle_attempt_failure(
+                                    res,
+                                    status="promote_failed",
+                                    reason=glossary_res.reason,
+                                    diag_text=glossary_res.reason,
+                                    block_prefix=f"chapter {chapter_id} promotion failed",
+                                )
+                                if blocked is not None:
+                                    return blocked
+                                continue
+
+                    # Execute max-1 in-session JSON line-patch surgical repair when line patches needed
+                    active_res = res
+                    active_res_data = res_data
+                    if issues_by_line:
+                        repair_reason = (
+                            "; ".join(repair_reasons) or "surgical repair requested"
+                        )
+                        _record_turn_telemetry(res, res_data, raw_cjk)
                         _record_harness_invocation(
                             "chapter_translation",
                             res,
                             model=model,
                             chapter_id=chapter_id,
                             attempt=attempt,
-                            status="verify_failed",
+                            status="repair_requested",
+                            failure_reason=repair_reason,
                         )
-                        diag_text = "\n".join(
-                            p
-                            for p in (
-                                verify_res.reason,
-                                err_text,
-                                str(res_data.get("response") or ""),
+
+                        surgical_prompt = _build_surgical_repair_prompt(
+                            chapter_id, issues_by_line
+                        )
+                        patch_res = session.send_turn(
+                            surgical_prompt, timeout_seconds=min(timeout, 300)
+                        )
+                        session_turns += 1
+                        surgical_repairs_used = 1
+
+                        mut_err = _check_protected_mutations(
+                            protected_hashes, pre_trans_stats
+                        )
+                        if mut_err is not None:
+                            return mut_err
+
+                        patch_data = (
+                            patch_res.data
+                            if isinstance(getattr(patch_res, "data", None), dict)
+                            else {}
+                        )
+                        patch_err_text = _combine_error_text(patch_res, patch_data)
+                        if _is_failed_turn(patch_res, patch_data):
+                            if is_quota_exhaustion_error(patch_err_text):
+                                _close_session()
+                                _record_harness_invocation(
+                                    "chapter_translation",
+                                    patch_res,
+                                    model=model,
+                                    chapter_id=chapter_id,
+                                    attempt=attempt,
+                                    status="quota_exhausted",
+                                    failure_reason=patch_err_text,
+                                    surgical_repairs=1,
+                                )
+                                active_journal.release(run_id, f"chapter_{chapter_id}")
+                                return _handle_reactive_quota_error(
+                                    "translate", patch_err_text
+                                )
+                            patch_fail_reason = (
+                                patch_err_text
+                                or f"surgical repair turn failed (exit_code={getattr(patch_res, 'exit_code', None)}, timed_out={getattr(patch_res, 'timed_out', False)})"
                             )
-                            if p
+                            patch_diag = "\n".join(
+                                p
+                                for p in (
+                                    patch_err_text,
+                                    str(patch_data.get("response") or ""),
+                                )
+                                if p
+                            )
+                            blocked = _handle_attempt_failure(
+                                patch_res,
+                                status=initial_failure_kind,
+                                reason=patch_fail_reason,
+                                diag_text=patch_diag,
+                                block_prefix=f"chapter {chapter_id} surgical repair failed",
+                                surgical_repairs=1,
+                            )
+                            if blocked is not None:
+                                return blocked
+                            continue
+
+                        patch_apply_res = _parse_and_apply_surgical_line_patch(
+                            staged_txt,
+                            str(patch_data.get("response") or ""),
+                            expected_chapter_id=chapter_id,
+                            allowed_lines=set(issues_by_line.keys()),
                         )
-                        last_failure_kind = "verify_failed"
-                        last_err = _resolve_retry_feedback(
-                            diag_text, model, verify_res.reason
+                        if patch_apply_res.status is not OperationStatus.OK:
+                            combined_patch_err = (
+                                f"{repair_reason} ({patch_apply_res.reason})"
+                            )
+                            blocked = _handle_attempt_failure(
+                                patch_res,
+                                status=initial_failure_kind,
+                                reason=combined_patch_err,
+                                diag_text=combined_patch_err,
+                                block_prefix=f"chapter {chapter_id} surgical repair failed",
+                                surgical_repairs=1,
+                            )
+                            if blocked is not None:
+                                return blocked
+                            continue
+
+                        reconcile_staged_proposals_yaml(staged_yaml, workspace_root)
+                        verify_res = verify_staged_chapter(
+                            workspace_root,
+                            chapter_id,
+                            run_id=run_id,
+                            attempt=attempt,
+                            staged_txt_path=staged_txt,
                         )
-                        if (
-                            active_journal.get_attempts(run_id, f"chapter_{chapter_id}")
-                            >= max_chapter_attempts
-                        ):
-                            return {
-                                "status": "blocked",
-                                "error_message": f"chapter {chapter_id} staging verification failed: {last_err}",
-                            }
-                        continue
+                        if verify_res.status is not OperationStatus.OK:
+                            blocked = _handle_attempt_failure(
+                                patch_res,
+                                status="verify_failed",
+                                reason=verify_res.reason,
+                                diag_text=verify_res.reason,
+                                block_prefix=f"chapter {chapter_id} staging verification failed",
+                                surgical_repairs=1,
+                            )
+                            if blocked is not None:
+                                return blocked
+                            continue
+
+                        active_res = patch_res
+                        active_res_data = patch_data
 
                     # Promote
                     prom_res = promote_chapter_translation(
@@ -1544,58 +2281,28 @@ def build_orchestrator_graph(
                         snapshot_interval=snapshot_interval,
                     )
                     if prom_res.status is not OperationStatus.OK:
-                        _close_session()
-                        _record_harness_invocation(
-                            "chapter_translation",
-                            res,
-                            model=model,
-                            chapter_id=chapter_id,
-                            attempt=attempt,
+                        blocked = _handle_attempt_failure(
+                            active_res,
                             status="promote_failed",
+                            reason=prom_res.reason,
+                            diag_text=prom_res.reason,
+                            block_prefix=f"chapter {chapter_id} promotion failed",
+                            surgical_repairs=surgical_repairs_used,
+                            check_journal=True,
                         )
-                        j_file = paths.reports / f"promotion-journal-{chapter_id}.yaml"
-                        if (
-                            not j_file.is_file()
-                            and active_journal.get_attempts(
-                                run_id, f"chapter_{chapter_id}"
-                            )
-                            < max_chapter_attempts
-                        ):
-                            last_failure_kind = "promote_failed"
-                            last_err = prom_res.reason
-                            continue
-                        return {
-                            "status": "blocked",
-                            "error_message": f"chapter {chapter_id} promotion failed: {prom_res.reason}",
-                        }
+                        if blocked is not None:
+                            return blocked
+                        continue
 
                     chapter_promoted = True
                     translated_in_batch += 1
                     last_chapter_id = chapter_id
                     if supports_stream:
                         session_glossary_baseline = next_baseline
-                    usage_val = (
-                        res_data.get("usage")
-                        if isinstance(res_data.get("usage"), dict)
-                        else None
-                    )
-
-                    def _int_or_none(v: Any) -> int | None:
-                        return (
-                            v
-                            if isinstance(v, int) and not isinstance(v, bool)
-                            else None
-                        )
-
-                    step_val = _int_or_none(res_data.get("step_count"))
-                    if step_val is None:
-                        step_val = _int_or_none(getattr(res, "step_count", None))
-                    controller.record_turn(
-                        raw_cjk,
-                        usage=usage_val,
-                        step_count=step_val,
-                        llm_call_count=_int_or_none(res_data.get("llm_call_count")),
-                        context_tokens=_int_or_none(res_data.get("context_tokens")),
+                    _record_turn_telemetry(
+                        active_res,
+                        active_res_data,
+                        0 if surgical_repairs_used > 0 else raw_cjk,
                     )
                     _unlink_if_exists(generic_ctx_file)
                     _unlink_if_exists(generic_tail_file)
@@ -1604,11 +2311,12 @@ def build_orchestrator_graph(
                     ]
                     _record_harness_invocation(
                         "chapter_translation",
-                        res,
+                        active_res,
                         model=model,
                         chapter_id=chapter_id,
                         attempt=attempt,
                         status="promoted",
+                        surgical_repairs=surgical_repairs_used,
                     )
 
                 if (
@@ -1620,7 +2328,10 @@ def build_orchestrator_graph(
 
             # Batch completed: check if more chapters remain
             work_res = next_translation_work_item(
-                workspace_root, run_id=run_id, attempt=1
+                workspace_root,
+                run_id=run_id,
+                attempt=1,
+                include_glossary_context=False,
             )
             if (
                 work_res.status is OperationStatus.OK
