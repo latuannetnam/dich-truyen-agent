@@ -1992,6 +1992,7 @@ def build_orchestrator_graph(
                     issues_by_line: dict[int, tuple[str, list[str]]] = {}
                     repair_reasons: list[str] = []
                     initial_failure_kind = "verify_failed"
+                    proposals: dict[str, GlossaryTerm] | None = None
 
                     if verify_res.status is not OperationStatus.OK:
                         v_data = (
@@ -2111,16 +2112,24 @@ def build_orchestrator_graph(
                             raw_path,
                         )
                         if glossary_res.status is not OperationStatus.OK:
+                            g_data = (
+                                glossary_res.data
+                                if isinstance(glossary_res.data, dict)
+                                else {}
+                            )
                             issues_by_line = _collect_surgical_line_issues(
                                 None, glossary_res, staged_lines
                             )
-                            if not issues_by_line:
+                            if not issues_by_line and not g_data.get(
+                                "rejected_alias_usages"
+                            ):
                                 # Zero-LLM-turn deterministic staged_yaml reconciliation
                                 reconcile_staged_proposals_yaml(
                                     staged_yaml, workspace_root
                                 )
                             elif (
-                                supports_stream
+                                issues_by_line
+                                and supports_stream
                                 and session is not None
                                 and surgical_repairs_used == 0
                             ):
@@ -2148,6 +2157,7 @@ def build_orchestrator_graph(
                     active_res = res
                     active_res_data = res_data
                     if issues_by_line:
+                        pre_patch_proposals = proposals or {}
                         repair_reason = (
                             "; ".join(repair_reasons) or "surgical repair requested"
                         )
@@ -2245,6 +2255,38 @@ def build_orchestrator_graph(
                             if blocked is not None:
                                 return blocked
                             continue
+
+                        # Confirm patched staged_txt no longer retains conflicted phrases or rejected aliases
+                        # before reconciling staged_yaml (which strips conflicting proposals).
+                        patched_text = staged_txt.read_text(encoding="utf-8")
+                        patched_lines = patched_text.splitlines()
+                        post_glossary_res = validate_staged_glossary_consistency(
+                            workspace_root,
+                            chapter_id,
+                            pre_patch_proposals,
+                            patched_text,
+                            raw_path,
+                        )
+                        if post_glossary_res.status is not OperationStatus.OK:
+                            post_g_data = (
+                                post_glossary_res.data
+                                if isinstance(post_glossary_res.data, dict)
+                                else {}
+                            )
+                            if _collect_surgical_line_issues(
+                                None, post_glossary_res, patched_lines
+                            ) or post_g_data.get("rejected_alias_usages"):
+                                blocked = _handle_attempt_failure(
+                                    patch_res,
+                                    status="promote_failed",
+                                    reason=post_glossary_res.reason,
+                                    diag_text=post_glossary_res.reason,
+                                    block_prefix=f"chapter {chapter_id} promotion failed",
+                                    surgical_repairs=1,
+                                )
+                                if blocked is not None:
+                                    return blocked
+                                continue
 
                         reconcile_staged_proposals_yaml(staged_yaml, workspace_root)
                         verify_res = verify_staged_chapter(

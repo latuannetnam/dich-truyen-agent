@@ -2432,3 +2432,321 @@ def test_parse_and_apply_surgical_line_patch_and_scandir_helpers(
     assert staged.read_text(encoding="utf-8") == (
         "# Chương 1: Tiêu đề\n\nDòng 3 nói “kiếm”!\nDòng 4 bình thường.\n"
     )
+
+
+def test_translate_node_escalates_when_surgical_patch_leaves_conflicted_phrase_in_text(
+    tmp_path: Path,
+) -> None:
+    import json
+    from datetime import UTC, datetime
+    from dich_truyen_agent.glossary import initialize_glossary_file
+    from dich_truyen_agent.orchestrator.runners.base import HarnessRunResult
+
+    fix = TranslationGraphFixture(tmp_path, chapter_count=1)
+    initialize_glossary_file(
+        fix.wf.root,
+        {"芦花岛": {"translation": "Lô Hoa Đảo", "category": "location"}},
+    )
+    _rewrite_raw_and_reapprove_crawl(fix, ["芦花岛 " * 80])
+    conflicts_path = fix.wf.root / "reports" / "glossary-conflicts.yaml"
+    assert not conflicts_path.exists()
+
+    now = datetime.now(UTC)
+    sessions: list[Any] = []
+
+    class IncompletePatchSession:
+        def __init__(self, model: str | None) -> None:
+            self.model = model
+            self.turns: list[str] = []
+            self.closed = False
+
+        def send_turn(
+            self, prompt: str, *, timeout_seconds: int = 1800
+        ) -> HarnessRunResult:
+            del timeout_seconds
+            self.turns.append(prompt)
+            if prompt.lstrip().startswith("[SURGICAL REPAIR — JSON PATCH ONLY]"):
+                assert "Dòng 3" in prompt
+                assert "Dòng 5" in prompt
+                # Valid fenced JSON patch for line 3 whose text STILL contains "đảo Lô Hoa"
+                patch_json = json.dumps(
+                    {
+                        "status": "patched",
+                        "chapter_id": 1,
+                        "line_patches": [
+                            {
+                                "line": 3,
+                                "text": "Sáng sớm bọn họ vẫn rời khỏi đảo Lô Hoa ngay trong đêm.",
+                            }
+                        ],
+                    },
+                    ensure_ascii=False,
+                )
+                return HarnessRunResult(
+                    exit_code=0,
+                    started_at=now,
+                    ended_at=now,
+                    stdout_path=fix.wf.root / "o_incomp_patch.ndjson",
+                    stderr_path=fix.wf.root / "e_incomp_patch.log",
+                    data={
+                        "conversation_id": f"sess-{self.model}",
+                        "status": "SUCCESS",
+                        "response": f"```json\n{patch_json}\n```",
+                    },
+                )
+
+            kv = _extract_prompt_kv(prompt)
+            staged_txt = Path(kv["staged_txt"])
+            staged_yaml = Path(kv["staged_yaml"])
+            staged_txt.parent.mkdir(parents=True, exist_ok=True)
+            pad = "\n".join(
+                f"Đoạn văn số {i} miêu tả bến sông tĩnh lặng buổi sớm."
+                for i in range(6, 18)
+            )
+            if self.model == "gemini-4-hydrogen-medium":
+                staged_txt.write_text(
+                    "# Chương 1: Lô Hoa Đảo\n\n"
+                    "Bọn họ rời khỏi đảo Lô Hoa ngay trong đêm.\n"
+                    "Gió thu thổi nhẹ qua bến sông vắng lặng.\n"
+                    "Từ xa nhìn lại, đảo Lô Hoa chìm trong sương mù.\n"
+                    f"{pad}\n",
+                    encoding="utf-8",
+                )
+                staged_yaml.write_text(
+                    '芦花岛:\n  translation: "đảo Lô Hoa"\n  category: "location"\n',
+                    encoding="utf-8",
+                )
+            else:
+                staged_txt.write_text(
+                    "# Chương 1: Lô Hoa Đảo\n\n"
+                    "Bọn họ rời khỏi Lô Hoa Đảo ngay trong đêm.\n"
+                    "Gió thu thổi nhẹ qua bến sông vắng lặng.\n"
+                    "Từ xa nhìn lại, Lô Hoa Đảo chìm trong sương mù.\n"
+                    f"{pad}\n",
+                    encoding="utf-8",
+                )
+                staged_yaml.write_text("{}\n", encoding="utf-8")
+
+            return HarnessRunResult(
+                exit_code=0,
+                started_at=now,
+                ended_at=now,
+                stdout_path=fix.wf.root / f"o_incomp_{len(sessions)}.ndjson",
+                stderr_path=fix.wf.root / f"e_incomp_{len(sessions)}.log",
+                data={"conversation_id": f"sess-{self.model}", "status": "SUCCESS"},
+            )
+
+        def close(self) -> None:
+            self.closed = True
+
+    class IncompletePatchRunner:
+        def open_translation_session(self, **kw):
+            sess = IncompletePatchSession(kw.get("model"))
+            sessions.append(sess)
+            return sess
+
+    config = OrchestratorConfig(
+        workspace_root=fix.wf.root,
+        start_at="translate",
+        stop_after="translate",
+        batch_size=None,
+        seed_chapters=0,
+        global_model="gemini-4-neon-high",
+        translation_model="gemini-4-hydrogen-medium",
+        escalation_model="gemini-4-neon-medium",
+        fallback_model="claude-sonnet-5-5-medium",
+    )
+    gr = GraphRunner(fix.ops, IncompletePatchRunner(), config)
+    outcome = gr.run()
+
+    assert outcome.status == "completed", outcome.error_message
+    assert len(sessions) == 2
+    assert [s.model for s in sessions] == [
+        "gemini-4-hydrogen-medium",
+        "gemini-4-neon-medium",
+    ]
+    assert sessions[0].closed is True
+    assert sessions[1].closed is True
+    assert len(sessions[0].turns) == 2
+    assert len(sessions[1].turns) == 1
+
+    ch1_text = fix.wf.translation_paths[0].read_text(encoding="utf-8")
+    assert "Lô Hoa Đảo" in ch1_text
+    assert "đảo Lô Hoa" not in ch1_text
+    assert not conflicts_path.exists()
+
+    summary = json.loads(
+        (
+            fix.wf.root / "reports" / "runs" / config.run_id / "run_summary.json"
+        ).read_text(encoding="utf-8")
+    )
+    ch_invs = [
+        i for i in summary["invocations"] if i.get("phase") == "chapter_translation"
+    ]
+    assert [i["status"] for i in ch_invs] == [
+        "repair_requested",
+        "promote_failed",
+        "promoted",
+    ]
+    assert ch_invs[1]["surgical_repairs"] == 1
+    assert ch_invs[1]["model"] == "gemini-4-hydrogen-medium"
+    assert ch_invs[2]["model"] == "gemini-4-neon-medium"
+    assert summary["retry_summary"]["repair_requested_count"] == 1
+    assert summary["retry_summary"]["failed_invocations"] == 1
+    assert summary["retry_summary"]["promoted_count"] == 1
+    assert summary["retry_summary"]["surgical_repair_promoted_count"] == 0
+    assert summary["retry_summary"]["by_reason_bucket"] == {
+        "glossary_proposal_conflict": 2
+    }
+
+
+def test_translate_node_aborts_without_reconcile_when_rejected_alias_has_no_line_matches(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+    from datetime import UTC, datetime
+    from dich_truyen_agent.glossary import (
+        append_glossary_conflicts,
+        initialize_glossary_file,
+    )
+    from dich_truyen_agent.models import GlossaryConflict
+    from dich_truyen_agent.orchestrator import graph as graph_mod
+    from dich_truyen_agent.orchestrator.runners.base import HarnessRunResult
+
+    fix = TranslationGraphFixture(tmp_path, chapter_count=1)
+    initialize_glossary_file(
+        fix.wf.root,
+        {
+            "陈平安": {"translation": "Trần Bình An", "category": "character"},
+            "芦花岛": {"translation": "Lô Hoa Đảo", "category": "location"},
+        },
+    )
+    append_glossary_conflicts(
+        fix.wf.root,
+        [
+            GlossaryConflict(
+                term="陈平安",
+                existing_translation="Trần Bình An",
+                existing_source="initial_generation",
+                proposed_translation="Trần Tiểu\nAn",
+                proposed_source="chapter_1_proposal",
+                chapter_id=1,
+            )
+        ],
+    )
+    _rewrite_raw_and_reapprove_crawl(fix, ["陈平安 芦花岛 " * 80])
+
+    reconcile_calls: list[Path] = []
+    promote_attempts: list[int | None] = []
+    orig_reconcile = graph_mod.reconcile_staged_proposals_yaml
+    orig_promote = graph_mod.promote_chapter_translation
+
+    def tracking_reconcile(staged_yaml_path: Path, workspace_root: Path) -> bool:
+        reconcile_calls.append(staged_yaml_path)
+        return orig_reconcile(staged_yaml_path, workspace_root)
+
+    def tracking_promote(workspace_root: Path, chapter_id: int, **kwargs: Any) -> Any:
+        promote_attempts.append(kwargs.get("attempt"))
+        return orig_promote(workspace_root, chapter_id, **kwargs)
+
+    monkeypatch.setattr(
+        graph_mod, "reconcile_staged_proposals_yaml", tracking_reconcile
+    )
+    monkeypatch.setattr(graph_mod, "promote_chapter_translation", tracking_promote)
+
+    now = datetime.now(UTC)
+    sessions: list[Any] = []
+
+    class AliasNoLineSession:
+        def __init__(self, model: str | None) -> None:
+            self.model = model
+            self.turns: list[str] = []
+            self.closed = False
+
+        def send_turn(
+            self, prompt: str, *, timeout_seconds: int = 1800
+        ) -> HarnessRunResult:
+            del timeout_seconds
+            self.turns.append(prompt)
+            assert not prompt.lstrip().startswith("[SURGICAL REPAIR")
+            kv = _extract_prompt_kv(prompt)
+            staged_txt = Path(kv["staged_txt"])
+            staged_yaml = Path(kv["staged_yaml"])
+            staged_txt.parent.mkdir(parents=True, exist_ok=True)
+            pad = "\n".join(
+                f"Đoạn văn số {i} miêu tả bến sông tĩnh lặng buổi sớm và dòng nước trôi xuôi."
+                for i in range(6, 30)
+            )
+            if self.model == "gemini-4-hydrogen-medium":
+                # Multiline rejected alias matches full text but not any single line
+                staged_txt.write_text(
+                    "# Chương 1: Lô Hoa Đảo\n\n"
+                    "Bọn họ gặp Trần Tiểu\n"
+                    "An trên bến Lô Hoa Đảo lúc rạng đông.\n"
+                    f"{pad}\n",
+                    encoding="utf-8",
+                )
+                staged_yaml.write_text(
+                    '芦花岛:\n  translation: "đảo Lô Hoa"\n  category: "location"\n',
+                    encoding="utf-8",
+                )
+            else:
+                staged_txt.write_text(
+                    "# Chương 1: Lô Hoa Đảo\n\n"
+                    "Bọn họ gặp Trần Bình An trên bến Lô Hoa Đảo lúc rạng đông.\n"
+                    f"{pad}\n",
+                    encoding="utf-8",
+                )
+                staged_yaml.write_text("{}\n", encoding="utf-8")
+            return HarnessRunResult(
+                exit_code=0,
+                started_at=now,
+                ended_at=now,
+                stdout_path=fix.wf.root / f"o_alias_noline_{len(sessions)}.ndjson",
+                stderr_path=fix.wf.root / f"e_alias_noline_{len(sessions)}.log",
+                data={"conversation_id": f"sess-{self.model}", "status": "SUCCESS"},
+            )
+
+        def close(self) -> None:
+            self.closed = True
+
+    class AliasNoLineRunner:
+        def open_translation_session(self, **kw):
+            sess = AliasNoLineSession(kw.get("model"))
+            sessions.append(sess)
+            return sess
+
+    config = OrchestratorConfig(
+        workspace_root=fix.wf.root,
+        start_at="translate",
+        stop_after="translate",
+        batch_size=None,
+        seed_chapters=0,
+        global_model="gemini-4-neon-high",
+        translation_model="gemini-4-hydrogen-medium",
+        escalation_model="gemini-4-neon-medium",
+        fallback_model="claude-sonnet-5-5-medium",
+    )
+    gr = GraphRunner(fix.ops, AliasNoLineRunner(), config)
+    outcome = gr.run()
+
+    assert outcome.status == "completed", outcome.error_message
+    assert len(sessions) == 2
+    assert len(sessions[0].turns) == 1
+    assert reconcile_calls == []
+    assert promote_attempts == [2]
+
+    ch1_text = fix.wf.translation_paths[0].read_text(encoding="utf-8")
+    assert "Trần Bình An" in ch1_text
+    assert "Trần Tiểu\nAn" not in ch1_text
+
+    summary = json.loads(
+        (
+            fix.wf.root / "reports" / "runs" / config.run_id / "run_summary.json"
+        ).read_text(encoding="utf-8")
+    )
+    ch_invs = [
+        i for i in summary["invocations"] if i.get("phase") == "chapter_translation"
+    ]
+    assert [i["status"] for i in ch_invs] == ["promote_failed", "promoted"]
