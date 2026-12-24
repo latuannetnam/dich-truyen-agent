@@ -12,6 +12,7 @@ import yaml
 
 from dich_truyen_agent.orchestrator.runners.base import HarnessRunResult
 from dich_truyen_agent.storage import sha256_file
+from tools.local_benchmark.cli import main as cli_main
 from tools.local_benchmark.config import (
     DEFAULT_CONFIG_PATH,
     BenchmarkConfig,
@@ -1084,3 +1085,79 @@ def test_decision_gate_order_and_markdown_report(tmp_path: Path) -> None:
     assert "8.00" in content
     assert "9.00" in content
     assert "REJECT" in content  # 1/2 = 50% < 60%
+
+
+def test_cli_preflight_and_no_auto_load_validation(monkeypatch, capsys) -> None:
+    monkeypatch.setattr("tools.local_benchmark.cli.server_is_running", lambda: True)
+    monkeypatch.setattr(
+        "tools.local_benchmark.cli.list_local_models",
+        lambda: ["qwen3.5-9b-gguf"],
+    )
+    code = cli_main(["preflight"])
+    assert code == 0
+    out = capsys.readouterr().out
+    assert "READY" in out
+    assert "MISSING" in out
+
+    # --no-auto-load with >1 model must exit non-zero
+    code_err = cli_main(["run", "--run-id", "test-bad", "--no-auto-load"])
+    assert code_err != 0
+
+
+def test_cli_report_generates_markdown_and_blind_bundle(tmp_path: Path) -> None:
+    src = _create_mini_source_book(tmp_path)
+    runs_root = tmp_path / "runs"
+    cfg_path = tmp_path / "cfg.yaml"
+    cfg_path.write_text(
+        yaml.safe_dump(
+            {
+                "source_book": str(src),
+                "start_chapter": 4,
+                "end_chapter": 5,
+                "models": [
+                    {
+                        "key": "m-alpha",
+                        "display_name": "Model Alpha",
+                        "lms_model_id": "m-alpha",
+                        "adapter": "general_novel",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    cfg = load_benchmark_config(cfg_path)
+    run_model_benchmark(
+        config=cfg,
+        model_spec=cfg.models[0],
+        run_id="rcli",
+        runs_root=runs_root,
+        client=_FakeLMClient(),  # type: ignore[arg-type]
+        model_identifier="m-alpha",
+        sampler_factory=lambda: HardwareSampler(
+            interval_seconds=0.01,
+            gpu_probe=lambda: GpuSample(3000.0, 40.0, 50.0),
+            ram_probe=lambda: 18.0,
+        ),
+    )
+    out_md = tmp_path / "cli-report.md"
+    code = cli_main(
+        [
+            "report",
+            "--run-id",
+            "rcli",
+            "--config",
+            str(cfg_path),
+            "--runs-root",
+            str(runs_root),
+            "--prepare-blind-judge",
+            "--seed",
+            "77",
+            "--output",
+            str(out_md),
+        ]
+    )
+    assert code == 0
+    assert out_md.is_file()
+    assert (runs_root / "rcli" / "excerpts.md").is_file()
+    assert (runs_root / "rcli" / "blind-judge" / "blind-key.json").is_file()
