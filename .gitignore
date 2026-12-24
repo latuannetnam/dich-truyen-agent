@@ -227,3 +227,7 @@ __marimo__/
 
 #Books related
 books/*
+
+# Local benchmark ephemeral workspaces
+.tmp/
+

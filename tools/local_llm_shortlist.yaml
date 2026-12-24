@@ -1,0 +1,69 @@
+source_book: books/kiem-lai
+start_chapter: 4
+end_chapter: 8
+lm_studio_base_url: http://127.0.0.1:1234
+load_timeout_seconds: 180
+request_timeout_seconds: 600
+
+models:
+  - key: qwen3.5-9b
+    display_name: Qwen3.5-9B
+    lms_model_id: qwen3.5-9b
+    adapter: general_novel
+    context_length: 16384
+    gpu_offload: "max"
+    temperature: 0.2
+    top_p: 0.9
+    max_tokens: 8192
+    extra_body:
+      chat_template_kwargs:
+        enable_thinking: false
+    notes: "Dense Q5_K_M/Q6_K (~6.5-7.5 GB), 100% VRAM. Run preflight to confirm exact lms ls identifier."
+
+  - key: gemma-4-12b-it
+    display_name: Gemma-4-12B-it
+    lms_model_id: gemma-4-12b-it
+    adapter: general_novel
+    context_length: 16384
+    gpu_offload: "max"
+    temperature: 0.2
+    top_p: 0.9
+    max_tokens: 8192
+    notes: "Dense + Hybrid Attention Q4_K_M/IQ4_XS (~7.5-8.5 GB). Enable Q8_0 KV cache in LM Studio if free VRAM < 9.5 GB."
+
+  - key: hy-mt1.5-7b
+    display_name: HY-MT1.5-7B
+    lms_model_id: hy-mt1.5-7b
+    adapter: hy_mt_terminology
+    context_length: 16384
+    gpu_offload: "max"
+    temperature: 0.1
+    top_p: 0.85
+    max_tokens: 8192
+    chunk_max_cjk: 2500
+    notes: "Tencent specialized MT Q6_K/Q8_0 (~6-7.5 GB), Terminology Intervention + Contextual Translation. Does not emit staged_yaml."
+
+  - key: qwen3.5-35b-a3b
+    display_name: Qwen3.5-35B-A3B
+    lms_model_id: qwen3.5-35b-a3b
+    adapter: general_novel
+    context_length: 16384
+    gpu_offload: "auto"
+    temperature: 0.2
+    top_p: 0.9
+    max_tokens: 8192
+    extra_body:
+      chat_template_kwargs:
+        enable_thinking: false
+    notes: "MoE 35B/3B active Q4_K_M (~21 GB), hybrid GPU + 64 GB DDR4 RAM."
+
+  - key: gemma-4-26b-a4b
+    display_name: Gemma-4-26B-A4B
+    lms_model_id: gemma-4-26b-a4b
+    adapter: general_novel
+    context_length: 16384
+    gpu_offload: "auto"
+    temperature: 0.2
+    top_p: 0.9
+    max_tokens: 8192
+    notes: "MoE 26B/4B active Q4_K_M (~16.5 GB hybrid) or IQ3_S (~11 GB VRAM). Supports manual --no-auto-load tuning."
