@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import subprocess
+import time as _time
 
 import httpx
 import pytest
@@ -12,6 +13,11 @@ from tools.local_benchmark.config import (
     DEFAULT_CONFIG_PATH,
     BenchmarkConfig,
     load_benchmark_config,
+)
+from tools.local_benchmark.hardware import (
+    GpuSample,
+    HardwareSampler,
+    parse_nvidia_smi_csv,
 )
 from tools.local_benchmark.lmstudio import (
     LMStudioClient,
@@ -301,3 +307,40 @@ def test_hy_mt_chunking_and_prompt_contract() -> None:
     assert msgs[0]["role"] == "user"
     assert "陈平安 => Trần Bình An" in msgs[0]["content"]
     assert "GLOSSARY_YAML" not in msgs[0]["content"]
+
+
+def test_parse_nvidia_smi_csv() -> None:
+    sample = parse_nvidia_smi_csv("8192, 95, 68\n")
+    assert sample == GpuSample(memory_used_mb=8192.0, gpu_util_pct=95.0, temp_c=68.0)
+    assert parse_nvidia_smi_csv("invalid line") is None
+
+
+def test_hardware_sampler_aggregates_peaks_and_baseline() -> None:
+    gpu_seq = iter(
+        [
+            GpuSample(2900.0, 5.0, 40.0),
+            GpuSample(8100.0, 80.0, 62.0),
+            GpuSample(9400.0, 100.0, 71.0),
+        ]
+    )
+    ram_seq = iter([18.5, 29.0, 31.2])
+
+    def next_gpu() -> GpuSample | None:
+        return next(gpu_seq, GpuSample(9400.0, 100.0, 71.0))
+
+    def next_ram() -> float | None:
+        return next(ram_seq, 31.2)
+
+    with HardwareSampler(
+        interval_seconds=0.01,
+        gpu_probe=next_gpu,
+        ram_probe=next_ram,
+    ) as sampler:
+        _time.sleep(0.05)
+
+    metrics = sampler.metrics
+    assert metrics.vram_baseline_mb == 2900.0
+    assert metrics.vram_peak_mb == 9400.0
+    assert metrics.gpu_temp_peak_c == 71.0
+    assert metrics.ram_peak_gb == 31.2
+    assert metrics.sample_count >= 2
