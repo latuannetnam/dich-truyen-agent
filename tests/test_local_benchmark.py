@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import UTC, datetime
 import json
 from pathlib import Path
 import subprocess
@@ -9,6 +10,7 @@ import httpx
 import pytest
 import yaml
 
+from dich_truyen_agent.orchestrator.runners.base import HarnessRunResult
 from dich_truyen_agent.storage import sha256_file
 from tools.local_benchmark.config import (
     DEFAULT_CONFIG_PATH,
@@ -44,8 +46,14 @@ from tools.local_benchmark.report import (
     extract_parallel_excerpts,
     generate_markdown_report,
     prepare_blind_judge_bundle,
+    run_blind_judge,
 )
-from tools.local_benchmark.runner import run_benchmark_suite, run_model_benchmark
+from tools.local_benchmark.runner import (
+    ChapterBenchmarkRecord,
+    ModelBenchmarkResult,
+    run_benchmark_suite,
+    run_model_benchmark,
+)
 
 
 def test_load_default_shortlist_manifest() -> None:
@@ -637,16 +645,327 @@ def test_extract_parallel_excerpts_and_blind_judge_roundtrip(tmp_path: Path) -> 
     blind_dir_1 = prepare_blind_judge_bundle(
         config=cfg, run_id="r2", runs_root=runs_root, seed=20261224
     )
+    bundle_dir = blind_dir_1 / "bundle"
     key_1 = json.loads((blind_dir_1 / "blind-key.json").read_text(encoding="utf-8"))
+    assert not (bundle_dir / "blind-key.json").exists()
+    assert (bundle_dir / "judge-prompt.md").is_file()
+    assert (bundle_dir / "raw_excerpts.md").is_file()
+    assert (bundle_dir / "candidate_A.md").is_file()
+    assert (bundle_dir / "candidate_B.md").is_file()
+    prompt_text = (bundle_dir / "judge-prompt.md").read_text(encoding="utf-8")
+    assert (bundle_dir / "raw_excerpts.md").resolve().as_posix() in prompt_text
+    assert (bundle_dir / "candidate_A.md").resolve().as_posix() in prompt_text
+    assert (bundle_dir / "candidate_B.md").resolve().as_posix() in prompt_text
+    for cand_file in bundle_dir.glob("candidate_*.md"):
+        assert "[FAILED-DRAFT]" not in cand_file.read_text(encoding="utf-8")
+
+    # Plant stale candidate and stale scores; re-running must clear both.
+    stale_cand = bundle_dir / "candidate_Z.md"
+    stale_cand.write_text("stale candidate", encoding="utf-8")
+    stale_scores = blind_dir_1 / "blind-scores.json"
+    stale_scores.write_text('{"scores": {"Z": {}}}', encoding="utf-8")
+
     blind_dir_2 = prepare_blind_judge_bundle(
         config=cfg, run_id="r2", runs_root=runs_root, seed=20261224
     )
     key_2 = json.loads((blind_dir_2 / "blind-key.json").read_text(encoding="utf-8"))
     assert key_1 == key_2
     assert set(key_1["mapping"].values()) == {"agy_baseline", "m-alpha"}
-    assert (blind_dir_1 / "judge-prompt.md").is_file()
-    assert (blind_dir_1 / "candidate_A.md").is_file()
-    assert (blind_dir_1 / "candidate_B.md").is_file()
+    assert not stale_cand.exists()
+    assert not stale_scores.exists()
+
+
+def test_excerpt_alignment_with_mismatched_paragraph_counts(tmp_path: Path) -> None:
+    src = _create_mini_source_book(tmp_path)
+    # Expand baseline Ch.5 to 12 paragraphs while candidate has only 2 paragraphs.
+    ch5_name = "0005-chuong-0005.txt"
+    long_base = "\n\n".join(
+        ["# Chương 5: Thử Nghiệm 5"]
+        + [f"Đoạn dẫn {i}." for i in range(1, 6)]
+        + [f"“Hội thoại dài {i}.”" for i in range(1, 7)]
+    )
+    (src / "translations" / ch5_name).write_text(long_base + "\n", encoding="utf-8")
+    long_raw = "\n\n".join(
+        ["第5章 测试"]
+        + [f"前段 {i}。" for i in range(1, 4)]
+        + [f"“对话 {i}。”" for i in range(1, 4)]
+    )
+    (src / "raw" / ch5_name).write_text(long_raw + "\n", encoding="utf-8")
+
+    runs_root = tmp_path / "runs"
+    cand_file = runs_root / "r-align" / "m-short" / "ch5.txt"
+    cand_file.parent.mkdir(parents=True, exist_ok=True)
+    cand_file.write_text("# Chương 5\n\nNội dung ngắn duy nhất.\n", encoding="utf-8")
+    result = ModelBenchmarkResult(
+        run_id="r-align",
+        model_key="m-short",
+        display_name="Short Model",
+        lms_model_id="m-short",
+        adapter="general_novel",
+        status="completed",
+        started_at="2026-12-24T00:00:00Z",
+        ended_at="2026-12-24T00:01:00Z",
+        chapters=[
+            ChapterBenchmarkRecord(
+                chapter_id=5,
+                attempt_1_passed=True,
+                output_path=str(cand_file.resolve()),
+            )
+        ],
+    )
+    (runs_root / "r-align" / "m-short" / "benchmark-result.json").write_text(
+        result.model_dump_json(), encoding="utf-8"
+    )
+    cfg = BenchmarkConfig(
+        source_book=str(src),
+        start_chapter=4,
+        end_chapter=5,
+        models=[
+            ModelSpec(
+                key="m-short",
+                display_name="Short Model",
+                lms_model_id="m-short",
+                adapter="general_novel",
+            )
+        ],
+    )
+    excerpts_md = extract_parallel_excerpts(
+        config=cfg, run_id="r-align", runs_root=runs_root
+    ).read_text(encoding="utf-8")
+    assert "Nội dung ngắn duy nhất." in excerpts_md
+    assert "对话" in excerpts_md
+    assert "(trống)" in excerpts_md  # Ch.4 absent from candidate result
+
+
+def test_run_blind_judge_envelope_and_failures(tmp_path: Path) -> None:
+    src = _create_mini_source_book(tmp_path)
+    runs_root = tmp_path / "runs"
+    cfg = BenchmarkConfig(
+        source_book=str(src),
+        start_chapter=4,
+        end_chapter=5,
+        models=[
+            ModelSpec(
+                key="m-alpha",
+                display_name="Model Alpha",
+                lms_model_id="m-alpha",
+                adapter="general_novel",
+            )
+        ],
+    )
+    run_model_benchmark(
+        config=cfg,
+        model_spec=cfg.models[0],
+        run_id="r-judge",
+        runs_root=runs_root,
+        client=_FakeLMClient(),  # type: ignore[arg-type]
+        model_identifier="m-alpha",
+        sampler_factory=lambda: HardwareSampler(
+            interval_seconds=0.01,
+            gpu_probe=lambda: GpuSample(3000.0, 40.0, 50.0),
+            ram_probe=lambda: 18.0,
+        ),
+    )
+    blind_dir = prepare_blind_judge_bundle(
+        config=cfg, run_id="r-judge", runs_root=runs_root, seed=7
+    )
+    expected_bundle = blind_dir / "bundle"
+    seen_workspaces: list[Path] = []
+    stdout_log = tmp_path / "stdout.log"
+    stderr_log = tmp_path / "stderr.log"
+    stdout_log.write_text("", encoding="utf-8")
+    stderr_log.write_text("", encoding="utf-8")
+    now = datetime.now(UTC)
+
+    payload = {
+        "scores": {
+            "A": {
+                "semantic_fidelity": 8,
+                "vietnamese_fluency": 8,
+                "xianxia_register": 8,
+                "pronoun_consistency": 8,
+                "grammar_typography": 8,
+                "comment": "ok",
+            }
+        }
+    }
+
+    class _FakeJudgeRunner:
+        def __init__(self, result: HarnessRunResult) -> None:
+            self._result = result
+
+        def run_phase(self, **kwargs) -> HarnessRunResult:
+            ws = Path(kwargs["workspace"])
+            seen_workspaces.append(ws)
+            assert not (ws / "blind-key.json").exists()
+            return self._result
+
+    envelope_res = HarnessRunResult(
+        exit_code=0,
+        started_at=now,
+        ended_at=now,
+        stdout_path=stdout_log,
+        stderr_path=stderr_log,
+        data={"result": f"```json\n{json.dumps(payload)}\n```"},
+    )
+    scores_path = run_blind_judge(
+        run_id="r-judge",
+        runs_root=runs_root,
+        runner=_FakeJudgeRunner(envelope_res),  # type: ignore[arg-type]
+    )
+    assert seen_workspaces == [expected_bundle]
+    assert scores_path == blind_dir / "blind-scores.json"
+    assert json.loads(scores_path.read_text(encoding="utf-8")) == payload
+
+    exit_fail = HarnessRunResult(
+        exit_code=1,
+        started_at=now,
+        ended_at=now,
+        stdout_path=stdout_log,
+        stderr_path=stderr_log,
+        failure_detail="boom",
+    )
+    with pytest.raises(RuntimeError, match="boom"):
+        run_blind_judge(
+            run_id="r-judge",
+            runs_root=runs_root,
+            runner=_FakeJudgeRunner(exit_fail),  # type: ignore[arg-type]
+        )
+
+    timeout_fail = HarnessRunResult(
+        exit_code=None,
+        timed_out=True,
+        started_at=now,
+        ended_at=now,
+        stdout_path=stdout_log,
+        stderr_path=stderr_log,
+        failure_detail="deadline exceeded",
+    )
+    with pytest.raises(RuntimeError, match="deadline exceeded"):
+        run_blind_judge(
+            run_id="r-judge",
+            runs_root=runs_root,
+            runner=_FakeJudgeRunner(timeout_fail),  # type: ignore[arg-type]
+        )
+
+
+def test_markdown_report_pending_pass_conditional_and_non_completed(
+    tmp_path: Path,
+) -> None:
+    src = _create_mini_source_book(tmp_path)
+    runs_root = tmp_path / "runs"
+    run_dir = runs_root / "r-states"
+    specs = [
+        ModelSpec(
+            key="m-pass",
+            display_name="Pass Model",
+            lms_model_id="m-pass",
+            adapter="general_novel",
+        ),
+        ModelSpec(
+            key="m-cond",
+            display_name="Cond Model",
+            lms_model_id="m-cond",
+            adapter="general_novel",
+        ),
+        ModelSpec(
+            key="m-skip",
+            display_name="Skip Model",
+            lms_model_id="m-skip",
+            adapter="general_novel",
+        ),
+    ]
+    cfg = BenchmarkConfig(
+        source_book=str(src), start_chapter=4, end_chapter=5, models=specs
+    )
+
+    rows = [
+        ModelBenchmarkResult(
+            run_id="r-states",
+            model_key="m-pass",
+            display_name="Pass Model",
+            lms_model_id="m-pass",
+            adapter="general_novel",
+            status="completed",
+            started_at="2026-12-24T00:00:00Z",
+            ended_at="2026-12-24T00:02:00Z",
+            total_chapters=5,
+            attempt_1_pass_count=4,
+            attempt_1_pass_rate=0.8,
+            avg_wall_seconds=120.0,
+        ),
+        ModelBenchmarkResult(
+            run_id="r-states",
+            model_key="m-cond",
+            display_name="Cond Model",
+            lms_model_id="m-cond",
+            adapter="general_novel",
+            status="completed",
+            started_at="2026-12-24T00:00:00Z",
+            ended_at="2026-12-24T00:05:00Z",
+            total_chapters=5,
+            attempt_1_pass_count=4,
+            attempt_1_pass_rate=0.8,
+            avg_wall_seconds=300.0,
+        ),
+        ModelBenchmarkResult(
+            run_id="r-states",
+            model_key="m-skip",
+            display_name="Skip Model",
+            lms_model_id="m-skip",
+            adapter="general_novel",
+            status="skipped_missing",
+            started_at="2026-12-24T00:00:00Z",
+            ended_at="2026-12-24T00:00:00Z",
+        ),
+    ]
+    for row in rows:
+        out = run_dir / row.model_key / "benchmark-result.json"
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(row.model_dump_json(), encoding="utf-8")
+
+    pending_md = tmp_path / "pending.md"
+    generate_markdown_report(
+        config=cfg, run_id="r-states", runs_root=runs_root, output_path=pending_md
+    )
+    pending_text = pending_md.read_text(encoding="utf-8")
+    assert "PENDING_BLIND_JUDGE" in pending_text
+    assert "| `Skip Model` | `general_novel` | `skipped_missing` | — |" in pending_text
+
+    blind_dir = run_dir / "blind-judge"
+    blind_dir.mkdir(parents=True, exist_ok=True)
+    (blind_dir / "blind-key.json").write_text(
+        json.dumps(
+            {
+                "seed": 1,
+                "mapping": {"A": "agy_baseline", "B": "m-pass", "C": "m-cond"},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    def _entry(val: int) -> dict[str, int | str]:
+        return {
+            "semantic_fidelity": val,
+            "vietnamese_fluency": val,
+            "xianxia_register": val,
+            "pronoun_consistency": val,
+            "grammar_typography": val,
+            "comment": "ok",
+        }
+
+    (blind_dir / "blind-scores.json").write_text(
+        json.dumps({"scores": {"A": _entry(9), "B": _entry(8), "C": _entry(8)}}),
+        encoding="utf-8",
+    )
+    scored_md = tmp_path / "scored.md"
+    generate_markdown_report(
+        config=cfg, run_id="r-states", runs_root=runs_root, output_path=scored_md
+    )
+    scored_text = scored_md.read_text(encoding="utf-8")
+    assert "**PASS**" in scored_text
+    assert "**CONDITIONAL**" in scored_text
+    assert "`skipped_missing`" in scored_text
 
 
 def test_decision_gate_order_and_markdown_report(tmp_path: Path) -> None:

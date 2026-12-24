@@ -126,6 +126,77 @@ def _select_excerpt_specs(
     ]
 
 
+def _prompt_file_ref(path: Path) -> str:
+    """Return a POSIX path readable from project_root regardless of cwd."""
+    resolved = path.resolve()
+    repo_resolved = REPO_ROOT.resolve()
+    if resolved.is_relative_to(repo_resolved):
+        return resolved.relative_to(repo_resolved).as_posix()
+    return resolved.as_posix()
+
+
+def _slice_aligned_window(
+    paragraphs: list[str],
+    *,
+    base_total: int,
+    base_start: int,
+    base_end: int,
+) -> list[str]:
+    """Slice paragraphs aligned to the baseline's relative chapter span."""
+    if not paragraphs:
+        return []
+    if len(paragraphs) == base_total:
+        return paragraphs[base_start:base_end]
+    if base_total <= 0:
+        return paragraphs[: max(base_end - base_start, 1)]
+    n = len(paragraphs)
+    start = min(int((base_start / base_total) * n), n - 1)
+    end = max(start + 1, min(round((base_end / base_total) * n), n))
+    return paragraphs[start:end]
+
+
+def _extract_judge_scores(res: Any) -> dict[str, Any]:
+    """Extract and validate the {'scores': {...}} JSON payload from HarnessRunResult."""
+    data = res.data if isinstance(res.data, dict) else {}
+    if isinstance(data.get("scores"), dict):
+        return data
+
+    raw_out = ""
+    for field in ("result", "response", "text", "content"):
+        val = data.get(field)
+        if isinstance(val, dict) and isinstance(val.get("scores"), dict):
+            return val
+        if isinstance(val, str) and val.strip():
+            raw_out = val
+            break
+
+    if not raw_out and res.stdout_path.is_file():
+        raw_out = res.stdout_path.read_text(encoding="utf-8")
+
+    match = _FENCED_JSON_RE.search(raw_out)
+    json_text = match.group(1).strip() if match else raw_out.strip()
+    if not json_text:
+        raise ValueError("Judge output is empty.")
+
+    parsed = json.loads(json_text)
+    if isinstance(parsed, dict) and not isinstance(parsed.get("scores"), dict):
+        for field in ("result", "response", "text", "content"):
+            inner = parsed.get(field)
+            if isinstance(inner, dict) and isinstance(inner.get("scores"), dict):
+                return inner
+            if isinstance(inner, str) and inner.strip():
+                inner_match = _FENCED_JSON_RE.search(inner)
+                inner_text = (
+                    inner_match.group(1).strip() if inner_match else inner.strip()
+                )
+                parsed = json.loads(inner_text)
+                break
+
+    if not isinstance(parsed, dict) or not isinstance(parsed.get("scores"), dict):
+        raise ValueError("Judge output JSON missing top-level 'scores' object.")
+    return parsed
+
+
 def _collect_excerpts_data(
     *,
     config: BenchmarkConfig,
@@ -150,25 +221,37 @@ def _collect_excerpts_data(
                 encoding="utf-8"
             )
         )
+        base_total = len(base_paras)
         start, end = _pick_excerpt_window(base_paras, mode)
-        raw_start, raw_end = _pick_excerpt_window(raw_paras, mode)
+        raw_slice = _slice_aligned_window(
+            raw_paras, base_total=base_total, base_start=start, base_end=end
+        )
         cand_texts: dict[str, str] = {
-            "agy_baseline": "\n\n".join(base_paras[start:end])
+            "agy_baseline": (
+                "\n\n".join(base_paras[start:end])
+                if base_paras[start:end]
+                else "(trống)"
+            )
         }
+        failed_candidates: set[str] = set()
         for res in results:
             text, is_failed = _read_candidate_chapter(res, ch_id)
             paras = _split_paragraphs(text)
-            excerpt = "\n\n".join(paras[start:end]) if paras else "(trống)"
-            if is_failed:
-                excerpt = f"[FAILED-DRAFT]\n{excerpt}"
+            cand_slice = _slice_aligned_window(
+                paras, base_total=base_total, base_start=start, base_end=end
+            )
+            excerpt = "\n\n".join(cand_slice) if cand_slice else "(trống)"
             cand_texts[res.model_key] = excerpt
+            if is_failed:
+                failed_candidates.add(res.model_key)
         excerpts.append(
             {
                 "label": label,
                 "chapter_id": ch_id,
                 "mode": mode,
-                "raw": "\n\n".join(raw_paras[raw_start:raw_end]),
+                "raw": "\n\n".join(raw_slice) if raw_slice else "(trống)",
                 "candidates": cand_texts,
+                "failed_candidates": failed_candidates,
             }
         )
     return excerpts, results
@@ -192,10 +275,12 @@ def extract_parallel_excerpts(
         lines.append("")
         lines.append(ex["raw"])
         lines.append("")
+        failed_set = ex.get("failed_candidates") or set()
         for key, text in ex["candidates"].items():
             lines.append(f"### `{key}`")
             lines.append("")
-            lines.append(text)
+            display_text = f"[FAILED-DRAFT]\n{text}" if key in failed_set else text
+            lines.append(display_text)
             lines.append("")
     out_path = runs_root / run_id / "excerpts.md"
     atomic_write_text(out_path, "\n".join(lines).strip() + "\n")
@@ -209,21 +294,33 @@ def prepare_blind_judge_bundle(
     runs_root: Path = DEFAULT_RUNS_ROOT,
     seed: int = 20261224,
 ) -> Path:
-    """Create anonymized Candidate A..F files, blind-key.json, and judge-prompt.md."""
+    """Create isolated bundle/ files for judging and keep blind-key.json in blind-judge/."""
     excerpts, results = _collect_excerpts_data(
         config=config, run_id=run_id, runs_root=runs_root
     )
     blind_dir = runs_root / run_id / "blind-judge"
+    bundle_dir = blind_dir / "bundle"
     blind_dir.mkdir(parents=True, exist_ok=True)
+    bundle_dir.mkdir(parents=True, exist_ok=True)
+
+    # Clear stale candidate files and old scores so re-runs cannot mix mappings.
+    for stale_cand in bundle_dir.glob("candidate_*.md"):
+        stale_cand.unlink()
+    stale_scores = blind_dir / "blind-scores.json"
+    if stale_scores.exists():
+        stale_scores.unlink()
 
     names = ["agy_baseline"] + [r.model_key for r in results]
     rng = random.Random(seed)
     rng.shuffle(names)
 
     mapping: dict[str, str] = {}
+    cand_refs: list[str] = []
     for idx, name in enumerate(names):
         label = string.ascii_uppercase[idx]
         mapping[label] = name
+        cand_path = bundle_dir / f"candidate_{label}.md"
+        cand_refs.append(_prompt_file_ref(cand_path))
         cand_lines = [f"# Candidate {label}", ""]
         for ex_idx, ex in enumerate(excerpts, start=1):
             cand_lines.append(
@@ -232,13 +329,11 @@ def prepare_blind_judge_bundle(
             cand_lines.append("")
             cand_lines.append(ex["candidates"].get(name, "(thiếu dữ liệu)"))
             cand_lines.append("")
-        atomic_write_text(
-            blind_dir / f"candidate_{label}.md",
-            "\n".join(cand_lines).strip() + "\n",
-        )
+        atomic_write_text(cand_path, "\n".join(cand_lines).strip() + "\n")
 
+    raw_path = bundle_dir / "raw_excerpts.md"
     atomic_write_text(
-        blind_dir / "raw_excerpts.md",
+        raw_path,
         "\n\n".join(
             f"## Excerpt {i}: {ex['label']} (`Ch.{ex['chapter_id']}`)\n\n{ex['raw']}"
             for i, ex in enumerate(excerpts, start=1)
@@ -251,10 +346,11 @@ def prepare_blind_judge_bundle(
     )
 
     labels = list(mapping.keys())
+    raw_ref = _prompt_file_ref(raw_path)
     prompt_lines = [
         "Bạn là chuyên gia thẩm định bản dịch tiểu thuyết tiên hiệp Trung-Việt độc lập.",
-        "Hãy đọc `raw_excerpts.md` và tất cả các file ẩn danh: "
-        + ", ".join(f"`candidate_{lbl}.md`" for lbl in labels)
+        f"Hãy đọc `{raw_ref}` và tất cả các file ẩn danh: "
+        + ", ".join(f"`{ref}`" for ref in cand_refs)
         + ".",
         "Chấm điểm MỖI ứng viên theo thang 1-10 cho 5 tiêu chí:",
         "- `semantic_fidelity` (25%): độ chính xác ngữ nghĩa, không bỏ sót/bịa đặt.",
@@ -284,7 +380,7 @@ def prepare_blind_judge_bundle(
         ),
         "```",
     ]
-    atomic_write_text(blind_dir / "judge-prompt.md", "\n".join(prompt_lines) + "\n")
+    atomic_write_text(bundle_dir / "judge-prompt.md", "\n".join(prompt_lines) + "\n")
     return blind_dir
 
 
@@ -297,7 +393,8 @@ def run_blind_judge(
 ) -> Path:
     """Opt-in call to `agy` to score the anonymized blind-judge bundle."""
     blind_dir = runs_root / run_id / "blind-judge"
-    prompt_path = blind_dir / "judge-prompt.md"
+    bundle_dir = blind_dir / "bundle"
+    prompt_path = bundle_dir / "judge-prompt.md"
     if not prompt_path.is_file():
         raise FileNotFoundError(
             f"Blind judge bundle missing ({prompt_path}). Run `report --prepare-blind-judge` first."
@@ -306,18 +403,20 @@ def run_blind_judge(
     prompt = prompt_path.read_text(encoding="utf-8")
     res = agy.run_phase(
         phase="blind_judge",
-        workspace=blind_dir,
+        workspace=bundle_dir,
         prompt=prompt,
         model=judge_model,
     )
-    raw_out = (
-        res.stdout_path.read_text(encoding="utf-8") if res.stdout_path.is_file() else ""
-    )
-    match = _FENCED_JSON_RE.search(raw_out)
-    json_text = match.group(1).strip() if match else raw_out.strip()
-    parsed = json.loads(json_text)
-    if not isinstance(parsed, dict) or not isinstance(parsed.get("scores"), dict):
-        raise ValueError("Judge output JSON missing top-level 'scores' object.")
+    if res.timed_out or res.cancelled or res.exit_code != 0:
+        detail = res.failure_detail or (
+            "timed out"
+            if res.timed_out
+            else "cancelled"
+            if res.cancelled
+            else f"exit_code={res.exit_code}"
+        )
+        raise RuntimeError(f"Blind judge run failed: {detail}")
+    parsed = _extract_judge_scores(res)
     scores_path = blind_dir / "blind-scores.json"
     atomic_write_text(scores_path, json.dumps(parsed, indent=2, ensure_ascii=False))
     return scores_path
