@@ -22,6 +22,13 @@ from tools.local_benchmark.lmstudio import (
     validate_loopback_url,
     wait_for_model_ready,
 )
+from tools.local_benchmark.prompts import (
+    build_general_novel_messages,
+    build_hy_mt_messages,
+    parse_general_novel_output,
+    split_cjk_chunks,
+    strip_thinking_blocks,
+)
 
 
 def test_load_default_shortlist_manifest() -> None:
@@ -208,3 +215,89 @@ def test_lms_cli_list_load_unload_and_wait() -> None:
         client, "qwen3.5-9b", timeout_seconds=5, poll_interval=0.0
     )
     client.close()
+
+
+def test_strip_thinking_blocks_closed_and_unclosed() -> None:
+    cleaned, leaked = strip_thinking_blocks("<think>nháp</think>\nXin chào")
+    assert leaked is True
+    assert cleaned == "Xin chào"
+
+    cleaned2, leaked2 = strip_thinking_blocks("Trước<think>chưa đóng")
+    assert leaked2 is True
+    assert cleaned2 == "Trước"
+
+    cleaned3, leaked3 = strip_thinking_blocks("Bản dịch sạch")
+    assert leaked3 is False
+    assert cleaned3 == "Bản dịch sạch"
+
+
+def test_general_novel_prompt_and_parser_with_malformed_yaml() -> None:
+    msgs = build_general_novel_messages(
+        chapter_id=4,
+        style_data={
+            "name": "tien_hiep",
+            "description": "Phong cách tiên hiệp",
+            "guidelines": ["Dùng hắn"],
+            "vocabulary": {"金丹": "Kim Đan"},
+        },
+        glossary_context_text="terms:\n  陈平安:\n    translation: Trần Bình An\n",
+        prev_tail_text="Trần Bình An khẽ gật đầu.",
+        raw_text="第四章 山中人\n\n陈平安抬头看天。",
+    )
+    assert len(msgs) == 2
+    assert msgs[0]["role"] == "system"
+    assert "tien_hiep" in msgs[0]["content"]
+    assert "===TRANSLATION===" in msgs[0]["content"]
+    assert "Trần Bình An" in msgs[1]["content"]
+
+    raw_out = (
+        "<think>suy nghĩ</think>\n"
+        "===TRANSLATION===\n"
+        "# Chương 4: Người Trong Núi\n\n"
+        "Trần Bình An ngẩng đầu nhìn trời.\n"
+        "===GLOSSARY_YAML===\n"
+        "invalid: [unclosed\n"
+    )
+    parsed = parse_general_novel_output(raw_out)
+    assert parsed.thinking_leaked is True
+    assert parsed.format_delimiter_missing is False
+    assert parsed.glossary_yaml_invalid is True
+    assert parsed.translation_text.startswith("# Chương 4: Người Trong Núi")
+    assert parsed.proposals == {}
+
+    valid_yaml_out = (
+        "===TRANSLATION===\n"
+        "# Chương 4: Người Trong Núi\n\n"
+        "Trần Bình An ngẩng đầu nhìn trời.\n"
+        "===GLOSSARY_YAML===\n"
+        "```yaml\n"
+        "山中人:\n"
+        "  translation: Người Trong Núi\n"
+        "  category: other\n"
+        "```\n"
+    )
+    parsed_ok = parse_general_novel_output(valid_yaml_out)
+    assert parsed_ok.glossary_yaml_invalid is False
+    assert "山中人" in parsed_ok.proposals
+    assert parsed_ok.proposals["山中人"].translation == "Người Trong Núi"
+
+
+def test_hy_mt_chunking_and_prompt_contract() -> None:
+    para = "陈平安" * 100  # 300 CJK chars
+    text = "\n\n".join([para] * 10)  # 3000 CJK chars
+    chunks = split_cjk_chunks(text, max_cjk=1000)
+    assert len(chunks) >= 3
+    assert all(len(c) > 0 for c in chunks)
+    assert "\n\n".join(chunks) == text
+
+    msgs = build_hy_mt_messages(
+        glossary_pairs=[("陈平安", "Trần Bình An"), ("金丹", "Kim Đan")],
+        context_snippet="Trần Bình An bước vào ngõ.",
+        source_text="陈平安停下脚步。",
+        include_header_hint=True,
+        chapter_id=4,
+    )
+    assert len(msgs) == 1
+    assert msgs[0]["role"] == "user"
+    assert "陈平安 => Trần Bình An" in msgs[0]["content"]
+    assert "GLOSSARY_YAML" not in msgs[0]["content"]
