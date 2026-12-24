@@ -21,11 +21,20 @@ Trên máy trạm mục tiêu (**Windows 11 · Intel Core i7-14700F · 64 GB DDR
 - **Hiệu năng `Ch.4..8` (vòng đạt `PASS`):** `4/5 (80%)` Attempt-1 Pass, **`61.5 tok/s`**, **`84.5 giây/chương`** (nhanh gấp **`5.8×`** so với baseline LM Studio mặc định `492.3s` / `15.0 tok/s`), RAM peak giảm `-12.8 GB` (`48.0 → 35.2 GB`), VRAM peak `11.2 GB`, điểm Blind Judge **`7.75/10`** (so với `agy_baseline` **`8.45`**, lệch chỉ **`+0.70`**, mục Tiên hiệp đạt `8` vs `7`).
 - **Phát hiện ở stress test chương dài `Ch.84..85` (`9,031` & `9,210` CJK):** Tốc độ vẫn rất bền (`57.7 tok/s`, `198.7s/ch`, VRAM chỉ `10.16 GB` ở `32k` ctx), nhưng dịch đơn lượt >`9k` chữ khiến số lỗi vặt tăng nhẹ (`1` chữ Hán sót ở `Ch.84`, `3` chữ ở `Ch.85`, nhầm 1 địa danh nhỏ, đảo 1 dấu ngoặc kép → Blind Score `7.38` vs `8.35`).
 - **Phát hiện về glossary:** Khi gộp dịch + sinh YAML trong 1 lượt, các LLM local đều sinh **`0` thuật ngữ mới**.
+- **Phân bố độ dài thực tế toàn bộ `books/kiem-lai` (`1,298` chương, median `8,280` CJK, max `28,655` CJK):**
+  - `0–6,500` CJK: `399` chương (`30.7%`)
+  - `6,501–10,000` CJK: `470` chương (`36.2%`)
+  - `10,001–14,000` CJK: `286` chương (`22.0%`)
+  - `14,001–18,000` CJK: `101` chương (`7.8%`)
+  - `>18,000` CJK: `42` chương (`3.2%`)
+  - Median theo đoạn truyện: `Ch.1–300` = `4,803`, `Ch.301–700` = `8,249`, `Ch.701–1000` = `10,624`, `Ch.1001–1298` = `9,430`.
+  - **Kết luận định tuyến:** **`69.3%` số chương >`6,500` CJK** — **Balanced Semantic Chunking là đường xử lý chính**, không phải ngoại lệ.
+- **Quy mô glossary thực tế (`books/kiem-lai/glossary.yaml`):** `6,486` thuật ngữ (`character`: `2,603`, `location`: `1,603`, `item`: `1,013`, `other`: `512`, `sect`: `510`, `cultivation`: `245`), trong đó `2,601` nhân vật có `narrator_pronoun`.
 
 ### 1.2. Mục tiêu kiến trúc `v2.11.0`
 1. Cho phép chuyển đổi sạch giữa chế độ **thuần `agy`** (`--engine agy`, mặc định — bảo toàn 100% hành vi `v2.10`) và chế độ **hybrid** (`--engine hybrid`, kết hợp `agy` + `llama-server`), **kể cả khi đang tạm dừng và `--resume`**.
-2. Tối ưu chất lượng và tốc độ cho **chương dài / siêu dài** (`6,501..14,000` CJK) bằng **Balanced Semantic Chunking** + **Local Surgical Repair** mà không cần restart `llama-server` lên `32k` context.
-3. Tận dụng **`agy` Pre-Window Glossary Mining** theo cửa sổ ngân sách CJK (`30,000` CJK, warm `AgyStreamSession`) để khóa trước tên riêng/đại từ với chi phí chỉ ~`10–15%` quota `agy` (tiết kiệm ~`85–90%` quota tổng).
+2. Tối ưu chất lượng và tốc độ cho **mọi chương dài / siêu dài (không giới hạn trần độ dài)** bằng **Balanced Semantic Chunking** (ngưỡng `6,500`, mục tiêu `4,000` CJK/chunk, ngữ cảnh `16k`) + **Glossary Adherence Gate** tất định + **Local Surgical Repair**, và chỉ escalate **từng chunk lỗi** lên `agy`.
+3. Tận dụng **`agy` Pre-Window Glossary Mining** kết hợp **tiền lọc tất định tại chỗ (`jieba` + regex hậu tố + stop-list)** để `agy` chỉ nhận candidate kèm snippet ngữ cảnh `±40` ký tự thay vì đọc toàn bộ văn bản raw, giảm đáng kể quota `agy` tiêu thụ cho khai thác thuật ngữ.
 4. Cài đặt cố định stack thắng cuộc lên **SSD `%USERPROFILE%\.local\llama-server\`** và dọn sạch **`~33.5 GB`** tệp benchmark thừa.
 5. Thiết lập cơ chế **kiểm tra đồng bộ phiên bản tự động** giữa `pyproject.toml`, `ARCHITECTURE.md`, `.harness/source/guides/shared-main-agent.md` và các adapter sinh tự động.
 
@@ -46,11 +55,12 @@ Thứ tự ưu tiên tuân theo quy ước hiện có của `OrchestratorConfig`
 | `--llama-mtp-model <path>` | `DICH_TRUYEN_LLAMA_MTP_MODEL` | `null` | Đường dẫn file draft MTP tùy chọn (`mtp-gemma-4-26B-A4B-it.gguf`) |
 | `--llama-n-cpu-moe <int>` | `DICH_TRUYEN_LLAMA_N_CPU_MOE` | `13` | Số layer MoE đầu đặt trên CPU/RAM |
 | `--llama-no-autostart` | `DICH_TRUYEN_LLAMA_AUTOSTART` | `true` | Khi truyền cờ (hoặc `false`), chỉ nối vào server đã bật sẵn |
-| `--hybrid-chunk-threshold <int>` | `DICH_TRUYEN_HYBRID_CHUNK_THRESHOLD` | `6500` | Ngưỡng `raw_cjk` bắt đầu bật Semantic Chunking |
+| `--hybrid-chunk-threshold <int>` | `DICH_TRUYEN_HYBRID_CHUNK_THRESHOLD` | `6500` | Ngưỡng `raw_cjk` bắt đầu bật Semantic Chunking (`16k` ctx) |
 | `--hybrid-chunk-target <int>` | `DICH_TRUYEN_HYBRID_CHUNK_TARGET` | `4000` | Độ dài CJK mục tiêu cho mỗi chunk cân bằng |
-| `--hybrid-max-local-cjk <int>` | `DICH_TRUYEN_HYBRID_MAX_LOCAL_CJK` | `14000` | Trên ngưỡng này định tuyến thẳng sang `agy` (`150k` ctx) |
+| `--hybrid-max-local-cjk <int>` | `DICH_TRUYEN_HYBRID_MAX_LOCAL_CJK` | `0` | `0` = không giới hạn (chunk local mọi độ dài); đặt `> 0` nếu muốn ép trần cứng chuyển thẳng chương sang `agy` |
 | `--hybrid-glossary-mode <agy\|local\|off>` | `DICH_TRUYEN_HYBRID_GLOSSARY_MODE` | `agy` | Chế độ khai thác thuật ngữ cho cửa sổ local |
-| `--hybrid-glossary-window-cjk <int>` | `DICH_TRUYEN_HYBRID_GLOSSARY_WINDOW_CJK` | `30000` | Ngân sách chữ Hán tối đa cho mỗi lượt Pre-Window `agy` Glossary Mining (tối đa `10` chương/lượt) |
+| `--hybrid-glossary-window-chapters <int>` | `DICH_TRUYEN_HYBRID_GLOSSARY_WINDOW_CHAPTERS` | `10` | Số chương tối đa trong mỗi cửa sổ Pre-Window Glossary Mining |
+| `--hybrid-glossary-batch-candidates <int>` | `DICH_TRUYEN_HYBRID_GLOSSARY_BATCH_CANDIDATES` | `150` | Số candidate tối đa gửi `agy` trong mỗi lượt (turn) mining |
 
 Các trường tương ứng được bổ sung vào cả `OrchestratorConfig` lẫn `RunPolicy` trong `src/dich_truyen_agent/orchestrator/models.py` (có giá trị mặc định khớp `v2.10` để đọc các `run_summary.json` cũ không bao giờ lỗi).
 
@@ -173,9 +183,9 @@ Mô-đun mới: **`src/dich_truyen_agent/orchestrator/runners/llama_server.py`**
    - Chỉ gửi các dòng bị lỗi (kèm 1 dòng ngữ cảnh liền trước và liền sau), mô tả lỗi cụ thể (`cjk_residue`, `rejected_alias`, `modern_pronoun`), và các mục glossary khớp.
    - Yêu cầu trả về DUY NHẤT JSON: `{"patches": [{"line": <int>, "text": "<single-line repaired text>"}]}`.
    - Parse phòng vệ (hỗ trợ cả JSON thuần và fenced ````json`); chỉ chấp nhận các `line` nằm đúng trong tập được yêu cầu.
-3. **`extract_glossary_local(*, chapter_id, raw_text, existing_glossary_text, max_tokens=2048) -> tuple[dict[str, GlossaryTerm], LocalCompletionResult]`:**
+3. **`extract_glossary_local(*, chapter_id, candidates, existing_glossary_text, max_tokens=2048) -> tuple[dict[str, GlossaryTerm], list[str], LocalCompletionResult]`:**
    - Chỉ dùng khi `--hybrid-glossary-mode local`.
-   - Yêu cầu trả JSON các thuật ngữ mới (nhân vật kèm `narrator_pronoun`/`dialogue_pronouns`, địa danh, tông môn, pháp bảo, cảnh giới) không trùng `existing_glossary_text`.
+   - Nhận danh sách candidate đã tiền lọc cục bộ (kèm snippet `±40` ký tự), trả về `(new_terms, rejected_surface_forms, result)` dạng JSON gồm thuật ngữ mới (nhân vật kèm `narrator_pronoun`/`dialogue_pronouns`, địa danh, tông môn, pháp bảo, cảnh giới) không trùng `existing_glossary_text`.
 
 ---
 
@@ -188,44 +198,81 @@ Mô-đun mới: **`src/dich_truyen_agent/orchestrator/hybrid.py`**. Trong `Graph
 | :--- | :--- | :--- |
 | Metadata, tìm tác giả, sửa crawl profile | **`agy`** | Giữ nguyên `v2.10` |
 | Chương seed (`1 .. seed_chapters`) | **`agy`** (`escalation_model`) | Khóa giọng văn, xưng hô và glossary nền |
-| Chương thường (`<= hybrid_chunk_threshold_cjk`, mặc định `6,500`) | **`llama-server` 1 lượt** (`16k` ctx) + Local Surgical Repair | ~`84.5s/ch`, `61.5 tok/s` |
-| **Chương dài (`6,501 .. 14,000` CJK)** | **`llama-server` Balanced Semantic Chunking** (`16k` ctx) + Local Surgical Repair | Mỗi chunk ~`3,000..4,000` CJK, không cần `32k` ctx |
-| **Chương cực đại (`> hybrid_max_local_cjk`, mặc định `14,000`)** hoặc fail sau Local Repair | **Escalate sang `agy`** (`AgyStreamSession` `150k` ctx) | Dùng `escalation_model` / `fallback_model` theo `AttemptJournal` |
+| Chương thường (`<= hybrid_chunk_threshold_cjk`, mặc định `6,500`) | **`llama-server` 1 lượt** (`16k` ctx) + Adherence Gate + Local Surgical Repair | ~`84.5s/ch`, `61.5 tok/s` |
+| **Chương dài / siêu dài (`> 6,500` CJK, không giới hạn trần)** | **`llama-server` Balanced Semantic Chunking** (`16k` ctx) + per-chunk gates | Đường xử lý chính (`69.3%` chương `kiem-lai`); không cần `32k` ctx. Nếu người dùng tự đặt `--hybrid-max-local-cjk > 0`, chương vượt trần mới định tuyến thẳng sang `agy`. |
+| Escalation khi chunk / chương thất bại | **Thang xử lý lỗi (§6.3)** | Ưu tiên dịch lại **riêng chunk lỗi** bằng `agy` (`hydrogen`) trước khi dịch lại cả chương |
 
 ### 6.2. Balanced Semantic Chunking (tối ưu chương dài/siêu dài)
 Hàm `split_chapter_into_semantic_chunks(raw_text, target_cjk=4000) -> list[str]`:
 1. Nếu `raw_cjk <= target_cjk` (hoặc `<= hybrid_chunk_threshold_cjk` ở caller), trả về `[raw_text]`.
-2. Tính số chunk tối thiểu `M = max(2, math.ceil(raw_cjk / target_cjk))` và mục tiêu cân bằng `ideal = raw_cjk / M`.
-3. Chia `raw_text` thành danh sách đoạn theo `\n\n` (fallback `\n` nếu 1 đoạn quá lớn > `target_cjk * 1.25`).
-4. Chọn `M - 1` điểm cắt tại ranh giới đoạn gần nhất với `k * ideal` (`k = 1..M-1`), sao cho mọi chunk đều có nội dung và cân bằng (ví dụ chương `9,100` CJK → **3 chunk ~`3,030` CJK**, không để chunk cuối bị cụt còn vài trăm chữ).
-5. **Thực thi nối mạch từng chunk:**
-   - Với từng chunk `i` (`0..M-1`): gọi `build_chapter_glossary_context()` lọc đúng các thuật ngữ xuất hiện trong chunk `i` (giữ prompt gọn gàng, tăng độ bám thuật ngữ).
-   - `i == 0`: `is_continuation=False`, nhận `prev_tail` của chương trước (`~2,500` ký tự cuối).
-   - `i >= 1`: `is_continuation=True`, nhận **`~1,500` ký tự cuối bản dịch chunk `i-1`** làm `prev_tail_text`.
-6. **Ghép & làm sạch:** Nối bằng `\n\n`; nếu chunk `i >= 1` vẫn lỡ sinh dòng đầu khớp `^# (?:Chương|Chuong)\b`, tự động gọt dòng tiêu đề lặp đó trước khi ghép; sau cùng chạy `normalize_cjk_punctuation()` và `normalize_staged_chapter_header(text, chapter_id)`.
+2. Tính số chunk cân bằng `N = max(2, math.ceil(raw_cjk / target_cjk))` và mục tiêu `ideal = raw_cjk / N`.
+3. Chia `raw_text` thành các đoạn theo ranh giới dòng trống `\n\n` (fallback xuống dòng đơn `\n` nếu một đoạn quá lớn `> target_cjk * 1.25`).
+4. **Bảo vệ lời thoại:** Chỉ cho phép đặt điểm cắt tại ranh giới đoạn **không nằm trong cặp ngoặc thoại `“ ”` đang mở** (theo dõi độ sâu mở/đóng ngoặc `“` / `”` qua từng đoạn; nếu điểm gần `k * ideal` đang mở thoại thì dời sang ranh giới cân bằng ngoặc gần nhất).
+5. Chọn `N - 1` điểm cắt cân bằng quanh `k * ideal` (`k = 1..N-1`) để mọi chunk có độ dài đồng đều (ví dụ chương `9,100` CJK → `3` chunk ~`3,030` CJK; chương `18,000` CJK → `5` chunk ~`3,600` CJK).
+6. **Thực thi nối mạch & cô lập ngữ cảnh từng chunk:**
+   - Với từng chunk `i` (`0..N-1`): gọi `build_chapter_glossary_context()` lọc đúng các thuật ngữ xuất hiện trong chunk `i`.
+   - `i == 0`: `is_continuation=False`, giữ **tiêu đề chương duy nhất ở chunk 1**, nhận `prev_tail` **`~2,500` ký tự cuối** của chương trước đã promote (bất kể chương trước dịch bằng `agy` hay `llama-server`).
+   - `i >= 1`: `is_continuation=True`, cấm sinh lại tiêu đề chương, nhận **`~1,500` ký tự cuối bản dịch chunk `i-1`** làm `prev_tail_text`.
+7. **Kiểm tra 2 tầng (per-chunk + chapter-level):**
+   - Từng chunk phải qua gate riêng: sót chữ Hán (residue), tỉ lệ độ dài (length ratio), cân bằng ngoặc thoại (`“ ”`), và **Glossary Adherence Gate (§6.4)**.
+   - Ghép các chunk đã pass bằng `\n\n` (tự động gọt dòng đầu nếu chunk `i >= 1` lỡ lặp `^# (?:Chương|Chuong)\b`), chạy `normalize_cjk_punctuation()` và `normalize_staged_chapter_header(text, chapter_id)`, rồi chạy lại **QA toàn chương** (`verify_staged_chapter` + `validate_staged_glossary_consistency`) sau khi ghép.
+8. **Tính nguyên tử cấp chương:** **Chương là đơn vị nguyên tử** — không lưu checkpoint mức chunk; khi `--resume` hoặc đổi engine, chương đang dịch dở được dịch lại từ đầu.
 
-### 6.3. Local Surgical Repair (vá lỗi cục bộ, 0 quota `agy`)
-1. Sau khi ghi `staged_txt`, chạy đồng thời:
-   - `verify_staged_chapter(ws_root, chapter_id, staged_txt_path=staged_txt)`
-   - `validate_staged_glossary_consistency(ws_root, chapter_id, {}, staged_text, raw_path)`
-   - `_find_archaic_modern_pronoun_hits(staged_text)` (chỉ khi `style.tone == "archaic"`).
-2. **Điều kiện kích hoạt vá cục bộ (tối đa `1` lượt / chương):**
-   - `length_ratio_ok` là `True` (không bị cụt hay sập cấu trúc nghiêm trọng).
-   - Tổng số dòng lỗi duy nhất `<= 15`.
-3. Gọi `llama_runner.repair_lines(...)`, áp các bản vá dòng 1-based hợp lệ (đã xác thực dòng đã vá không rỗng và nằm đúng danh sách), chạy lại `normalize_cjk_punctuation()` + `normalize_staged_chapter_header()`, rồi kiểm tra lại toàn bộ 2 cổng thật của repo (chỉ cần qua `verify_staged_chapter` + `validate_staged_glossary_consistency`; lỗi pronoun còn sót được ghi cảnh báo QA).
-4. **Nếu PASS:** gọi `promote_chapter_translation()` ngay và tăng bộ đếm `local_surgical_repairs_succeeded`.
-5. **Nếu vẫn FAIL** (hoặc không đủ điều kiện vá cục bộ): ghi `AttemptJournal` là failed Attempt 1, tăng `agy_chapters_routed["escalated_from_local"]`, và chuyển chương sang **`agy` Attempt 2/3** (`escalation_model` → `fallback_model`).
+### 6.3. Local Surgical Repair & Thang xử lý lỗi per-chunk
+Thang xử lý lỗi đầy đủ cho mỗi chunk (hoặc toàn chương khi single-shot):
 
-### 6.4. Pre-Window `agy` Glossary Mining (`--hybrid-glossary-mode <agy|local|off>`)
-- **Chế độ `agy` (mặc định — tiết kiệm ~85–90% quota):**
-  1. Gom các chương `pending` tiếp theo (bỏ qua chương `<= seed_chapters` và chương `> hybrid_max_local_cjk`) cho đến khi tổng `raw_cjk` đạt gần `hybrid_glossary_window_cjk` (`30,000`) hoặc đạt tối đa `10` chương (luôn bao gồm ít nhất 1 chương đầu tiên).
-  2. Kiểm tra `reports/runs/<run_id>/glossary-windows.json`: nếu cửa sổ chứa chương hiện tại đã khai thác trước đó (do `--resume`), bỏ qua không khai thác lặp.
-  3. Mở hoặc tái sử dụng **1 warm `AgyStreamSession` chuyên khai thác thuật ngữ** (model `translation_model`, mặc định `gemini-4-hydrogen-medium`, xoay vòng ở `120,000` token qua `AdaptiveSessionController`). Trước khi mở lượt mới, kiểm tra quota qua `UltraQuotaGuard`.
-  4. Prompt chỉ yêu cầu `agy` đọc `raw/` của các chương trong cửa sổ + `glossary.yaml` + `style.yaml`, và ghi **chỉ thuật ngữ mới** (nhân vật bắt buộc kèm `narrator_pronoun` / `dialogue_pronouns`, địa danh, tông môn, pháp bảo, cảnh giới) vào `reports/runs/<run_id>/staging/glossary-window-<start>-<end>.yaml`.
-  5. Parse phòng vệ & merge an toàn bằng `prepare_glossary_merge()` (không bao giờ ghi đè thuật ngữ canonical đã khóa). Nếu file rỗng hoặc lỗi cú pháp YAML: ghi cảnh báo vào `hybrid_summary` và **tiếp tục dịch** bằng `glossary.yaml` hiện có.
-  6. Lưu dải `[start_ch, end_ch]` và số thuật ngữ mới merge vào `reports/runs/<run_id>/glossary-windows.json`.
-- **Chế độ `local` (0% quota `agy`):** sau khi mỗi chương local promote thành công, gọi `llama_runner.extract_glossary_local()` và merge phòng vệ qua `prepare_glossary_merge()` (lỗi/rỗng không làm fail chương).
-- **Chế độ `off`:** không khai thác thêm; chỉ dùng glossary từ seed `Ch.1..3` và các chương `agy` escalate.
+1. **Bước 1 — Local dịch:** `llama_runner.translate_text(...)` rồi kiểm tra các cổng: residue CJK, length ratio, quote balance, **Glossary Adherence Gate (§6.4)**, và `_find_archaic_modern_pronoun_hits()` (khi `style.tone == "archaic"`).
+2. **Bước 2 — Local Surgical Repair (tối đa `1` lượt, 0 quota `agy`):**
+   - Chỉ kích hoạt khi `length_ratio_ok` là `True` **và** tổng số dòng lỗi duy nhất `<= 15` (nếu không đủ điều kiện thì bỏ qua bước này để chuyển thẳng sang Bước 3).
+   - Gọi `llama_runner.repair_lines(...)` truyền các dòng lỗi (gồm cả dòng liên quan đến thuật ngữ thiếu của Adherence Gate) + 1 dòng ngữ cảnh liền trước/sau + các mục glossary khớp.
+   - Áp các bản vá dòng 1-based hợp lệ, chuẩn hóa typography rồi chạy lại gate.
+   - Nếu PASS (chỉ còn lỗi pronoun cảnh báo hoặc ≤`2` thiếu hụt adherence theo §6.4): chấp nhận chunk và tăng `local_surgical_repairs.succeeded`.
+3. **Bước 3 — `agy` dịch lại riêng chunk lỗi:**
+   - Mở **lazy** một **`AgyStreamSession` (`ag_translator`, model `gemini-4-hydrogen-medium`)** giữ ấm suốt run, xoay vòng ở `120,000` token (tách biệt hoàn toàn với session mining ở §6.5).
+   - Chỉ gửi chunk lỗi kèm `prev_tail` của chunk trước + glossary lọc theo chunk, nhận bản dịch chunk thay thế rồi ghép lại vào chương.
+   - Ghi nhận sự kiện `chunk_escalated_to_agy`.
+4. **Bước 4 — `agy` dịch lại cả chương:**
+   - Chỉ kích hoạt khi Bước 3 vẫn thất bại hoặc QA cấp chương sau khi ghép không đạt.
+   - Ghi `AttemptJournal` failed và chạy lại toàn bộ chương theo retry ladder hiện có (`escalation_model` → `fallback_model`).
+
+### 6.4. Glossary Adherence Gate (tất định)
+Áp dụng cho cả **single-shot local** và **từng chunk**:
+
+- **Định nghĩa vi phạm:** Thuật ngữ nguồn xuất hiện trong văn bản gốc của chunk, nhưng tên tiếng Việt `target` (hoặc bất kỳ `alias` hợp lệ nào trong glossary) xuất hiện **`0` lần** trong bản dịch chunk.
+- **Quy tắc so khớp:** Không phân biệt chữ hoa/thường, giữ nguyên dấu tiếng Việt.
+- **Loại trừ chống dương tính giả:** Bỏ qua các thuật ngữ nguồn có độ dài **`1` ký tự** và các thuật ngữ thuộc category **`other`**.
+- **Xử lý vi phạm:**
+  - Trước lượt vá: toàn bộ thuật ngữ thiếu được đưa vào danh sách lỗi cho **Local Surgical Repair (§6.3 Bước 2)** (kèm hướng dẫn vị trí/câu gốc chứa thuật ngữ).
+  - Sau `1` lượt repair:
+    - Nếu còn thiếu **`<= 2` thuật ngữ**: chấp nhận bản dịch và ghi **QA warning** (`glossary_adherence_warning`).
+    - Nếu còn thiếu **`> 2` thuật ngữ**: **escalate riêng chunk đó lên `agy`** (§6.3 Bước 3).
+
+### 6.5. Pre-Window `agy` Glossary Mining (`--hybrid-glossary-mode <agy|local|off>`)
+- **Chế độ `agy` (mặc định):**
+  1. **Gom cửa sổ:** Thu thập các chương `pending` tiếp theo (bỏ qua chương `<= seed_chapters` và chương vượt trần thủ công nếu `--hybrid-max-local-cjk > 0`), tối đa **`--hybrid-glossary-window-chapters` (`10`) chương/cửa sổ**. Bỏ qua nếu `reports/runs/<run_id>/glossary-windows.json` ghi nhận cửa sổ chứa chương hiện tại đã khai thác khi `--resume`.
+  2. **Tiền lọc candidate tất định tại chỗ (không tốn token `agy`):**
+     - Dùng **`jieba`** POS tagging lấy các token danh từ riêng (`nr`, `ns`, `nz`, `nt`) **kết hợp** regex n-gram hậu tố đặc trưng tiên hiệp/đô thị/mạt thế (`宗`, `门`, `山`, `城`, `剑`, `诀`, ...).
+     - Loại bỏ mọi chuỗi đã có trong `glossary.yaml` và trong stop-list `glossary-rejected-candidates.yaml`.
+     - Chỉ giữ candidate có **tần suất `>= 2` trong cửa sổ** hoặc **khớp mẫu hậu tố**.
+     - Kèm **snippet ngữ cảnh `±40` ký tự** (tối đa `<= 3` snippet đại diện cho mỗi candidate).
+     - *Rủi ro đã chấp nhận:* Thuật ngữ xuất hiện đúng `1` lần và không mang hậu tố đặc trưng có thể bị bỏ sót; local LLM sẽ dịch ad hoc thuật ngữ đó.
+     - *Dependency mới:* Bổ sung **`jieba`** (MIT, pure Python) vào `pyproject.toml` (ghi chú: bước `uv lock` cần kết nối mạng khi triển khai).
+  3. **Xác nhận & đặt tên qua `agy`:**
+     - Mở hoặc tái sử dụng **1 warm `AgyStreamSession` riêng cho mining** (model **`gemini-4-hydrogen-medium`**, xoay vòng ở **`120,000` token**).
+     - Chia candidate thành các lô **`<= --hybrid-glossary-batch-candidates` (`150`) candidate/turn**.
+     - Đầu vào chỉ gồm candidate + snippet (nhẹ hơn nhiều so với đọc nguyên raw cửa sổ, giúp giảm đáng kể quota `agy` tiêu thụ so với cách gửi toàn văn bản gốc).
+     - Trước mỗi lượt gọi `agy`, kiểm tra quota qua `UltraQuotaGuard`.
+  4. **Phạm vi đầu ra & bất biến thuật ngữ cũ:**
+     - `agy` **chỉ** xác nhận/loại candidate và trả về **thuật ngữ mới** (bắt buộc kèm `narrator_pronoun` / `dialogue_pronouns` cho nhân vật mới). **Thuật ngữ đã có trong `glossary.yaml` là bất biến** — không sửa qua mining.
+     - Parse phòng vệ & merge an toàn bằng `prepare_glossary_merge()`. Nếu kết quả rỗng hoặc lỗi cú pháp YAML: ghi cảnh báo vào `hybrid_summary` và **tiếp tục dịch** bằng `glossary.yaml` hiện có.
+  5. **Lưu stop-list chống gửi lặp:** Các candidate bị `agy` loại (từ thường, không phải tên riêng) được ghi bổ sung vào **`glossary-rejected-candidates.yaml`** nằm cạnh `glossary.yaml` trong workspace truyện (ví dụ `books/<slug>/glossary-rejected-candidates.yaml` — *chỉ ghi khi chạy pipeline thật, tuyệt đối không ghi trong dev/test*) để các cửa sổ sau không gửi lại.
+  6. Ghi `[start_ch, end_ch]` cùng thống kê candidate (gửi / chấp nhận / loại) vào `reports/runs/<run_id>/glossary-windows.json`.
+- **Chế độ `local` (0% quota `agy`):** Chạy cùng bước tiền lọc tất định (`jieba` + regex hậu tố − glossary − stop-list), rồi gọi `llama_runner.extract_glossary_local()` để đặt tên và merge phòng vệ qua `prepare_glossary_merge()` (lỗi/rỗng không làm fail chương).
+- **Chế độ `off`:** Không khai thác thêm; chỉ dùng glossary từ seed `Ch.1..3` và các chương `agy` escalate.
+
+### 6.6. Chất lượng Prompt & Chính sách Audit
+- **Single source of truth cho prompt local:** Prompt dịch của `llama-server` được dựng từ **cùng nguồn style profile + quy tắc xưng hô/typography** với `ag_translator`, sau đó rút gọn phù hợp năng lực của Gemma 26B (bỏ chỉ thị sinh YAML và hướng dẫn tool).
+- **Không audit định kỳ bằng `agy`:** Không chạy chấm mẫu định kỳ bằng `agy` cho chương local để giữ tối đa mức tiết kiệm quota; chỉ dựa vào telemetry, Adherence Gate và QA report, thực hiện audit thủ công khi người dùng cần.
 
 ---
 
@@ -236,28 +283,36 @@ Thêm trường tùy chọn `hybrid_summary: dict[str, Any] = Field(default_fact
 - `engine`: `"agy"` | `"hybrid"`
 - `engine_switches`: danh sách các lần đổi chế độ khi `--resume` (`timestamp`, `from_engine`, `to_engine`, `completed_chapters`, `overrides`)
 - `local_chapters_promoted`: `{"single_shot": int, "chunked": int}`
+- `local_chunks`: `{"total": int, "repaired": int, "escalated_to_agy": int}`
 - `local_surgical_repairs`: `{"attempted": int, "succeeded": int}`
-- `agy_chapters_routed`: `{"seed": int, "extreme_length": int, "escalated_from_local": int}`
-- `glossary_windows_mined`: `{"windows": int, "terms_added": int, "warnings": int}`
+- `glossary_adherence_warnings`: `int` (số lần chấp nhận kèm cảnh báo thiếu `<= 2` thuật ngữ sau repair)
+- `agy_chapters_routed`: `{"seed": int, "extreme_length": int, "chunk_escalated": int, "chapter_escalated": int}`
+- `glossary_windows_mined`: `{"windows": int, "candidates_sent": int, "terms_accepted": int, "candidates_rejected": int, "warnings": int}`
 - `local_avg_decode_tok_per_s`, `local_avg_wall_seconds`, `local_total_completion_tokens`
 
-Mỗi lượt gọi `llama-server` (`translate`, `chunk`, `local_repair`, `local_glossary`) đều ghi vào `invocations` với `backend: "llama_server"` và cập nhật `AttemptJournal`.
+Chi tiết tuyến xử lý từng chương/chunk (single/chunk count, repair, chunk-escalation, chapter-escalation, adherence warnings, thời gian, token) được ghi nối tiếp vào **`reports/runs/<run_id>/hybrid-chapters.jsonl`**. Mỗi lượt gọi `llama-server` (`translate`, `chunk`, `local_repair`, `local_glossary`) đều ghi vào `invocations` với `backend: "llama_server"` và cập nhật `AttemptJournal`.
 
 ### 7.2. Xử lý ngoại lệ & bảo vệ tài nguyên / quota
-1. **Giải phóng VRAM trước khi chờ quota `agy` hoặc pause:** Khi `UltraQuotaGuard` yêu cầu ngủ chờ 5h hoặc pause tuần (`exit code 2`), thoát context `LlamaServerManager` ngay để tắt tiến trình do orchestrator spawn; tự khởi chạy lại khi tiếp tục pha dịch.
-2. **Circuit breaker chống âm thầm đốt quota `agy`:** Nếu `llama-server` crash giữa chừng (khi `owned_process=True`), tự `restart()` tối đa **1 lần** và thử lại đúng chương/chunk đó. Nếu có **`3` lỗi kết nối/crash server liên tiếp** (`max_consecutive_local_crashes = 3`), dừng run sạch với `status="blocked"`, `error_code="llama_server_repeated_crash"` (thay vì lặng lẽ đổ toàn bộ sách sang `agy`).
+1. **Hành vi khi `agy` chạm quota floor 5h ở chế độ hybrid:**
+   - Tiếp tục dịch local các chương **đã khai thác glossary xong**.
+   - **Chỉ** ngủ chờ (`sleep`) / giải phóng VRAM khi cần gọi `agy` (đến cửa sổ mining tiếp theo hoặc cần escalate chunk/chương lên `agy`).
+   - Khi phải ngủ chờ 5h hoặc pause tuần (`exit code 2`), thoát context `LlamaServerManager` ngay để tắt tiến trình do orchestrator spawn và trả sạch VRAM/RAM; tự khởi chạy lại khi tiếp tục pha dịch. Weekly floor giữ nguyên hành vi pause.
+2. **Circuit breaker chống âm thầm đốt quota `agy`:** Nếu `llama-server` crash hoặc timeout giữa chừng (khi `owned_process=True`), tự `restart()` và thử lại đúng chunk đó tối đa **1 lần**. Nếu có **`3` lần crash/lỗi kết nối server liên tiếp** (`max_consecutive_local_crashes = 3`), tạm dừng run sạch với **`status="paused"`, `exit code 2`, `error_code="llama_server_repeated_crash"`** — tuyệt đối **không** tự chuyển engine sang `agy` để tránh đốt quota ngầm.
 3. **Cách ly tuyệt đối chế độ thuần `agy`:** Khi `--engine agy` (mặc định), không import hay khởi tạo `LlamaServerManager`, không yêu cầu `llama-server.exe` hoặc model GGUF trên máy.
 
 ### 7.3. Kế hoạch kiểm thử & nghiệm thu
 1. **Unit & Integration Tests hoàn toàn offline:**
-   - `tests/test_llama_server_runner.py`: loopback guard (`127.0.0.1|localhost|::1`, `trust_env=False`, chặn URL ngoài), Attach-or-Spawn + đầy đủ cờ (`--n-cpu-moe`, `--spec-type draft-mtp`, `--load-mode none`, `--reasoning off`), phát hiện crash sớm, dọn tiến trình khi thoát, `translate_text` (`is_continuation`), `repair_lines` JSON patch, `extract_glossary_local`.
+   - `tests/test_llama_server_runner.py`: loopback guard (`127.0.0.1|localhost|::1`, `trust_env=False`, chặn URL ngoài), Attach-or-Spawn + đầy đủ cờ (`--n-cpu-moe`, `--spec-type draft-mtp`, `--load-mode none`, `--reasoning off`), phát hiện crash sớm, dọn tiến trình khi thoát, `translate_text` (`is_continuation`), `repair_lines` JSON patch, `extract_glossary_local` (trên candidate đã tiền lọc).
    - `tests/test_hybrid_orchestrator.py`:
      - Công tắc `--engine <agy|hybrid>` + CLI validation + `RunPolicy` qua `--resume`.
-     - **Chuyển đổi 2 chiều khi Pause/Resume:** `agy` paused → `--resume --engine hybrid` (gồm cả trường hợp `--hybrid-glossary-mode local|off` khi quota `agy` đang chạm ngưỡng) và `hybrid` paused → `--resume --engine agy`; xác nhận `engine_switches` và tính liên tục `state.yaml` / `prev_tail` / `glossary.yaml`.
-     - Ma trận định tuyến (`seed` → `agy`, `<=6500` → 1 lượt, `6501..14000` → Balanced Semantic Chunking kèm gọt header lặp & `prev_tail`/`glossary` riêng từng chunk, `>14000` → `agy`).
-     - Local Surgical Repair vá đúng dòng sót chữ Hán -> promote 0 quota `agy`; escalate sang `agy` khi repair vẫn fail hoặc `length_ratio_ok=False`.
-     - Circuit breaker `3` crash liên tiếp -> `blocked` (`llama_server_repeated_crash`).
-     - Pre-Window `agy` Glossary Mining + `glossary-windows.json` chống lặp khi resume + merge lỗi YAML không chặn dịch + mode `local`/`off`.
+     - **Chuyển đổi 2 chiều khi Pause/Resume:** `agy` paused → `--resume --engine hybrid` (gồm cả trường hợp `--hybrid-glossary-mode local|off` khi quota `agy` đang chạm ngưỡng) và `hybrid` paused → `--resume --engine agy`; xác nhận `engine_switches`, tính nguyên tử cấp chương, và tính liên tục `state.yaml` / `prev_tail` / `glossary.yaml`.
+     - **Chunker (`split_chapter_into_semantic_chunks`):** cắt tại ranh giới đoạn, không cắt khi đang mở ngoặc thoại `“ ”`, chia cân bằng `N = ceil(len/4000)`, gọt header lặp, cô lập `prev_tail` & glossary từng chunk.
+     - **Glossary Adherence Gate:** phát hiện thiếu target/alias (giữ dấu, không phân biệt hoa thường), bỏ qua term 1 ký tự và category `other`, ngưỡng `<= 2` sau repair (QA warning) vs `> 2` (escalate chunk).
+     - **Candidate Pre-filter (`jieba` + regex hậu tố + stop-list):** lọc đúng `nr`/`ns`/`nz`/`nt` + hậu tố, trừ glossary & `glossary-rejected-candidates.yaml`, tần suất `>= 2` hoặc có hậu tố, kèm snippet `±40` ký tự (`<= 3` snippet/candidate), chia lô `<= 150` candidate/turn.
+     - **Thang xử lý lỗi (failure ladder):** local dịch → 1 lượt local surgical repair (khi `length_ratio_ok` và `<= 15` dòng lỗi) → `agy` (`hydrogen`) dịch lại riêng chunk → `agy` dịch lại cả chương theo retry ladder (`escalation_model` → `fallback_model`).
+     - **Circuit breaker:** crash/timeout restart + retry chunk `1` lần; `3` crash liên tiếp → `paused` (`exit code 2`, `llama_server_repeated_crash`), không tự chuyển sang `agy`.
+     - **Quota floor 5h ở chế độ hybrid:** vẫn dịch local hết các chương đã mining xong; chỉ sleep/pause và trả VRAM khi cần gọi `agy`.
+     - **Pre-Window Glossary Mining:** `glossary-windows.json` chống lặp khi resume, merge lỗi YAML không chặn dịch, bất biến term cũ, lưu rejected candidates, mode `local`/`off`.
    - `tests/test_version_sync.py`: kiểm chứng `tools/sync_harness_adapters.py --check` xác thực đồng bộ `pyproject.toml` ↔ `ARCHITECTURE.md` ↔ `.harness/source/guides/shared-main-agent.md` ↔ `AGENTS.md`/`CLAUDE.md` và phát hiện lỗi khi giả lập lệch phiên bản.
 2. **Quality gates toàn repo:**
    ```powershell
@@ -269,10 +324,16 @@ Mỗi lượt gọi `llama-server` (`translate`, `chunk`, `local_repair`, `local
    uv run ruff format --check src tests tools/local_benchmark main.py tools/sync_harness_adapters.py .agents/hooks/check_external_llm.py .claude/hooks/check_external_llm.py
    uv run python tools/sync_harness_adapters.py --check
    ```
-3. **Nghiệm thu thực tế sau khi cài SSD & triển khai:** Chạy thử `--engine hybrid` trên bản clone lát cắt siêu dài **`Ch.84..85`** (`9,031` & `9,210` CJK) của `books/kiem-lai` để kiểm chứng **Semantic Chunking + Local Surgical Repair + Pre-Window `agy` Glossary Mining** đạt **`2/2 PASS`** sạch lỗi và cải thiện điểm Blind Judge so với lượt dịch đơn lượt trước đó (`0/2`, `7.38`).
+3. **Nghiệm thu thực tế sau khi cài SSD & triển khai:** Chạy thử `--engine hybrid` trên **shadow workspace bản sao trong `.tmp/`** (tuyệt đối không ghi vào `books/*`), gồm **`Ch.84–85`** (`9,031` & `9,210` CJK) **và `Ch.1075–1084`** (lát cắt chương siêu dài). Tiêu chí đạt:
+   - `0` lỗi QA cứng.
+   - Tỉ lệ chunk phải escalate lên `agy` **`<= 20%`**.
+   - Điểm Blind Judge kém `agy` không quá **`1.0` điểm**.
 
 ### 7.4. Phạm vi không bao gồm (Non-Goals)
 - Không thay đổi định dạng lưu trữ `books/*`, `state.yaml`, `chapters.yaml`, `glossary.yaml`, hay pipeline export EPUB/PDF.
 - Không gỡ bỏ hoặc nới lỏng lệnh cấm cloud external LLM API trong `check_external_llm.py`.
 - Không tự động tải model hoặc chỉnh sửa `%USERPROFILE%\.cache\lm-studio\settings.json`.
 - Không tích hợp engine `ExLlamaV3` / `TabbyAPI` trong phiên bản `v2.11`.
+- Không hỗ trợ checkpoint mức chunk (chương là đơn vị nguyên tử khi pause/resume/đổi engine).
+- Không chạy audit định kỳ bằng `agy` cho chương dịch local.
+- Không sửa hoặc ghi đè thuật ngữ glossary cũ thông qua bước Pre-Window Glossary Mining.
