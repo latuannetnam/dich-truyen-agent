@@ -3,7 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -29,8 +29,23 @@ class ModelSpec(BaseModel):
     extra_body: dict[str, Any] = Field(default_factory=dict)
     notes: str = ""
 
+    @field_validator("gpu_offload", mode="before")
+    @classmethod
+    def _reject_bool_offload(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError(
+                "gpu_offload cannot be a boolean; quote 'off' in YAML or use "
+                "'auto', 'max', or a ratio between 0.0 and 1.0"
+            )
+        return value
+
     @model_validator(mode="after")
     def _validate_defaults_and_offload(self) -> ModelSpec:
+        if isinstance(self.gpu_offload, bool):
+            raise ValueError(
+                "gpu_offload cannot be a boolean; quote 'off' in YAML or use "
+                "'auto', 'max', or a ratio between 0.0 and 1.0"
+            )
         if isinstance(self.gpu_offload, str):
             if self.gpu_offload not in {"auto", "max", "off"}:
                 try:

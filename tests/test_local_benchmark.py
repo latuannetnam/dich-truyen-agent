@@ -10,6 +10,7 @@ import httpx
 import pytest
 import yaml
 
+from dich_truyen_agent.models import QAFinding, QAFindingType, QAReport
 from dich_truyen_agent.orchestrator.runners.base import HarnessRunResult
 from dich_truyen_agent.storage import sha256_file
 from tools.local_benchmark.cli import main as cli_main
@@ -27,6 +28,7 @@ from tools.local_benchmark.hardware import (
 from tools.local_benchmark.lmstudio import (
     CompletionResponse,
     LMStudioClient,
+    _extract_decode_speed,
     list_local_models,
     load_model,
     match_local_model,
@@ -52,6 +54,7 @@ from tools.local_benchmark.report import (
 from tools.local_benchmark.runner import (
     ChapterBenchmarkRecord,
     ModelBenchmarkResult,
+    _summarize_model_result,
     run_benchmark_suite,
     run_model_benchmark,
 )
@@ -787,7 +790,15 @@ def test_run_blind_judge_envelope_and_failures(tmp_path: Path) -> None:
                 "pronoun_consistency": 8,
                 "grammar_typography": 8,
                 "comment": "ok",
-            }
+            },
+            "B": {
+                "semantic_fidelity": 7,
+                "vietnamese_fluency": 7,
+                "xianxia_register": 7,
+                "pronoun_consistency": 7,
+                "grammar_typography": 7,
+                "comment": "good",
+            },
         }
     }
 
@@ -1161,3 +1172,658 @@ def test_cli_report_generates_markdown_and_blind_bundle(tmp_path: Path) -> None:
     assert out_md.is_file()
     assert (runs_root / "rcli" / "excerpts.md").is_file()
     assert (runs_root / "rcli" / "blind-judge" / "blind-key.json").is_file()
+
+
+def test_load_model_auto_omits_gpu_and_forwards_timeout() -> None:
+    calls: list[tuple[list[str], dict]] = []
+
+    def fake_run(cmd: list[str], **kwargs) -> subprocess.CompletedProcess[str]:
+        calls.append((cmd, kwargs))
+        return subprocess.CompletedProcess(cmd, 0, stdout="ok\n", stderr="")
+
+    load_model(
+        "unsloth/qwen3.5-35b-a3b-gguf",
+        context_length=16384,
+        gpu_offload="auto",
+        identifier="qwen3.5-35b-a3b",
+        timeout=123.0,
+        runner=fake_run,
+    )
+    auto_cmd, auto_kwargs = calls[-1]
+    assert "--gpu" not in auto_cmd
+    assert auto_cmd == [
+        "lms",
+        "load",
+        "unsloth/qwen3.5-35b-a3b-gguf",
+        "-c",
+        "16384",
+        "--identifier",
+        "qwen3.5-35b-a3b",
+        "-y",
+    ]
+    assert auto_kwargs["timeout"] == 123.0
+
+    load_model(
+        "unsloth/qwen3.5-9b-gguf",
+        context_length=16384,
+        gpu_offload="max",
+        identifier="qwen3.5-9b",
+        timeout=45.0,
+        runner=fake_run,
+    )
+    max_cmd, max_kwargs = calls[-1]
+    assert "--gpu" in max_cmd
+    assert max_cmd[max_cmd.index("--gpu") + 1] == "max"
+    assert max_kwargs["timeout"] == 45.0
+
+
+def test_lmstudio_client_trust_env_false_and_decode_speed_rejects_bool() -> None:
+    client = LMStudioClient(
+        "http://127.0.0.1:1234",
+        transport=httpx.MockTransport(lambda _: httpx.Response(200, json={})),
+    )
+    try:
+        assert client._client._trust_env is False
+    finally:
+        client.close()
+
+    assert _extract_decode_speed(
+        {"stats": {"tokens_per_second": True}}, completion_tokens=50, wall_seconds=2.0
+    ) == (25.0, "wall_fallback")
+    assert _extract_decode_speed(
+        {"timings": {"predicted_per_second": True}},
+        completion_tokens=0,
+        wall_seconds=0.0,
+    ) == (0.0, "unavailable")
+    assert _extract_decode_speed(
+        {"stats": {"tokens_per_second": False}}, completion_tokens=0, wall_seconds=1.0
+    ) == (0.0, "unavailable")
+
+
+def test_config_rejects_bool_offload_out_of_range_and_inverted_range(
+    tmp_path: Path,
+) -> None:
+    for bad_bool in (False, True):
+        with pytest.raises(ValueError, match="boolean"):
+            ModelSpec(
+                key="m1",
+                display_name="M1",
+                lms_model_id="m1",
+                adapter="general_novel",
+                gpu_offload=bad_bool,
+            )
+
+    # PyYAML 1.1 parses unquoted `off` as bool False.
+    yaml_off = tmp_path / "unquoted-off.yaml"
+    yaml_off.write_text(
+        "models:\n"
+        "  - key: m1\n"
+        "    display_name: M1\n"
+        "    lms_model_id: m1\n"
+        "    adapter: general_novel\n"
+        "    gpu_offload: off\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="boolean"):
+        load_benchmark_config(yaml_off)
+
+    for bad_ratio in (-0.1, 1.2, "1.5", "-0.2"):
+        with pytest.raises(ValueError, match="between 0.0 and 1.0"):
+            ModelSpec(
+                key="m1",
+                display_name="M1",
+                lms_model_id="m1",
+                adapter="general_novel",
+                gpu_offload=bad_ratio,
+            )
+
+    with pytest.raises(ValueError, match="end_chapter"):
+        BenchmarkConfig(
+            start_chapter=8,
+            end_chapter=4,
+            models=[
+                ModelSpec(
+                    key="m1",
+                    display_name="M1",
+                    lms_model_id="m1",
+                    adapter="general_novel",
+                )
+            ],
+        )
+
+
+def test_runner_timeout_and_runtime_error_preserve_wall_and_sampler_metrics(
+    tmp_path: Path,
+) -> None:
+    src = _create_mini_source_book(tmp_path)
+    runs_root = tmp_path / "runs"
+    cfg = BenchmarkConfig(
+        source_book=str(src),
+        start_chapter=4,
+        end_chapter=5,
+        models=[
+            ModelSpec(
+                key="m-fail",
+                display_name="Fail Model",
+                lms_model_id="m-fail",
+                adapter="general_novel",
+            )
+        ],
+    )
+
+    class _FailingClient:
+        def __init__(self) -> None:
+            self.n = 0
+
+        def chat_completion(self, **kwargs) -> CompletionResponse:
+            self.n += 1
+            _time.sleep(0.02)
+            if self.n == 1:
+                raise httpx.ReadTimeout("timed out on ch4")
+            raise RuntimeError("boom on ch5")
+
+    result = run_model_benchmark(
+        config=cfg,
+        model_spec=cfg.models[0],
+        run_id="r-fail",
+        runs_root=runs_root,
+        client=_FailingClient(),  # type: ignore[arg-type]
+        model_identifier="m-fail",
+        sampler_factory=lambda: HardwareSampler(
+            interval_seconds=0.01,
+            gpu_probe=lambda: GpuSample(6400.0, 88.0, 72.0),
+            ram_probe=lambda: 24.5,
+        ),
+    )
+    ch4, ch5 = result.chapters
+    assert ch4.failure_buckets == ["timeout"]
+    assert ch4.wall_seconds >= 0.01
+    assert ch4.vram_peak_mb == 6400.0
+    assert ch4.gpu_temp_peak_c == 72.0
+    assert ch4.ram_peak_gb == 24.5
+
+    assert ch5.failure_buckets == ["runtime_error"]
+    assert ch5.wall_seconds >= 0.01
+    assert ch5.vram_peak_mb == 6400.0
+    assert ch5.gpu_temp_peak_c == 72.0
+    assert ch5.ram_peak_gb == 24.5
+
+
+def test_runner_hy_mt_partial_chunk_metrics_preserved_on_failure(
+    tmp_path: Path,
+) -> None:
+    src = _create_mini_source_book(tmp_path)
+    ch4_raw = src / "raw" / "0004-chuong-0004.txt"
+    long_para = "陈平安走在泥瓶巷中抬头望着青天白云。" * 10
+    long_text = "第4章 长文\n\n" + "\n\n".join([long_para] * 6)
+    ch4_raw.write_text(long_text, encoding="utf-8")
+    # Keep state sha256 aligned with modified raw file.
+    state_path = src / "state.yaml"
+    state_data = yaml.safe_load(state_path.read_text(encoding="utf-8"))
+    for ch in state_data["chapters"]:
+        if ch["chapter_id"] == 4:
+            ch["raw"]["sha256"] = sha256_file(ch4_raw)
+    state_path.write_text(
+        yaml.safe_dump(state_data, allow_unicode=True, sort_keys=False),
+        encoding="utf-8",
+    )
+
+    cfg = BenchmarkConfig(
+        source_book=str(src),
+        start_chapter=4,
+        end_chapter=4,
+        models=[
+            ModelSpec(
+                key="m-hymt",
+                display_name="HY-MT",
+                lms_model_id="m-hymt",
+                adapter="hy_mt_terminology",
+                chunk_max_cjk=300,
+            )
+        ],
+    )
+
+    class _PartialHyMtClient:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def chat_completion(self, **kwargs) -> CompletionResponse:
+            self.calls += 1
+            if self.calls == 1:
+                return CompletionResponse(
+                    content="Trần Bình An bước đi trong ngõ.",
+                    wall_seconds=1.25,
+                    prompt_tokens=111,
+                    completion_tokens=222,
+                    decode_tok_per_s=44.5,
+                    stats_source="lmstudio_stats",
+                )
+            raise httpx.ReadTimeout("chunk 2 timeout")
+
+    result = run_model_benchmark(
+        config=cfg,
+        model_spec=cfg.models[0],
+        run_id="r-hymt-partial",
+        runs_root=tmp_path / "runs",
+        client=_PartialHyMtClient(),  # type: ignore[arg-type]
+        model_identifier="m-hymt",
+        sampler_factory=lambda: HardwareSampler(
+            interval_seconds=0.01,
+            gpu_probe=lambda: GpuSample(5100.0, 75.0, 66.0),
+            ram_probe=lambda: 19.2,
+        ),
+    )
+    ch4 = result.chapters[0]
+    assert ch4.failure_buckets == ["timeout"]
+    assert ch4.chunks_count >= 2
+    assert ch4.wall_seconds >= 1.25
+    assert ch4.prompt_tokens == 111
+    assert ch4.completion_tokens == 222
+    assert ch4.decode_tok_per_s == pytest.approx(44.5)
+    assert ch4.stats_source == "lmstudio_stats"
+    assert ch4.vram_peak_mb == 5100.0
+
+
+def test_runner_failed_draft_write_error_does_not_double_seed_fallback(
+    tmp_path: Path, monkeypatch
+) -> None:
+    src = _create_mini_source_book(tmp_path)
+    runs_root = tmp_path / "runs"
+    cfg = BenchmarkConfig(
+        source_book=str(src),
+        start_chapter=4,
+        end_chapter=4,
+        models=[
+            ModelSpec(
+                key="m-draft-err",
+                display_name="Draft Err",
+                lms_model_id="m-draft-err",
+                adapter="general_novel",
+            )
+        ],
+    )
+    fallback_calls: list[int] = []
+    monkeypatch.setattr(
+        "tools.local_benchmark.runner._seed_baseline_fallback_chapter",
+        lambda ws, sb, cid: fallback_calls.append(cid),
+    )
+    real_write = __import__(
+        "tools.local_benchmark.runner", fromlist=["atomic_write_text"]
+    ).atomic_write_text
+
+    def failing_write(path: Path, content: str) -> None:
+        if "failed_drafts" in str(path):
+            raise OSError("disk full")
+        real_write(path, content)
+
+    monkeypatch.setattr("tools.local_benchmark.runner.atomic_write_text", failing_write)
+
+    with pytest.raises(OSError, match="disk full"):
+        run_model_benchmark(
+            config=cfg,
+            model_spec=cfg.models[0],
+            run_id="r-draft-err",
+            runs_root=runs_root,
+            client=_FakeLMClient(),  # type: ignore[arg-type]
+            model_identifier="m-draft-err",
+            sampler_factory=lambda: HardwareSampler(
+                interval_seconds=0.01,
+                gpu_probe=lambda: GpuSample(3000.0, 40.0, 50.0),
+                ram_probe=lambda: 18.0,
+            ),
+        )
+    assert fallback_calls == []
+
+
+def test_suite_wires_timeouts_and_skips_lms_when_resumed_completed(
+    tmp_path: Path, monkeypatch
+) -> None:
+    src = _create_mini_source_book(tmp_path)
+    runs_root = tmp_path / "runs"
+    cfg = BenchmarkConfig(
+        source_book=str(src),
+        start_chapter=4,
+        end_chapter=4,
+        load_timeout_seconds=123,
+        request_timeout_seconds=321,
+        models=[
+            ModelSpec(
+                key="m1",
+                display_name="Model 1",
+                lms_model_id="m1-gguf",
+                adapter="general_novel",
+            )
+        ],
+    )
+
+    seen_timeouts: list[float] = []
+    lms_calls: list[tuple[list[str], dict]] = []
+
+    class _SpyClient:
+        def __init__(self, base_url: str, *, timeout_seconds: float = 600.0) -> None:
+            seen_timeouts.append(timeout_seconds)
+
+        def __enter__(self) -> _SpyClient:
+            return self
+
+        def __exit__(self, *_: object) -> None:
+            pass
+
+        def list_loaded_models(self) -> list[str]:
+            return ["m1"]
+
+    def fake_lms(cmd: list[str], **kwargs) -> subprocess.CompletedProcess[str]:
+        lms_calls.append((cmd, kwargs))
+        if cmd[:2] == ["lms", "ls"]:
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout="m1-gguf 9B qwen 5 GB Local\n", stderr=""
+            )
+        return subprocess.CompletedProcess(cmd, 0, stdout="ok\n", stderr="")
+
+    monkeypatch.setattr("tools.local_benchmark.runner.LMStudioClient", _SpyClient)
+    monkeypatch.setattr(
+        "tools.local_benchmark.runner.run_model_benchmark",
+        lambda **kwargs: ModelBenchmarkResult(
+            run_id=kwargs["run_id"],
+            model_key=kwargs["model_spec"].key,
+            display_name=kwargs["model_spec"].display_name,
+            lms_model_id=kwargs["model_spec"].lms_model_id,
+            adapter=kwargs["model_spec"].adapter,
+            status="completed",
+            started_at="2026-12-24T00:00:00Z",
+            ended_at="2026-12-24T00:01:00Z",
+        ),
+    )
+
+    # Auto-load path forwards load_timeout_seconds and request_timeout_seconds.
+    run_benchmark_suite(
+        config=cfg,
+        run_id="r-timeouts",
+        runs_root=runs_root,
+        auto_load=True,
+        lms_runner=fake_lms,
+    )
+    load_entries = [(c, kw) for c, kw in lms_calls if c[:2] == ["lms", "load"]]
+    assert len(load_entries) == 1
+    assert load_entries[0][1]["timeout"] == 123
+    assert seen_timeouts == [321]
+
+    # --no-auto-load path also wires request_timeout_seconds.
+    seen_timeouts.clear()
+    run_benchmark_suite(
+        config=cfg,
+        run_id="r-no-auto-timeout",
+        runs_root=runs_root,
+        auto_load=False,
+        model_filter=["m1"],
+        lms_runner=fake_lms,
+    )
+    assert seen_timeouts == [321]
+
+    # Resuming when all models are already completed skips lms ls and unload.
+    completed_path = runs_root / "r-resumed" / "m1" / "benchmark-result.json"
+    completed_path.parent.mkdir(parents=True, exist_ok=True)
+    completed_path.write_text(
+        ModelBenchmarkResult(
+            run_id="r-resumed",
+            model_key="m1",
+            display_name="Model 1",
+            lms_model_id="m1-gguf",
+            adapter="general_novel",
+            status="completed",
+            started_at="2026-12-24T00:00:00Z",
+            ended_at="2026-12-24T00:01:00Z",
+        ).model_dump_json(),
+        encoding="utf-8",
+    )
+    lms_calls.clear()
+    resumed = run_benchmark_suite(
+        config=cfg,
+        run_id="r-resumed",
+        runs_root=runs_root,
+        auto_load=True,
+        resume=True,
+        lms_runner=fake_lms,
+    )
+    assert len(resumed) == 1
+    assert resumed[0].status == "completed"
+    assert lms_calls == []
+
+    # Missing model does not trigger unload_all_models.
+    lms_calls.clear()
+    missing_cfg = cfg.model_copy(
+        update={
+            "models": [
+                ModelSpec(
+                    key="m-missing",
+                    display_name="Missing",
+                    lms_model_id="does-not-exist",
+                    adapter="general_novel",
+                )
+            ]
+        }
+    )
+    skipped = run_benchmark_suite(
+        config=missing_cfg,
+        run_id="r-missing",
+        runs_root=runs_root,
+        auto_load=True,
+        lms_runner=fake_lms,
+    )
+    assert skipped[0].status == "skipped_missing"
+    assert [c[:2] for c, _ in lms_calls] == [["lms", "ls"]]
+
+
+def test_summarize_qa_warnings_strict_structural_matching(
+    tmp_path: Path, monkeypatch
+) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    findings = [
+        QAFinding(
+            chapter_id=4,
+            finding_type=QAFindingType.STRUCTURAL,
+            severity="warning",
+            message='Unbalanced standard double quotes (") detected.',
+        ),
+        QAFinding(
+            chapter_id=4,
+            finding_type=QAFindingType.STRUCTURAL,
+            severity="warning",
+            message="Unbalanced curly double quotes (“ vs ”: difference is 1).",
+        ),
+        QAFinding(
+            chapter_id=4,
+            finding_type=QAFindingType.STRUCTURAL,
+            severity="warning",
+            message="Chapter translation is missing terminal punctuation (ends with 'a').",
+        ),
+        QAFinding(
+            chapter_id=4,
+            finding_type=QAFindingType.GLOSSARY,
+            severity="warning",
+            message="Note with quote and terminal punctuation keyword",
+        ),
+    ]
+    fake_report = QAReport(
+        schema_version=1,
+        generated_at=datetime.now(UTC),
+        summary={},
+        findings=findings,
+    )
+    monkeypatch.setattr(
+        "tools.local_benchmark.runner.run_qa_check", lambda _: fake_report
+    )
+    res = ModelBenchmarkResult(
+        run_id="r-qa",
+        model_key="m1",
+        display_name="M1",
+        lms_model_id="m1",
+        adapter="general_novel",
+        status="completed",
+        started_at="2026-12-24T00:00:00Z",
+        chapters=[ChapterBenchmarkRecord(chapter_id=4, attempt_1_passed=True)],
+    )
+    _summarize_model_result(res, ws_root=ws, glossary_before=0)
+    assert res.curly_quote_warnings == 1
+    assert res.terminal_punct_warnings == 1
+
+
+@pytest.mark.parametrize(
+    ("mutated_scores", "error_match"),
+    [
+        (
+            {
+                "A": {
+                    "semantic_fidelity": 8,
+                    "vietnamese_fluency": 8,
+                    "xianxia_register": 8,
+                    "pronoun_consistency": 8,
+                    "grammar_typography": 8,
+                }
+            },
+            "missing expected candidate",
+        ),
+        (
+            {
+                "A": {
+                    "semantic_fidelity": 8,
+                    "vietnamese_fluency": 8,
+                    "xianxia_register": 8,
+                    "pronoun_consistency": 8,
+                    "grammar_typograhy": 8,
+                },
+                "B": {
+                    "semantic_fidelity": 8,
+                    "vietnamese_fluency": 8,
+                    "xianxia_register": 8,
+                    "pronoun_consistency": 8,
+                    "grammar_typography": 8,
+                },
+            },
+            "missing rubric key",
+        ),
+        (
+            {
+                "A": {
+                    "semantic_fidelity": True,
+                    "vietnamese_fluency": 8,
+                    "xianxia_register": 8,
+                    "pronoun_consistency": 8,
+                    "grammar_typography": 8,
+                },
+                "B": {
+                    "semantic_fidelity": 8,
+                    "vietnamese_fluency": 8,
+                    "xianxia_register": 8,
+                    "pronoun_consistency": 8,
+                    "grammar_typography": 8,
+                },
+            },
+            "numeric",
+        ),
+        (
+            {
+                "A": {
+                    "semantic_fidelity": 0,
+                    "vietnamese_fluency": 8,
+                    "xianxia_register": 8,
+                    "pronoun_consistency": 8,
+                    "grammar_typography": 8,
+                },
+                "B": {
+                    "semantic_fidelity": 8,
+                    "vietnamese_fluency": 8,
+                    "xianxia_register": 8,
+                    "pronoun_consistency": 8,
+                    "grammar_typography": 8,
+                },
+            },
+            "1..10",
+        ),
+        (
+            {
+                "A": {
+                    "semantic_fidelity": 11,
+                    "vietnamese_fluency": 8,
+                    "xianxia_register": 8,
+                    "pronoun_consistency": 8,
+                    "grammar_typography": 8,
+                },
+                "B": {
+                    "semantic_fidelity": 8,
+                    "vietnamese_fluency": 8,
+                    "xianxia_register": 8,
+                    "pronoun_consistency": 8,
+                    "grammar_typography": 8,
+                },
+            },
+            "1..10",
+        ),
+    ],
+)
+def test_report_rejects_invalid_blind_scores(
+    tmp_path: Path, mutated_scores: dict, error_match: str
+) -> None:
+    src = _create_mini_source_book(tmp_path)
+    runs_root = tmp_path / "runs"
+    run_id = "r-bad-scores"
+    cfg = BenchmarkConfig(
+        source_book=str(src),
+        start_chapter=4,
+        end_chapter=5,
+        models=[
+            ModelSpec(
+                key="m-alpha",
+                display_name="Model Alpha",
+                lms_model_id="m-alpha",
+                adapter="general_novel",
+            )
+        ],
+    )
+    blind_dir = runs_root / run_id / "blind-judge"
+    bundle_dir = blind_dir / "bundle"
+    bundle_dir.mkdir(parents=True, exist_ok=True)
+    (bundle_dir / "judge-prompt.md").write_text("prompt", encoding="utf-8")
+    (blind_dir / "blind-key.json").write_text(
+        json.dumps({"seed": 1, "mapping": {"A": "agy_baseline", "B": "m-alpha"}}),
+        encoding="utf-8",
+    )
+
+    # 1) run_blind_judge rejects invalid scores before writing blind-scores.json.
+    stdout_log = tmp_path / "stdout.log"
+    stderr_log = tmp_path / "stderr.log"
+    stdout_log.write_text("", encoding="utf-8")
+    stderr_log.write_text("", encoding="utf-8")
+    now = datetime.now(UTC)
+
+    class _BadJudgeRunner:
+        def run_phase(self, **kwargs) -> HarnessRunResult:
+            return HarnessRunResult(
+                exit_code=0,
+                started_at=now,
+                ended_at=now,
+                stdout_path=stdout_log,
+                stderr_path=stderr_log,
+                data={"scores": mutated_scores},
+            )
+
+    with pytest.raises(ValueError, match=error_match):
+        run_blind_judge(
+            run_id=run_id,
+            runs_root=runs_root,
+            runner=_BadJudgeRunner(),  # type: ignore[arg-type]
+        )
+    assert not (blind_dir / "blind-scores.json").exists()
+
+    # 2) generate_markdown_report also rejects invalid blind-scores.json on disk.
+    (blind_dir / "blind-scores.json").write_text(
+        json.dumps({"scores": mutated_scores}), encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match=error_match):
+        generate_markdown_report(
+            config=cfg,
+            run_id=run_id,
+            runs_root=runs_root,
+            output_path=tmp_path / "bad.md",
+        )

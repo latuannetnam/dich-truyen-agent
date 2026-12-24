@@ -45,12 +45,12 @@ def _extract_decode_speed(
     stats = payload.get("stats")
     if isinstance(stats, dict):
         tps = stats.get("tokens_per_second")
-        if isinstance(tps, (int, float)) and tps > 0:
+        if isinstance(tps, (int, float)) and not isinstance(tps, bool) and tps > 0:
             return round(float(tps), 2), "lmstudio_stats"
     timings = payload.get("timings")
     if isinstance(timings, dict):
         tps = timings.get("predicted_per_second")
-        if isinstance(tps, (int, float)) and tps > 0:
+        if isinstance(tps, (int, float)) and not isinstance(tps, bool) and tps > 0:
             return round(float(tps), 2), "lmstudio_timings"
     if completion_tokens > 0 and wall_seconds > 0:
         return round(completion_tokens / wall_seconds, 2), "wall_fallback"
@@ -72,6 +72,7 @@ class LMStudioClient:
             base_url=self.base_url,
             timeout=timeout_seconds,
             transport=transport,
+            trust_env=False,
         )
 
     def close(self) -> None:
@@ -151,6 +152,7 @@ def _run_lms(
     *,
     runner: SubprocessRunner = subprocess.run,
     check: bool = True,
+    timeout: float | None = None,
 ) -> subprocess.CompletedProcess[str]:
     return runner(
         args,
@@ -159,6 +161,7 @@ def _run_lms(
         encoding="utf-8",
         errors="replace",
         check=check,
+        timeout=timeout,
     )
 
 
@@ -215,6 +218,7 @@ def load_model(
     context_length: int,
     gpu_offload: str | float,
     identifier: str,
+    timeout: float | None = None,
     runner: SubprocessRunner = subprocess.run,
 ) -> None:
     """Load a model into LM Studio with explicit context length, offload, and alias."""
@@ -224,13 +228,11 @@ def load_model(
         model_id,
         "-c",
         str(context_length),
-        "--gpu",
-        str(gpu_offload),
-        "--identifier",
-        identifier,
-        "-y",
     ]
-    _run_lms(cmd, runner=runner, check=True)
+    if gpu_offload != "auto":
+        cmd.extend(["--gpu", str(gpu_offload)])
+    cmd.extend(["--identifier", identifier, "-y"])
+    _run_lms(cmd, runner=runner, check=True, timeout=timeout)
 
 
 def wait_for_model_ready(

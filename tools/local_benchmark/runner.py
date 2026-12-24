@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import shutil
 import subprocess
+import time
 from typing import Any
 
 import httpx
@@ -290,9 +291,13 @@ def _summarize_model_result(
             "pronoun" in msg_low or "đại từ" in msg_low
         ):
             pronoun_warn += 1
-        elif "quote" in msg_low or "ngoặc kép" in msg_low:
+        elif finding.finding_type is QAFindingType.STRUCTURAL and (
+            "curly" in msg_low or "ngoặc kép cong" in msg_low
+        ):
             curly_warn += 1
-        elif "punctuation" in msg_low or "dấu" in msg_low or "terminal" in msg_low:
+        elif finding.finding_type is QAFindingType.STRUCTURAL and (
+            "missing terminal punctuation" in msg_low or "dấu câu kết" in msg_low
+        ):
             punct_warn += 1
     result.archaic_modern_pronoun_warnings = pronoun_warn
     result.curly_quote_warnings = curly_warn
@@ -390,21 +395,26 @@ def run_model_benchmark(
             baseline_expansion_ratio=round(baseline_chars / max(raw_cjk_chars, 1), 2),
         )
 
+        started = time.perf_counter()
+        sampler_ref: HardwareSampler | None = None
+        inference_ok = False
+        trans_text = ""
         proposals: dict[str, Any] = {}
         try:
             with sampler_factory() as sampler:
+                sampler_ref = sampler
                 if model_spec.adapter == "hy_mt_terminology":
                     glossary_pairs = _extract_glossary_pairs(gctx_text)
                     chunks = split_cjk_chunks(
                         raw_text, max_cjk=model_spec.chunk_max_cjk or 2500
                     )
+                    record.chunks_count = len(chunks)
                     translated_chunks: list[str] = []
                     total_wall = 0.0
                     total_prompt_tok = 0
                     total_comp_tok = 0
                     tps_samples: list[float] = []
                     last_context = prev_tail_text[-800:]
-                    stats_source = "unavailable"
                     for idx, chunk in enumerate(chunks):
                         messages = build_hy_mt_messages(
                             glossary_pairs=glossary_pairs,
@@ -428,20 +438,18 @@ def run_model_benchmark(
                         total_wall += resp.wall_seconds
                         total_prompt_tok += resp.prompt_tokens
                         total_comp_tok += resp.completion_tokens
-                        stats_source = resp.stats_source
                         if resp.decode_tok_per_s > 0:
                             tps_samples.append(resp.decode_tok_per_s)
+                        record.wall_seconds = round(total_wall, 3)
+                        record.prompt_tokens = total_prompt_tok
+                        record.completion_tokens = total_comp_tok
+                        record.decode_tok_per_s = (
+                            round(sum(tps_samples) / len(tps_samples), 2)
+                            if tps_samples
+                            else 0.0
+                        )
+                        record.stats_source = resp.stats_source
                     trans_text = "\n\n".join(translated_chunks)
-                    record.chunks_count = len(chunks)
-                    record.wall_seconds = round(total_wall, 3)
-                    record.prompt_tokens = total_prompt_tok
-                    record.completion_tokens = total_comp_tok
-                    record.decode_tok_per_s = (
-                        round(sum(tps_samples) / len(tps_samples), 2)
-                        if tps_samples
-                        else 0.0
-                    )
-                    record.stats_source = stats_source
                 else:
                     messages = build_general_novel_messages(
                         chapter_id=chapter_id,
@@ -471,14 +479,32 @@ def run_model_benchmark(
                     record.completion_tokens = resp.completion_tokens
                     record.decode_tok_per_s = resp.decode_tok_per_s
                     record.stats_source = resp.stats_source
+            inference_ok = True
+        except httpx.TimeoutException as exc:
+            record.escalated_fallback = True
+            record.failure_buckets = ["timeout"]
+            record.error_detail = str(exc)
+        except Exception as exc:
+            record.escalated_fallback = True
+            record.failure_buckets = ["runtime_error"]
+            record.error_detail = f"{type(exc).__name__}: {exc}"
+        finally:
+            elapsed = round(time.perf_counter() - started, 3)
+            if not inference_ok:
+                record.wall_seconds = round(max(record.wall_seconds, elapsed), 3)
+            elif record.wall_seconds <= 0.0:
+                record.wall_seconds = elapsed
+            if sampler_ref is not None:
+                hw = sampler_ref.metrics
+                record.vram_baseline_mb = hw.vram_baseline_mb
+                record.vram_peak_mb = hw.vram_peak_mb
+                record.gpu_util_avg_pct = hw.gpu_util_avg_pct
+                record.gpu_temp_peak_c = hw.gpu_temp_peak_c
+                record.ram_peak_gb = hw.ram_peak_gb
 
-            hw = sampler.metrics
-            record.vram_baseline_mb = hw.vram_baseline_mb
-            record.vram_peak_mb = hw.vram_peak_mb
-            record.gpu_util_avg_pct = hw.gpu_util_avg_pct
-            record.gpu_temp_peak_c = hw.gpu_temp_peak_c
-            record.ram_peak_gb = hw.ram_peak_gb
-
+        if not inference_ok:
+            _seed_baseline_fallback_chapter(ws_root, source_book_dir, chapter_id)
+        else:
             normalized = normalize_staged_chapter_header(
                 normalize_cjk_punctuation(trans_text), chapter_id
             )
@@ -551,17 +577,6 @@ def run_model_benchmark(
                 record.failed_draft_path = str(draft_path.resolve())
                 _seed_baseline_fallback_chapter(ws_root, source_book_dir, chapter_id)
 
-        except httpx.TimeoutException as exc:
-            record.escalated_fallback = True
-            record.failure_buckets = ["timeout"]
-            record.error_detail = str(exc)
-            _seed_baseline_fallback_chapter(ws_root, source_book_dir, chapter_id)
-        except Exception as exc:
-            record.escalated_fallback = True
-            record.failure_buckets = ["runtime_error"]
-            record.error_detail = f"{type(exc).__name__}: {exc}"
-            _seed_baseline_fallback_chapter(ws_root, source_book_dir, chapter_id)
-
         result.chapters.append(record)
         _write_result_json(result_path, result)
 
@@ -581,7 +596,7 @@ def run_benchmark_suite(
     auto_load: bool = True,
     resume: bool = False,
     lms_runner: SubprocessRunner = subprocess.run,
-    client_factory: Callable[[str], LMStudioClient] = LMStudioClient,
+    client_factory: Callable[[str], LMStudioClient] | None = None,
 ) -> list[ModelBenchmarkResult]:
     """Run benchmark across selected models with optional auto-load and resume."""
     selected = config.models
@@ -597,18 +612,34 @@ def run_benchmark_suite(
             "--no-auto-load requires selecting exactly 1 model via --models"
         )
 
+    completed_by_key: dict[str, ModelBenchmarkResult] = {}
+    pending_specs: list[ModelSpec] = []
+    for spec in selected:
+        result_path = runs_root / run_id / spec.key / "benchmark-result.json"
+        if resume and result_path.is_file():
+            existing = ModelBenchmarkResult.model_validate_json(
+                result_path.read_text(encoding="utf-8")
+            )
+            if existing.status == "completed":
+                completed_by_key[spec.key] = existing
+                continue
+        pending_specs.append(spec)
+
+    if not pending_specs:
+        return [completed_by_key[spec.key] for spec in selected]
+
+    make_client = client_factory or (
+        lambda url: LMStudioClient(url, timeout_seconds=config.request_timeout_seconds)
+    )
     installed = list_local_models(runner=lms_runner) if auto_load else []
     results: list[ModelBenchmarkResult] = []
+    loaded_any = False
     try:
         for spec in selected:
+            if spec.key in completed_by_key:
+                results.append(completed_by_key[spec.key])
+                continue
             result_path = runs_root / run_id / spec.key / "benchmark-result.json"
-            if resume and result_path.is_file():
-                existing = ModelBenchmarkResult.model_validate_json(
-                    result_path.read_text(encoding="utf-8")
-                )
-                if existing.status == "completed":
-                    results.append(existing)
-                    continue
 
             if auto_load:
                 matched_id = match_local_model(spec.lms_model_id, installed)
@@ -628,6 +659,7 @@ def run_benchmark_suite(
                     results.append(skipped)
                     continue
 
+                loaded_any = True
                 unload_all_models(runner=lms_runner)
                 try:
                     load_model(
@@ -635,6 +667,7 @@ def run_benchmark_suite(
                         context_length=spec.context_length,
                         gpu_offload=spec.gpu_offload,
                         identifier=spec.key,
+                        timeout=config.load_timeout_seconds,
                         runner=lms_runner,
                     )
                 except Exception as exc:
@@ -653,7 +686,7 @@ def run_benchmark_suite(
                     results.append(failed)
                     continue
 
-                with client_factory(config.lm_studio_base_url) as client:
+                with make_client(config.lm_studio_base_url) as client:
                     ready = wait_for_model_ready(
                         client,
                         spec.key,
@@ -688,7 +721,7 @@ def run_benchmark_suite(
                     )
                     results.append(res)
             else:
-                with client_factory(config.lm_studio_base_url) as client:
+                with make_client(config.lm_studio_base_url) as client:
                     loaded = client.list_loaded_models()
                     if not loaded:
                         raise RuntimeError(
@@ -705,6 +738,6 @@ def run_benchmark_suite(
                     )
                     results.append(res)
     finally:
-        if auto_load:
+        if auto_load and loaded_any:
             unload_all_models(runner=lms_runner)
     return results

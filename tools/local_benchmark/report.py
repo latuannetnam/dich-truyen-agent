@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 import json
+import math
 from pathlib import Path
 import random
 import re
@@ -153,6 +154,47 @@ def _slice_aligned_window(
     start = min(int((base_start / base_total) * n), n - 1)
     end = max(start + 1, min(round((base_end / base_total) * n), n))
     return paragraphs[start:end]
+
+
+def _validate_judge_scores(
+    parsed: dict[str, Any],
+    expected_labels: set[str] | list[str] | None = None,
+) -> None:
+    """Validate blind-judge JSON scores against expected labels and 1..10 rubric."""
+    if not isinstance(parsed, dict) or not isinstance(parsed.get("scores"), dict):
+        raise ValueError("Judge output JSON missing top-level 'scores' object.")
+    scores_map: dict[str, Any] = parsed["scores"]
+    if expected_labels is not None:
+        missing = sorted(set(expected_labels) - set(scores_map.keys()))
+        if missing:
+            raise ValueError(
+                f"Judge scores missing expected candidate label(s): {missing}"
+            )
+        labels_to_check = list(expected_labels)
+    else:
+        labels_to_check = list(scores_map.keys())
+    for label in labels_to_check:
+        entry = scores_map.get(label)
+        if not isinstance(entry, dict):
+            raise ValueError(
+                f"Judge score entry for candidate '{label}' must be an object."
+            )
+        missing_keys = [k for k in RUBRIC_WEIGHTS if k not in entry]
+        if missing_keys:
+            raise ValueError(
+                f"Judge score for candidate '{label}' missing rubric key(s): {missing_keys}"
+            )
+        for key in RUBRIC_WEIGHTS:
+            val = entry[key]
+            if isinstance(val, bool) or not isinstance(val, (int, float)):
+                raise ValueError(
+                    f"Judge score '{key}' for candidate '{label}' must be numeric, got {type(val).__name__}."
+                )
+            fval = float(val)
+            if not math.isfinite(fval) or not (1.0 <= fval <= 10.0):
+                raise ValueError(
+                    f"Judge score '{key}' for candidate '{label}' must be finite and in 1..10, got {val!r}."
+                )
 
 
 def _extract_judge_scores(res: Any) -> dict[str, Any]:
@@ -417,6 +459,14 @@ def run_blind_judge(
         )
         raise RuntimeError(f"Blind judge run failed: {detail}")
     parsed = _extract_judge_scores(res)
+    key_path = blind_dir / "blind-key.json"
+    expected_labels: list[str] | None = None
+    if key_path.is_file():
+        key_data = json.loads(key_path.read_text(encoding="utf-8"))
+        mapping = key_data.get("mapping")
+        if isinstance(mapping, dict):
+            expected_labels = list(mapping.keys())
+    _validate_judge_scores(parsed, expected_labels)
     scores_path = blind_dir / "blind-scores.json"
     atomic_write_text(scores_path, json.dumps(parsed, indent=2, ensure_ascii=False))
     return scores_path
@@ -449,11 +499,11 @@ def generate_markdown_report(
         key_data = json.loads(key_path.read_text(encoding="utf-8"))
         scores_data = json.loads(scores_path.read_text(encoding="utf-8"))
         mapping = key_data.get("mapping") or {}
-        raw_scores = scores_data.get("scores") or {}
+        _validate_judge_scores(scores_data, list(mapping.keys()))
+        raw_scores = scores_data["scores"]
         for label, model_name in mapping.items():
-            if label in raw_scores and isinstance(raw_scores[label], dict):
-                crit = raw_scores[label]
-                decoded_scores[model_name] = (compute_weighted_score(crit), crit)
+            crit = raw_scores[label]
+            decoded_scores[model_name] = (compute_weighted_score(crit), crit)
 
     agy_anchor_score = (
         decoded_scores["agy_baseline"][0] if "agy_baseline" in decoded_scores else None
