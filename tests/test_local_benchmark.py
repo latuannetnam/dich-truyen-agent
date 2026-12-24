@@ -38,6 +38,13 @@ from tools.local_benchmark.prompts import (
     split_cjk_chunks,
     strip_thinking_blocks,
 )
+from tools.local_benchmark.report import (
+    compute_weighted_score,
+    evaluate_decision_gate,
+    extract_parallel_excerpts,
+    generate_markdown_report,
+    prepare_blind_judge_bundle,
+)
 from tools.local_benchmark.runner import run_benchmark_suite, run_model_benchmark
 
 
@@ -585,3 +592,176 @@ def test_runner_pass_and_fail_fallback_preserves_chain_and_resume(
     )
     assert len(resumed) == 1
     assert resumed[0].status == "completed"
+
+
+def test_extract_parallel_excerpts_and_blind_judge_roundtrip(tmp_path: Path) -> None:
+    src = _create_mini_source_book(tmp_path)
+    runs_root = tmp_path / "runs"
+    cfg = BenchmarkConfig(
+        source_book=str(src),
+        start_chapter=4,
+        end_chapter=5,
+        models=[
+            ModelSpec(
+                key="m-alpha",
+                display_name="Model Alpha",
+                lms_model_id="m-alpha",
+                adapter="general_novel",
+            )
+        ],
+    )
+    fake_client = _FakeLMClient()
+    run_model_benchmark(
+        config=cfg,
+        model_spec=cfg.models[0],
+        run_id="r2",
+        runs_root=runs_root,
+        client=fake_client,  # type: ignore[arg-type]
+        model_identifier="m-alpha",
+        sampler_factory=lambda: HardwareSampler(
+            interval_seconds=0.01,
+            gpu_probe=lambda: GpuSample(3000.0, 40.0, 50.0),
+            ram_probe=lambda: 18.0,
+        ),
+    )
+
+    excerpts_path = extract_parallel_excerpts(
+        config=cfg, run_id="r2", runs_root=runs_root
+    )
+    assert excerpts_path.is_file()
+    excerpts_md = excerpts_path.read_text(encoding="utf-8")
+    assert "agy_baseline" in excerpts_md
+    assert "m-alpha" in excerpts_md
+    assert "[FAILED-DRAFT]" in excerpts_md
+
+    blind_dir_1 = prepare_blind_judge_bundle(
+        config=cfg, run_id="r2", runs_root=runs_root, seed=20261224
+    )
+    key_1 = json.loads((blind_dir_1 / "blind-key.json").read_text(encoding="utf-8"))
+    blind_dir_2 = prepare_blind_judge_bundle(
+        config=cfg, run_id="r2", runs_root=runs_root, seed=20261224
+    )
+    key_2 = json.loads((blind_dir_2 / "blind-key.json").read_text(encoding="utf-8"))
+    assert key_1 == key_2
+    assert set(key_1["mapping"].values()) == {"agy_baseline", "m-alpha"}
+    assert (blind_dir_1 / "judge-prompt.md").is_file()
+    assert (blind_dir_1 / "candidate_A.md").is_file()
+    assert (blind_dir_1 / "candidate_B.md").is_file()
+
+
+def test_decision_gate_order_and_markdown_report(tmp_path: Path) -> None:
+    score = compute_weighted_score(
+        {
+            "semantic_fidelity": 8,
+            "vietnamese_fluency": 8,
+            "xianxia_register": 8,
+            "pronoun_consistency": 8,
+            "grammar_typography": 8,
+        }
+    )
+    assert score == pytest.approx(8.0)
+
+    # REJECT takes precedence over PASS/CONDITIONAL
+    assert (
+        evaluate_decision_gate(
+            attempt_1_pass_rate=0.4,
+            avg_wall_seconds=50.0,
+            blind_score=9.0,
+            delta_vs_agy=0.0,
+        )
+        == "REJECT"
+    )
+    assert (
+        evaluate_decision_gate(
+            attempt_1_pass_rate=1.0,
+            avg_wall_seconds=50.0,
+            blind_score=7.0,
+            delta_vs_agy=1.8,
+        )
+        == "REJECT"
+    )
+    assert (
+        evaluate_decision_gate(
+            attempt_1_pass_rate=0.8,
+            avg_wall_seconds=120.0,
+            blind_score=7.8,
+            delta_vs_agy=0.7,
+        )
+        == "PASS"
+    )
+    assert (
+        evaluate_decision_gate(
+            attempt_1_pass_rate=0.8,
+            avg_wall_seconds=300.0,
+            blind_score=7.8,
+            delta_vs_agy=0.7,
+        )
+        == "CONDITIONAL"
+    )
+    assert (
+        evaluate_decision_gate(
+            attempt_1_pass_rate=0.8,
+            avg_wall_seconds=120.0,
+            blind_score=None,
+            delta_vs_agy=None,
+        )
+        == "PENDING_BLIND_JUDGE"
+    )
+
+    src = _create_mini_source_book(tmp_path)
+    runs_root = tmp_path / "runs"
+    cfg = BenchmarkConfig(
+        source_book=str(src),
+        start_chapter=4,
+        end_chapter=5,
+        models=[
+            ModelSpec(
+                key="m-alpha",
+                display_name="Model Alpha",
+                lms_model_id="m-alpha",
+                adapter="general_novel",
+            )
+        ],
+    )
+    run_model_benchmark(
+        config=cfg,
+        model_spec=cfg.models[0],
+        run_id="r3",
+        runs_root=runs_root,
+        client=_FakeLMClient(),  # type: ignore[arg-type]
+        model_identifier="m-alpha",
+        sampler_factory=lambda: HardwareSampler(
+            interval_seconds=0.01,
+            gpu_probe=lambda: GpuSample(3000.0, 40.0, 50.0),
+            ram_probe=lambda: 18.0,
+        ),
+    )
+    blind_dir = prepare_blind_judge_bundle(
+        config=cfg, run_id="r3", runs_root=runs_root, seed=42
+    )
+    mapping = json.loads((blind_dir / "blind-key.json").read_text(encoding="utf-8"))[
+        "mapping"
+    ]
+    scores_payload: dict[str, dict[str, dict[str, int | str]]] = {"scores": {}}
+    for label, name in mapping.items():
+        val = 9 if name == "agy_baseline" else 8
+        scores_payload["scores"][label] = {
+            "semantic_fidelity": val,
+            "vietnamese_fluency": val,
+            "xianxia_register": val,
+            "pronoun_consistency": val,
+            "grammar_typography": val,
+            "comment": "Good flow",
+        }
+    (blind_dir / "blind-scores.json").write_text(
+        json.dumps(scores_payload, ensure_ascii=False), encoding="utf-8"
+    )
+    out_md = tmp_path / "report.md"
+    generate_markdown_report(
+        config=cfg, run_id="r3", runs_root=runs_root, output_path=out_md
+    )
+    content = out_md.read_text(encoding="utf-8")
+    assert "Model Alpha" in content
+    assert "8.00" in content
+    assert "9.00" in content
+    assert "REJECT" in content  # 1/2 = 50% < 60%
