@@ -9,9 +9,11 @@ import httpx
 import pytest
 import yaml
 
+from dich_truyen_agent.storage import sha256_file
 from tools.local_benchmark.config import (
     DEFAULT_CONFIG_PATH,
     BenchmarkConfig,
+    ModelSpec,
     load_benchmark_config,
 )
 from tools.local_benchmark.hardware import (
@@ -20,6 +22,7 @@ from tools.local_benchmark.hardware import (
     parse_nvidia_smi_csv,
 )
 from tools.local_benchmark.lmstudio import (
+    CompletionResponse,
     LMStudioClient,
     list_local_models,
     load_model,
@@ -35,6 +38,7 @@ from tools.local_benchmark.prompts import (
     split_cjk_chunks,
     strip_thinking_blocks,
 )
+from tools.local_benchmark.runner import run_benchmark_suite, run_model_benchmark
 
 
 def test_load_default_shortlist_manifest() -> None:
@@ -344,3 +348,240 @@ def test_hardware_sampler_aggregates_peaks_and_baseline() -> None:
     assert metrics.gpu_temp_peak_c == 71.0
     assert metrics.ram_peak_gb == 31.2
     assert metrics.sample_count >= 2
+
+
+def _create_mini_source_book(root: Path) -> Path:
+    src = root / "mini-kiem-lai"
+    (src / "raw").mkdir(parents=True)
+    (src / "translations").mkdir(parents=True)
+    (src / "reports").mkdir(parents=True)
+
+    chapters = []
+    state_chapters = []
+    for cid in range(1, 6):
+        raw_name = f"{cid:04d}-chuong-{cid:04d}.txt"
+        raw_text = f"第{cid}章 测试\n\n" + (
+            "陈平安走在泥瓶巷中，抬头望着青天白云，心中思索着未来。" * 8
+        )
+        raw_path = src / "raw" / raw_name
+        raw_path.write_text(raw_text, encoding="utf-8")
+
+        vi_text = (
+            f"# Chương {cid}: Thử Nghiệm {cid}\n\n"
+            + (
+                "Trần Bình An bước đi trong ngõ Nê Bình, ngẩng đầu nhìn trời xanh mây trắng, "
+                "trong lòng suy nghĩ về tương lai phía trước. " * 8
+            ).strip()
+            + "\n"
+        )
+        vi_path = src / "translations" / raw_name
+        vi_path.write_text(vi_text, encoding="utf-8")
+
+        chapters.append(
+            {
+                "chapter_id": cid,
+                "slug": f"chuong-{cid:04d}",
+                "source_url": f"https://example.com/{cid}.html",
+                "original_title": f"第{cid}章 测试",
+                "raw_filename": raw_name,
+                "translation_filename": raw_name,
+            }
+        )
+        state_chapters.append(
+            {
+                "chapter_id": cid,
+                "raw": {
+                    "status": "completed",
+                    "canonical_path": f"raw/{raw_name}",
+                    "sha256": sha256_file(raw_path),
+                    "updated_at": "2026-12-01T00:00:00Z",
+                    "error": None,
+                },
+                "translation": {
+                    "status": "completed",
+                    "canonical_path": f"translations/{raw_name}",
+                    "sha256": sha256_file(vi_path),
+                    "updated_at": "2026-12-01T00:00:00Z",
+                    "error": None,
+                },
+            }
+        )
+
+    (src / "book.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "schema_version": 1,
+                "book_slug": "mini-kiem-lai",
+                "source_url": "https://example.com/index.html",
+                "title": "剑来",
+                "author": "烽火戏诸侯",
+                "translated_title": "Kiếm Lai",
+                "translated_author": "Phong Hỏa Hí Chư Hầu",
+                "scope_managed": False,
+            },
+            allow_unicode=True,
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    (src / "chapters.yaml").write_text(
+        yaml.safe_dump(
+            {"schema_version": 1, "chapters": chapters},
+            allow_unicode=True,
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    (src / "state.yaml").write_text(
+        yaml.safe_dump(
+            {"schema_version": 1, "chapters": state_chapters},
+            allow_unicode=True,
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    (src / "style.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "name": "tien_hiep",
+                "description": "Phong cách tiên hiệp",
+                "guidelines": ["Dùng hắn"],
+                "vocabulary": {},
+                "tone": "archaic",
+            },
+            allow_unicode=True,
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    (src / "glossary.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "schema_version": 1,
+                "terms": {
+                    "陈平安": {
+                        "translation": "Trần Bình An",
+                        "category": "character",
+                        "source": "chapter_1_proposal",
+                        "is_canonical": True,
+                        "narrator_pronoun": "hắn",
+                    }
+                },
+            },
+            allow_unicode=True,
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    return src
+
+
+class _FakeLMClient:
+    def __init__(self) -> None:
+        self.calls: list[list[dict[str, str]]] = []
+
+    def chat_completion(
+        self,
+        *,
+        model: str,
+        messages: list[dict[str, str]],
+        temperature: float,
+        top_p: float,
+        max_tokens: int,
+        extra_body: dict | None = None,
+    ) -> CompletionResponse:
+        self.calls.append(messages)
+        if len(self.calls) == 1:
+            # Ch.4 fails due to stray CJK ideograph -> triggers fallback seeding
+            body = "===TRANSLATION===\n# Chương 4: Bản Nháp Lỗi\n\n" + (
+                "Trần Bình An bước đi trong ngõ Nê Bình, ngẩng đầu nhìn 剑 trời xanh. "
+                * 8
+            )
+        else:
+            # Ch.5 passes cleanly and should receive Ch.4 baseline prev_tail
+            body = (
+                "===TRANSLATION===\n"
+                "# Chương 5: Thành Công\n\n"
+                + (
+                    "Trần Bình An lặng lẽ tiến bước, gió đêm thổi qua mái hiên cũ kỹ trong ngõ Nê Bình. "
+                    * 8
+                )
+                + "\n===GLOSSARY_YAML===\n"
+                "泥瓶巷:\n"
+                "  translation: ngõ Nê Bình\n"
+                "  category: location\n"
+            )
+        return CompletionResponse(
+            content=body,
+            wall_seconds=1.5,
+            prompt_tokens=300,
+            completion_tokens=200,
+            decode_tok_per_s=45.0,
+            stats_source="lmstudio_stats",
+        )
+
+
+def test_runner_pass_and_fail_fallback_preserves_chain_and_resume(
+    tmp_path: Path,
+) -> None:
+    src = _create_mini_source_book(tmp_path)
+    runs_root = tmp_path / "runs"
+    cfg = BenchmarkConfig(
+        source_book=str(src),
+        start_chapter=4,
+        end_chapter=5,
+        models=[
+            ModelSpec(
+                key="fake-model",
+                display_name="Fake Model",
+                lms_model_id="fake-model",
+                adapter="general_novel",
+            )
+        ],
+    )
+    fake_client = _FakeLMClient()
+    result = run_model_benchmark(
+        config=cfg,
+        model_spec=cfg.models[0],
+        run_id="r1",
+        runs_root=runs_root,
+        client=fake_client,  # type: ignore[arg-type]
+        model_identifier="fake-model",
+        sampler_factory=lambda: HardwareSampler(
+            interval_seconds=0.01,
+            gpu_probe=lambda: GpuSample(3000.0, 50.0, 55.0),
+            ram_probe=lambda: 20.0,
+        ),
+    )
+    assert result.status == "completed"
+    assert len(result.chapters) == 2
+    ch4, ch5 = result.chapters
+    assert ch4.attempt_1_passed is False
+    assert ch4.escalated_fallback is True
+    assert "cjk_residue" in ch4.failure_buckets
+    assert (runs_root / "r1" / "fake-model" / "failed_drafts" / "ch4.txt").is_file()
+
+    # Ch.5 prompt must contain baseline Ch.4 text because of Pattern-A fallback
+    assert (
+        "Trần Bình An bước đi trong ngõ Nê Bình" in fake_client.calls[1][1]["content"]
+    )
+    assert ch5.attempt_1_passed is True
+    assert ch5.escalated_fallback is False
+    assert result.attempt_1_pass_count == 1
+    assert result.attempt_1_pass_rate == pytest.approx(0.5)
+    assert result.new_glossary_terms_accepted == 1
+
+    # Resume skips completed model without calling LM Studio again
+    resumed = run_benchmark_suite(
+        config=cfg,
+        run_id="r1",
+        runs_root=runs_root,
+        resume=True,
+        auto_load=False,
+        model_filter=["fake-model"],
+        client_factory=lambda _: (_ for _ in ()).throw(
+            AssertionError("should not invoke client when resuming completed model")
+        ),
+    )
+    assert len(resumed) == 1
+    assert resumed[0].status == "completed"
