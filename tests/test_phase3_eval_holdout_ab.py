@@ -12,8 +12,10 @@ import yaml
 from dich_truyen_agent.orchestrator.runners.base import HarnessRunResult
 from dich_truyen_agent.orchestrator.runners.llama_server import LocalCompletionResult
 from tools.check_privacy_hygiene import scan_text
+from tools.phase3_sft import REPO_ROOT
 from tools.phase3_sft.eval_holdout_ab import (
     _run_pure_local_slice,
+    _sanitize_for_markdown,
     build_baseline_cache_key,
     check_local_gpu_resources,
     evaluate_phase3_gates,
@@ -139,6 +141,20 @@ def test_evaluate_phase3_gates_pass_and_close_decisions() -> None:
         tier2_chapter_escalated=1,
     )
     assert escalated_res["pass_gate"] is False
+
+    pending_t2_res = evaluate_phase3_gates(
+        base_score=6.4,
+        sft_score=7.9,
+        agy_score=8.8,
+        hard_errors=0,
+        avg_decode_tok_s=84.2,
+        base_would_escalate=11,
+        sft_would_escalate=6,
+        tier2_chapter_escalated=None,
+    )
+    assert pending_t2_res["pass_gate"] is False
+    assert pending_t2_res["close_phase3"] is False
+    assert pending_t2_res["next_action"] == "RUN_TIER2_SMOKE"
 
 
 def test_check_local_gpu_resources_pass_and_failures(tmp_path: Path) -> None:
@@ -532,6 +548,22 @@ def test_run_tier1_blind_judge_and_report_sanitization(tmp_path: Path) -> None:
             )
 
     out_report = tmp_path / "phase3-sft-acceptance.md"
+    result_pending = run_tier1_blind_judge(
+        base_dir=base_dir,
+        sft_dir=sft_dir,
+        blind_key_path=blind_key_path,
+        books_dir=books_dir,
+        judge_model="gemini-4-neon-medium",
+        out_report=out_report,
+        judge_work_dir=tmp_path / "judge_work_pending",
+        agy_runner=FakeAgyRunner(),
+    )
+    assert result_pending["gates"]["pass_gate"] is False
+    assert result_pending["gates"]["close_phase3"] is False
+    assert result_pending["gates"]["next_action"] == "RUN_TIER2_SMOKE"
+
+    captured_prompts.clear()
+    captured_workspaces.clear()
     result = run_tier1_blind_judge(
         base_dir=base_dir,
         sft_dir=sft_dir,
@@ -540,6 +572,7 @@ def test_run_tier1_blind_judge_and_report_sanitization(tmp_path: Path) -> None:
         judge_model="gemini-4-neon-medium",
         out_report=out_report,
         judge_work_dir=tmp_path / "judge_work",
+        tier2_chapter_escalated=0,
         agy_runner=FakeAgyRunner(),
     )
 
@@ -685,3 +718,146 @@ def test_run_pure_local_slice_handles_missing_conflicts_file(tmp_path: Path) -> 
         )
     assert summary["hard_errors"] == 0
     assert summary["avg_decode_tok_s"] == 82.0
+
+
+def test_sanitize_for_markdown_handles_repo_root_and_case_variants(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_profile = "\\".join(("C:", "Users", "DemoAcct"))
+    monkeypatch.setenv("USERPROFILE", fake_profile)
+    repo_win = str(REPO_ROOT).replace("/", "\\")
+    sample = f"repo={repo_win}\\.tmp\\eval user={fake_profile.lower()}\\models"
+    out = _sanitize_for_markdown(sample)
+    assert "$PWD" in out
+    assert "%USERPROFILE%" in out
+    assert "demoacct" not in out.lower()
+    assert repo_win.lower() not in out.lower()
+
+
+def test_cli_skip_resource_check_bypasses_guard() -> None:
+    with (
+        patch(
+            "tools.phase3_sft.eval_holdout_ab.check_local_gpu_resources"
+        ) as mock_guard,
+        patch(
+            "tools.phase3_sft.eval_holdout_ab._run_pure_local_slice",
+            return_value={
+                "hard_errors": 0,
+                "would_escalate_chunks": 0,
+                "avg_decode_tok_s": 85.0,
+                "mtp_accept_pct": 38.0,
+                "chapters": [],
+            },
+        ),
+    ):
+        rc = main(
+            [
+                "screen-checkpoints",
+                "--epoch1-lora",
+                "e1.gguf",
+                "--best-lora",
+                "best.gguf",
+                "--skip-resource-check",
+            ]
+        )
+    assert rc == 0
+    mock_guard.assert_not_called()
+
+
+def test_run_pure_local_slice_passes_style_tone_and_postprocesses_chunks(
+    tmp_path: Path,
+) -> None:
+    books_dir = tmp_path / "books"
+    book_dir = _make_fake_book(books_dir, "kiem-lai", 84)
+    # Remove style.yaml to confirm fallback tone is "archaic".
+    (book_dir / "style.yaml").unlink()
+    out_dir = tmp_path / "eval_out"
+    verify_calls: list[dict[str, Any]] = []
+    repair_called = {"flag": False}
+
+    class FakeManager:
+        def __init__(self, **kwargs: Any) -> None:
+            pass
+
+        def __enter__(self) -> FakeManager:
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            return None
+
+    class FakeRunner:
+        def __init__(self, **kwargs: Any) -> None:
+            pass
+
+        def translate_text(self, **kwargs: Any) -> LocalCompletionResult:
+            # Includes mismatched header, CJK punctuation, straight quotes, and modern pronoun.
+            return LocalCompletionResult(
+                content=(
+                    "# Chương 999: Thiếu niên\n\n"
+                    'Trần Bình An nói: "Đi thôi，anh ấy không sợ。"\n\n'
+                    + (
+                        "Trần Bình An đứng ở đầu ngõ Nê Bình, ngẩng đầu nhìn bầu trời. "
+                        * 15
+                    )
+                ),
+                wall_seconds=1.0,
+                decode_tok_per_s=84.0,
+            )
+
+        def repair_lines(
+            self, **kwargs: Any
+        ) -> tuple[list[dict[str, Any]], LocalCompletionResult]:
+            repair_called["flag"] = True
+            return (
+                [
+                    {
+                        "line": 3,
+                        "text": 'Trần Bình An nói: "Đi thôi，hắn không sợ。"',
+                    }
+                ],
+                LocalCompletionResult(content="{}", wall_seconds=0.1),
+            )
+
+    from dich_truyen_agent.orchestrator.hybrid_quality import (
+        verify_chunk_translation as real_verify,
+    )
+
+    def spy_verify(*args: Any, **kwargs: Any) -> Any:
+        verify_calls.append({"text": args[1], **kwargs})
+        return real_verify(*args, **kwargs)
+
+    with (
+        patch("tools.phase3_sft.eval_holdout_ab.LlamaServerManager", FakeManager),
+        patch("tools.phase3_sft.eval_holdout_ab.LlamaServerRunner", FakeRunner),
+        patch("tools.phase3_sft.eval_holdout_ab.verify_chunk_translation", spy_verify),
+    ):
+        _run_pure_local_slice(
+            books_dir=books_dir,
+            slices=(
+                {
+                    "name": "kl_84",
+                    "book": "kiem-lai",
+                    "chapters": (84,),
+                    "snapshot": "chapter-0050.yaml",
+                },
+            ),
+            out_dir=out_dir,
+            base_gguf=tmp_path / "base.gguf",
+            mtp_gguf=None,
+            lora_gguf=None,
+            port=1239,
+            llama_bin=tmp_path / "llama-server.exe",
+        )
+
+    assert len(verify_calls) == 2
+    assert repair_called["flag"] is True
+    assert all(call["style_tone"] == "archaic" for call in verify_calls)
+    pre_text = verify_calls[0]["text"]
+    assert pre_text.startswith("# Chương 84: Thiếu niên")
+    assert "，" not in pre_text
+    assert "。" not in pre_text
+    assert "“" in pre_text and "”" in pre_text
+    post_text = (out_dir / "kiem-lai-ch0084.txt").read_text(encoding="utf-8")
+    assert "“Đi thôi, hắn không sợ.”" in post_text
+    assert "，" not in post_text
+    assert "。" not in post_text

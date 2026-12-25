@@ -38,8 +38,12 @@ from dich_truyen_agent.orchestrator.hybrid import (  # noqa: E402
 )
 from dich_truyen_agent.orchestrator.hybrid_quality import (  # noqa: E402
     FOREIGN_EAST_ASIAN_RE,
+    canonicalize_glossary_orthography,
+    normalize_chunk_quotes,
+    normalize_hybrid_chunk0_header,
     normalize_scene_dividers,
     split_chapter_into_semantic_chunks,
+    strip_duplicate_continuation_header,
     verify_chunk_translation,
 )
 from dich_truyen_agent.orchestrator.runners.agy import AgyRunner  # noqa: E402
@@ -49,6 +53,7 @@ from dich_truyen_agent.orchestrator.runners.llama_server import (  # noqa: E402
 )
 from dich_truyen_agent.paths import workspace_paths  # noqa: E402
 from dich_truyen_agent.storage import atomic_write_text, load_yaml_model  # noqa: E402
+from dich_truyen_agent.text_norm import normalize_cjk_punctuation  # noqa: E402
 from tools.local_benchmark.report import (  # noqa: E402
     RUBRIC_WEIGHTS,
     _extract_judge_scores,
@@ -118,29 +123,36 @@ def evaluate_phase3_gates(
     avg_decode_tok_s: float,
     base_would_escalate: int,
     sft_would_escalate: int,
-    tier2_chapter_escalated: int = 0,
+    tier2_chapter_escalated: int | None = 0,
 ) -> dict[str, Any]:
     """Evaluate calibrated Step 3.2 Pass Gate and Phase-3-Close Gate."""
     delta_vs_base = round(sft_score - base_score, 2)
     gap_vs_agy = round(agy_score - sft_score, 2)
-    pass_gate = (
+    base_metrics_ok = (
         hard_errors == 0
         and avg_decode_tok_s >= 65.0
         and sft_would_escalate < base_would_escalate
-        and tier2_chapter_escalated == 0
         and delta_vs_base >= 1.00
     )
-    close_phase3 = pass_gate and (gap_vs_agy <= 1.00 or sft_score >= 8.00)
+    if tier2_chapter_escalated is None:
+        pass_gate = False
+        close_phase3 = False
+        next_action = "RUN_TIER2_SMOKE" if base_metrics_ok else "ITERATE_SFT"
+    else:
+        pass_gate = base_metrics_ok and tier2_chapter_escalated == 0
+        close_phase3 = pass_gate and (gap_vs_agy <= 1.00 or sft_score >= 8.00)
+        next_action = (
+            "CLOSE_PHASE3"
+            if close_phase3
+            else ("OPEN_STEP_33_DPO" if pass_gate else "ITERATE_SFT")
+        )
     return {
         "pass_gate": pass_gate,
         "close_phase3": close_phase3,
         "delta_vs_base": delta_vs_base,
         "gap_vs_agy": gap_vs_agy,
-        "next_action": (
-            "CLOSE_PHASE3"
-            if close_phase3
-            else ("OPEN_STEP_33_DPO" if pass_gate else "ITERATE_SFT")
-        ),
+        "tier2_chapter_escalated": tier2_chapter_escalated,
+        "next_action": next_action,
     }
 
 
@@ -375,15 +387,51 @@ def _default_user_home() -> Path:
 
 
 def _sanitize_for_markdown(text: str) -> str:
-    """Replace local home directory prefixes with generic placeholders."""
-    sanitized = text
+    """Replace repo root and local home directory prefixes case-insensitively."""
+    replacements: list[tuple[str, str]] = []
+    for root_candidate in {str(REPO_ROOT), str(REPO_ROOT.resolve())}:
+        if len(root_candidate) >= 4:
+            replacements.append((root_candidate, "$PWD"))
+            replacements.append((root_candidate.replace("\\", "/"), "$PWD"))
     for env_key, placeholder in (("USERPROFILE", "%USERPROFILE%"), ("HOME", "$HOME")):
         raw_val = (os.environ.get(env_key) or "").strip()
         if not raw_val or len(raw_val) < 4:
             continue
-        sanitized = sanitized.replace(raw_val, placeholder)
-        sanitized = sanitized.replace(raw_val.replace("\\", "/"), placeholder)
+        replacements.append((raw_val, placeholder))
+        replacements.append((raw_val.replace("\\", "/"), placeholder))
+    sanitized = text
+    for target, placeholder in sorted(
+        set(replacements), key=lambda pair: len(pair[0]), reverse=True
+    ):
+        sanitized = re.sub(
+            re.escape(target),
+            lambda _m, rep=placeholder: rep,
+            sanitized,
+            flags=re.IGNORECASE,
+        )
     return sanitized
+
+
+def _postprocess_chunk_text(
+    text: str,
+    *,
+    chapter_id: int,
+    is_continuation: bool,
+    ctx: Any,
+    raw_text: str = "",
+) -> str:
+    """Match HybridTranslationPipeline._postprocess_chunk_text step order."""
+    cleaned = (
+        strip_duplicate_continuation_header(text)
+        if is_continuation
+        else normalize_hybrid_chunk0_header(text, chapter_id)
+    )
+    if raw_text:
+        cleaned = normalize_scene_dividers(raw_text, cleaned)
+    cleaned = normalize_cjk_punctuation(cleaned)
+    cleaned = normalize_chunk_quotes(cleaned)
+    cleaned = canonicalize_glossary_orthography(cleaned, ctx)
+    return cleaned
 
 
 def _load_snapshot_glossary_and_aliases(
@@ -447,8 +495,9 @@ def _run_pure_local_slice(
             style_data = (
                 yaml.safe_load((book_dir / "style.yaml").read_text(encoding="utf-8"))
                 if (book_dir / "style.yaml").is_file()
-                else {"name": "tien_hiep", "tone": "cổ phong"}
-            ) or {"name": "tien_hiep", "tone": "cổ phong"}
+                else {"name": "tien_hiep", "tone": "archaic"}
+            ) or {"name": "tien_hiep", "tone": "archaic"}
+            style_tone = str(style_data.get("tone") or "")
             snap_path = book_dir / "checkpoints" / "glossary-snapshots" / sl["snapshot"]
             glossary, aliases = _load_snapshot_glossary_and_aliases(book_dir, snap_path)
             for cid in sl["chapters"]:
@@ -490,12 +539,19 @@ def _run_pure_local_slice(
                     decode_samples.append(res.decode_tok_per_s)
                     draft_total += res.draft_total
                     draft_accepted += res.draft_accepted
-                    vi_chunk = normalize_scene_dividers(raw_chunk, res.content)
+                    vi_chunk = _postprocess_chunk_text(
+                        res.content,
+                        chapter_id=cid,
+                        is_continuation=idx > 0,
+                        ctx=ctx,
+                        raw_text=raw_chunk,
+                    )
                     ver = verify_chunk_translation(
                         raw_chunk,
                         vi_chunk,
                         ctx,
                         is_continuation=idx > 0,
+                        style_tone=style_tone,
                         chapter_id=cid,
                     )
                     if not ver.ok and (ver.bad_lines or ver.missing_terms):
@@ -513,6 +569,13 @@ def _run_pure_local_slice(
                             draft_total += rep_res.draft_total
                             draft_accepted += rep_res.draft_accepted
                             vi_chunk = _apply_line_patches(vi_chunk, patches)
+                            vi_chunk = _postprocess_chunk_text(
+                                vi_chunk,
+                                chapter_id=cid,
+                                is_continuation=idx > 0,
+                                ctx=ctx,
+                                raw_text=raw_chunk,
+                            )
                         except Exception:
                             ch_hard_err += 1
                     ver_after = verify_chunk_translation(
@@ -520,6 +583,7 @@ def _run_pure_local_slice(
                         vi_chunk,
                         ctx,
                         is_continuation=idx > 0,
+                        style_tone=style_tone,
                         chapter_id=cid,
                     )
                     if (
@@ -679,6 +743,11 @@ def _format_acceptance_report(
         f"| SFT MTP Accept % | {float(sft_summary.get('mtp_accept_pct', 0.0)):.2f}% |",
         f"| Base Would-Escalate Chunks | {int(base_summary.get('would_escalate_chunks', 0))} |",
         f"| SFT Would-Escalate Chunks | {int(sft_summary.get('would_escalate_chunks', 0))} |",
+        (
+            f"| Tier 2 Chapter Escalated | {gates['tier2_chapter_escalated']} |"
+            if gates.get("tier2_chapter_escalated") is not None
+            else "| Tier 2 Chapter Escalated | PENDING |"
+        ),
         f"| `pass_gate` | `{gates['pass_gate']}` |",
         f"| `close_phase3` | `{gates['close_phase3']}` |",
         "",
@@ -724,6 +793,7 @@ def run_tier1_blind_judge(
     judge_model: str = DEFAULT_JUDGE_MODEL,
     out_report: Path = DEFAULT_ACCEPTANCE_REPORT,
     judge_work_dir: Path | None = None,
+    tier2_chapter_escalated: int | None = None,
     agy_runner: Any = None,
 ) -> dict[str, Any]:
     """Score anonymized 3-way (base/sft/agy_reference) chapter bundles and emit gate report."""
@@ -854,7 +924,7 @@ def run_tier1_blind_judge(
         avg_decode_tok_s=float(sft_summary.get("avg_decode_tok_s", 0.0)),
         base_would_escalate=int(base_summary.get("would_escalate_chunks", 0)),
         sft_would_escalate=int(sft_summary.get("would_escalate_chunks", 0)),
-        tier2_chapter_escalated=int(sft_summary.get("tier2_chapter_escalated", 0)),
+        tier2_chapter_escalated=tier2_chapter_escalated,
     )
 
     payload = {
@@ -915,6 +985,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_j.add_argument("--books-dir", type=Path, default=REPO_ROOT / "books")
     p_j.add_argument("--judge-model", type=str, default=DEFAULT_JUDGE_MODEL)
     p_j.add_argument("--out-report", type=Path, default=DEFAULT_ACCEPTANCE_REPORT)
+    p_j.add_argument("--tier2-chapter-escalated", type=int, default=None)
 
     args = parser.parse_args(argv)
 
@@ -927,6 +998,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             books_dir=args.books_dir,
             judge_model=args.judge_model,
             out_report=args.out_report,
+            tier2_chapter_escalated=args.tier2_chapter_escalated,
         )
         print(json.dumps(result, indent=2, ensure_ascii=False))
         return 0
@@ -1066,6 +1138,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         ("ch1081", 1081, 1081, "chapter-1050.yaml"),
     )
     overall_rc = 0
+    job_summaries: list[dict[str, Any]] = []
     for tag, start_ch, end_ch, snap in smoke_jobs:
         target = DEFAULT_EVAL_DIR / f"tier2_smoke_{tag}"
         clone_cmd = [
@@ -1114,6 +1187,42 @@ def main(argv: Sequence[str] | None = None) -> int:
         rc = subprocess.run(orch_cmd, check=False).returncode
         if rc != 0:
             overall_rc = rc
+        run_summaries = sorted(
+            target.glob("reports/runs/*/run_summary.json"),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        ch_escalated: int | None = None
+        if run_summaries:
+            rs_data = json.loads(run_summaries[0].read_text(encoding="utf-8"))
+            hs = rs_data.get("hybrid_summary") or {}
+            routed = hs.get("agy_chapters_routed") or {}
+            if "chapter_escalated" in routed:
+                ch_escalated = int(routed["chapter_escalated"])
+        job_summaries.append(
+            {
+                "tag": tag,
+                "returncode": rc,
+                "workspace": str(target),
+                "chapter_escalated": ch_escalated,
+            }
+        )
+    all_escalated = [j["chapter_escalated"] for j in job_summaries]
+    total_escalated = (
+        sum(int(v) for v in all_escalated)
+        if all_escalated and all(v is not None for v in all_escalated)
+        else None
+    )
+    tier2_summary = {
+        "overall_rc": overall_rc,
+        "tier2_chapter_escalated": total_escalated,
+        "jobs": job_summaries,
+    }
+    atomic_write_text(
+        DEFAULT_EVAL_DIR / "tier2_summary.json",
+        json.dumps(tier2_summary, indent=2, ensure_ascii=False) + "\n",
+    )
+    print(json.dumps(tier2_summary, indent=2, ensure_ascii=False))
     return overall_rc
 
 
