@@ -722,6 +722,7 @@ def test_third_party_quota_parsing_epoch_normalization_and_recitation_detection(
     assert is_third_party_model("claude-sonnet-5-5-medium") is True
     assert is_third_party_model("GPT-OSS-120B") is True
     assert is_third_party_model("gemini-4-hydrogen-medium") is False
+    assert is_third_party_model("gemini-helium-medium") is False
     assert is_third_party_model(None) is False
 
     assert is_recitation_or_copyright_block(

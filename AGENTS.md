@@ -68,7 +68,7 @@ uv run python main.py orchestrate --workspace books/<book-slug> --resume --decis
 
 - `--agy-model <slug>`: Global / profile-repair model (default `gemini-4-neon-high`).
 - `--agy-escalation-model <slug>`: Metadata, seed chapters, and retry escalation model (default `gemini-4-neon-medium`).
-- `--agy-translation-model <slug>`: Bulk chapter translation model (default `gemini-4-hydrogen-medium`).
+- `--agy-translation-model <slug>`: Bulk chapter translation model (default `gemini-helium-medium`).
 - `--agy-fallback-model <slug>`: Cross-family fallback model for Attempt 3 and fast-fail API recitation/copyright blocks (default `claude-sonnet-5-5-medium`; pass `none` to disable).
 - `--seed-chapters <int>`: Opening chapters routed to `--agy-escalation-model` before switching to bulk (default `3`; `0` disables).
 - `--batch-size <int>`: Optional fixed checkpoint override. Default is **Zero-Config Adaptive** (`batch_size` unset / `None`), sizing warm `AgyStreamSession` windows to `TARGET_SESSION_CONTEXT_TOKENS = 120,000` (`150,000` for long chapters `>= 10,000` CJK chars; `BASE_SESSION_FIXED_TOKENS = 34,000`) via exact last-call `context_tokens` telemetry, uncapped opening-chapter glossary terms plus `<= 120` lookahead terms on Turn 1, lean warm turns (`prev_tail_path: null` and delta/`null` glossary), in-session `[SURGICAL REPAIR — JSON PATCH ONLY]` patching, and mid-session 0-token `/usage` probes.

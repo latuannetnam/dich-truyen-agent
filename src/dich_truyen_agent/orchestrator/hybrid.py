@@ -478,7 +478,7 @@ class HybridTranslationPipeline:
             self._esc_context_tokens = 0
             self._esc_session_turns = 0
         if self._esc_session is None:
-            model = self.config.translation_model or "gemini-4-hydrogen-medium"
+            model = self.config.translation_model or "gemini-helium-medium"
             self._esc_session = self.agy_runner.open_translation_session(
                 workspace=self.workspace_root,
                 model=model,
@@ -504,7 +504,7 @@ class HybridTranslationPipeline:
             self.agy_runner, "open_translation_session"
         ):
             return None, None
-        model = self.config.translation_model or "gemini-4-hydrogen-medium"
+        model = self.config.translation_model or "gemini-helium-medium"
         q_stop = self._check_agy_quota("translate", self.config.translation_model)
         if q_stop is not None:
             return None, q_stop
@@ -803,7 +803,7 @@ class HybridTranslationPipeline:
 
         if not window_ids:
             return None
-        model = self.config.translation_model or "gemini-4-hydrogen-medium"
+        model = self.config.translation_model or "gemini-helium-medium"
 
         def _on_mining_turn(res: Any, m: str = model) -> None:
             detail = _combine_error_text(res)

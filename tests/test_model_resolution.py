@@ -11,7 +11,7 @@ def test_resolve_models_defaults(monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 
     g_model, t_model = OrchestratorConfig.resolve_models(env_file=non_existent_env)
     assert g_model == "gemini-4-neon-high"
-    assert t_model == "gemini-4-hydrogen-medium"
+    assert t_model == "gemini-helium-medium"
 
 
 def test_resolve_models_from_env_file(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):

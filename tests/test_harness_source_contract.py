@@ -81,7 +81,7 @@ def test_orchestrate_skill_source_exists():
     for marker in [
         "gemini-4-neon-high",
         "gemini-4-neon-medium",
-        "gemini-4-hydrogen-medium",
+        "gemini-helium-medium",
         "--agy-escalation-model",
         "--seed-chapters",
         "--quota-floor-5h",
@@ -165,7 +165,7 @@ def test_setup_guide_describes_genre_profile_recommendation() -> None:
     for marker in [
         "gemini-4-neon-high",
         "gemini-4-neon-medium",
-        "gemini-4-hydrogen-medium",
+        "gemini-helium-medium",
         "--agy-escalation-model",
         "--seed-chapters",
         "--quota-floor-5h",

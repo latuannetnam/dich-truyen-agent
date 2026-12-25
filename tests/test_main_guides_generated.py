@@ -46,7 +46,7 @@ def test_guides_share_core_guardrails():
         "--no-quota-wait",
         "gemini-4-neon-high",
         "gemini-4-neon-medium",
-        "gemini-4-hydrogen-medium",
+        "gemini-helium-medium",
     ]:
         assert phrase in agents
         assert phrase in claude

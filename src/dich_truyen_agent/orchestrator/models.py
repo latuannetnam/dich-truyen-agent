@@ -186,7 +186,7 @@ class OrchestratorConfig(BaseModel):
             explicit_translation.strip()
             if explicit_translation is not None and explicit_translation.strip()
             else _read_env_value("DICH_TRUYEN_TRANSLATION_MODEL", env_file)
-            or "gemini-4-hydrogen-medium"
+            or "gemini-helium-medium"
         )
         return resolved_global, resolved_translation
 

@@ -303,7 +303,7 @@ Gemini 4 tiering via `resolve_model_for_phase()`:
 - `metadata_translation`: `escalation_model` (`--agy-escalation-model`, default `gemini-4-neon-medium`).
 - `chapter_translation`: `escalation_model` for leading `seed_chapters` (default `3`) and
   retry attempts (`attempt >= 2`); `translation_model` (`--agy-translation-model`, default
-  `gemini-4-hydrogen-medium`) for bulk first-attempt chapters.
+  `gemini-helium-medium`) for bulk first-attempt chapters.
 
 The orchestrator coordinates two distinct translation nodes:
 
@@ -362,7 +362,7 @@ For each chapter in the session window:
    Turn 1 embeds `.harness/source/agents/translator.md` and `style_path`; subsequent
    same-model turns reuse the warm session context. Budget rotation (`effective_context_tokens
    + next_cost > 120,000` or explicit `--batch-size`), model transitions (e.g., seed
-   Chapter 3 `Neon` -> Chapter 4 `Hydrogen`, or Attempt 3 / fast-fail recitation escalation
+   Chapter 3 `Neon` -> Chapter 4 `Helium`, or Attempt 3 / fast-fail recitation escalation
    to `--agy-fallback-model` `claude-sonnet-5-5-medium` with `3p` quota gating), errors,
    timeouts, or retries (`attempt >= 2`, which inject `last_err` feedback) call
    `_close_session()` and reset `session_glossary_baseline`.
@@ -1271,8 +1271,8 @@ Benchmarking on `books/kiem-lai` established that local `Gemma-4-26B-A4B QAT-UD-
 
 1. **Opt-in Hybrid Engine & Reversible Pause/Resume Switching:** Add `--engine <agy|hybrid>` (default `agy` preserves `v2.10`) plus `--llama-*` and `--hybrid-*` flags allowed on `--resume`. `BookOrchestrator.resume()` persists updated `run_policy` and logs `hybrid_summary["engine_switches"]`.
 2. **Loopback-Only Local Guardrail Clarification:** Keep cloud external LLM API bans in `check_external_llm.py` intact. Explicitly allow `http://127.0.0.1`, `http://localhost`, and `http://[::1]` connections via `httpx` (`trust_env=False`) exclusively for local `llama-server` when `--engine hybrid` is selected.
-3. **No-Cap Dialogue-Safe Chunking & 4-Step Escalation Ladder:** Route chapters `> 6,500` CJK through balanced semantic chunking (`N = ceil(len/4000)`, never splitting inside open dialogue quotes), `hybrid_max_local_cjk = 0` (no upper cap), deterministic glossary adherence gate, max 1 local surgical repair, lazy warm `AgyStreamSession` (`gemini-4-hydrogen-medium`) single-chunk retranslation, and full-chapter `agy` retry ladder fallback.
-4. **`jieba`-Prefiltered Pre-Window Glossary Mining:** Pre-filter unique `jieba` proper-noun POS (`nr/ns/nz/nt`) and suffix n-grams minus `glossary.yaml` and `glossary-rejected-candidates.yaml`, keeping freq `>= 2` or suffix hits with `<= 3` `±40`-char snippets. Send batches of `<= 150` candidates over `<= 10`-chapter windows to a dedicated warm `gemini-4-hydrogen-medium` mining session; existing glossary terms are immutable.
+3. **No-Cap Dialogue-Safe Chunking & 4-Step Escalation Ladder:** Route chapters `> 6,500` CJK through balanced semantic chunking (`N = ceil(len/4000)`, never splitting inside open dialogue quotes), `hybrid_max_local_cjk = 0` (no upper cap), deterministic glossary adherence gate, max 1 local surgical repair, lazy warm `AgyStreamSession` (`gemini-helium-medium`) single-chunk retranslation, and full-chapter `agy` retry ladder fallback.
+4. **`jieba`-Prefiltered Pre-Window Glossary Mining:** Pre-filter unique `jieba` proper-noun POS (`nr/ns/nz/nt`) and suffix n-grams minus `glossary.yaml` and `glossary-rejected-candidates.yaml`, keeping freq `>= 2` or suffix hits with `<= 3` `±40`-char snippets. Send batches of `<= 150` candidates over `<= 10`-chapter windows to a dedicated warm `gemini-helium-medium` mining session; existing glossary terms are immutable.
 5. **Operational Safety & Automated Version Sync:** Treat chapters as atomic (no chunk-level checkpoints); crash/timeout restarts once and `3` consecutive crashes pause (`exit_code=2`, `llama_server_repeated_crash`) without silently falling back to `agy`; during 5h quota floor, keep translating pre-mined local chapters and release VRAM before sleeping. Enforce `pyproject.toml` ↔ `__init__.py` ↔ `ARCHITECTURE.md` ↔ `shared-main-agent.md` ↔ `AGENTS.md`/`CLAUDE.md` sync in `tools/sync_harness_adapters.py --check`.
 
 #### Consequences
