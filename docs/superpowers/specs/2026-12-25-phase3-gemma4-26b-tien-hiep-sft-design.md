@@ -2,7 +2,7 @@
 
 - **Ngày tạo:** 2026-12-25
 - **Tác giả:** Antigravity / Pair Programming
-- **Trạng thái:** Chờ phê duyệt đặc tả (Pending Spec Review)
+- **Trạng thái:** Đã phê duyệt (Approved after `/grill-me` review)
 - **Nền tảng runtime tương thích:** `v2.11.2` (toàn bộ công cụ offline đặt tách biệt dưới `tools/phase3_sft/`, **không** sửa kiến trúc runtime `src/dich_truyen_agent/`; nếu sau nghiệm thu cần đổi cấu hình mặc định runtime thì mới nâng đồng bộ `pyproject.toml`, `src/dich_truyen_agent/__init__.py`, `ARCHITECTURE.md`, và `.harness/source/` lên `v2.11.3`)
 - **Tài liệu liên kết:**
   - Đặc tả `v2.11.2` & Step 3.0: [2026-12-25-v2112-mechanical-hardening-and-step30-lora-gate-design.md](./2026-12-25-v2112-mechanical-hardening-and-step30-lora-gate-design.md)
@@ -37,14 +37,14 @@ Toàn bộ công cụ Phase 3 được tách thành mô-đun offline độc lậ
 | :--- | :--- |
 | `tools/phase3_sft/__init__.py` | Package marker và hằng số dùng chung (`HOLD_OUT_SEED = 20261225`, `MAX_SAMPLE_EST_TOKENS = 7900`). |
 | `tools/phase3_sft/holdout.py` | Định nghĩa vùng cấm Holdout cứng, xác thực chống rò rỉ (kể cả qua `prev_tail`), và chia `train`/`val` theo nhóm nguyên chương (`chapter-grouped split`). |
-| `tools/phase3_sft/glossary_slice.py` | Tra cứu snapshot glossary gần nhất `<= chapter_id` từ `checkpoints/glossary-snapshots/chapter-NNNN.yaml` (fallback `glossary.yaml` nếu bộ ngắn chỉ có 1 snapshot) và xuất `_format_local_glossary_compact`. |
+| `tools/phase3_sft/glossary_slice.py` | Với SFT: lọc từ `books/<slug>/glossary.yaml` theo `term in raw_text` & khớp bản dịch chuẩn thực tế, kèm ẩn ngẫu nhiên `15%` thuật ngữ phụ được bảo vệ. Với Nghiệm thu A/B: nạp snapshot cố định (`chapter-0050.yaml`, `chapter-1050.yaml`, `chapter-1470.yaml`). Xuất `_format_local_glossary_compact` khớp hệt `v2.11.2`. |
 | `tools/phase3_sft/aligner.py` | Thuật toán gióng đoạn đơn điệu bằng quy hoạch động (**Monotonic DP Paragraph Aligner**) khớp biên chunk `raw` của `kiem-lai` với các đoạn văn bản dịch tương ứng. |
 | `tools/phase3_sft/repair_synth.py` | Sinh `~120` mẫu `repair_lines` JSON (`~5%`) bằng cách tiêm lỗi thực tế có kiểm soát và xác thực vòng khép kín bằng `_apply_line_patches` + `verify_chunk_translation`. |
 | `tools/phase3_sft/build_dataset.py` | CLI chính của Bước 3.1: đọc chỉ-đọc `books/*`, áp bộ lọc chất lượng, xuất `.tmp/phase3_sft/train.jsonl`, `.tmp/phase3_sft/val.jsonl`, và `.tmp/phase3_sft/manifest.json`. |
-| `tools/phase3_sft/docker/Dockerfile` | Image container ghim phiên bản `torch`, `unsloth`, `transformers`, `peft`, `trl`, `bitsandbytes`, `safetensors` hỗ trợ Gemma 4, build trên Cloud Build. |
-| `tools/phase3_sft/train_sft.py` | Script huấn luyện Unsloth QLoRA chạy bên trong Vertex AI (`--mode canary` / `--mode full`), khóa chính xác `205` module 2D Dense, bật `train_on_responses_only`, tự khôi phục checkpoint Spot từ GCS. |
-| `tools/phase3_sft/submit_vertex_job.py` | CLI điều phối Cloud Build, upload dataset lên GCS cùng vùng, nộp job Vertex AI (`SPOT` + `timeout` cứng), và `--pull-and-convert` tải checkpoint về gọi `tools/convert_gemma4_lora.py`. |
-| `tools/phase3_sft/eval_holdout_ab.py` | CLI nghiệm thu A/B local trên 3 lát cắt Holdout (`--hybrid-glossary-mode off`), đo QA/tốc độ/MTP acceptance và chuẩn bị bundle Blind Judge. |
+| `tools/phase3_sft/docker/Dockerfile` | Image container ghim phiên bản `torch`, `unsloth`, `transformers`, `peft`, `trl`, `bitsandbytes`, `safetensors` hỗ trợ Gemma 4, build trên Cloud Build cùng vùng `us-central1` (kèm `cloudbuild_image.yaml` và `cloudbuild_stage_model.yaml` CPU-only stage weight `~18 GB` lên GCS). |
+| `tools/phase3_sft/train_sft.py` | Script huấn luyện Unsloth QLoRA chạy bên trong Vertex AI (`--mode canary` / `--mode full`), copy weight từ GCS về `/tmp/model`, khóa chính xác `205` module 2D Dense, bật `train_on_responses_only`, cầu dao `NaN/Inf` + `EarlyStoppingCallback(patience=2)`, lưu cứng `epoch1_adapter/` + `best_adapter/`, tự khôi phục checkpoint Spot. |
+| `tools/phase3_sft/submit_vertex_job.py` | CLI điều phối `--preflight`, `--ensure-bucket` (lifecycle xóa sau `7` ngày), `--build-image`, `--stage-model` (CPU-only), `--submit --mode <canary|full>` (`us-central1`, `150 GB pd-ssd`, timeout động trần `9000s`, `--max-usd-cap` `$0.80`/`$4.50`), `--pull-and-convert` (`epoch1` + `best` → `.lora.gguf`), và `--cleanup-cloud`. |
+| `tools/phase3_sft/eval_holdout_ab.py` | CLI nghiệm thu 2 tầng: sàng lọc nhanh 2 checkpoint (`Ch.84 + Ch.1500`), Tầng 1 Pure-Local `17` chương Holdout (cache Base, `0` token dịch `agy`, Blind Judge `3` bên xáo nhãn độc lập từng chương), Tầng 2 `orchestrate` smoke (`Ch.84–85 + Ch.1077, 1081`), và xuất báo cáo Markdown. |
 
 ---
 
@@ -79,7 +79,10 @@ Mỗi dòng trong `train.jsonl` và `val.jsonl` là 1 object JSON theo schema:
   - Tái sử dụng `_format_style_block`, `_format_local_glossary_compact`, khối `YÊU CẦU ĐỊNH DẠNG`, và ngưỡng `STATIC_SYSTEM_GLOSSARY_MAX_CHARS = 18_000` từ `src/dich_truyen_agent/orchestrator/runners/llama_server.py` và `hybrid.py`.
   - Khi độ dài compact glossary `<= 18,000` ký tự: đặt `### Glossary Context` trong `system` (khớp cache prefix tĩnh). Khi `> 18,000`: chuyển xuống `user`.
   - Với `task == "repair_json"`: dùng đúng `system_prompt` và `user_content` của `LlamaServerRunner.repair_lines`.
-- **Snapshot glossary theo thời điểm:** `glossary_slice.py` tìm file `checkpoints/glossary-snapshots/chapter-NNNN.yaml` có số chương lớn nhất **`<= chapter_id`**, sau đó lọc theo thuật ngữ thực sự xuất hiện trong `raw` của chương/chunk để không nhồi thuật ngữ tương lai. Với các bộ ngắn chỉ có `chapter-0001.yaml`, fallback sang `glossary.yaml` của bộ đó.
+- **Khớp Glossary SFT (không trễ 50 chương) & Ẩn `15%` thuật ngữ phụ được bảo vệ:**
+  - `glossary_slice.py` lọc trực tiếp từ `books/<slug>/glossary.yaml` với 2 điều kiện: `term in raw_text` **và** bản dịch chuẩn `entry.translation` thực sự xuất hiện trong văn bản đích tiếng Việt (không phân biệt hoa/thường và gộp chính tả `i/y`). Cách này xóa hoàn toàn độ trễ 50 chương của snapshot trong `kiem-lai` (tránh tình trạng nhân vật mới ở `Ch.101–148` bị vắng khỏi prompt dù nhãn `assistant` vẫn dịch đúng tên chuẩn).
+  - Sau khi lọc, áp dụng **ẩn ngẫu nhiên `15%` có bảo vệ** (`random.Random(20261225)`): **chỉ** đủ điều kiện bị ẩn nếu là **thuật ngữ phụ/mới** (`rejected_aliases` rỗng, không có `narrator_pronoun` riêng, không có `dialogue_pronouns` riêng, và tần suất xuất hiện trong chương/chunk `<= 5` lần). Toàn bộ nhân vật/thuật ngữ cốt lõi hoặc có ràng buộc xưng hô/từ cấm được giữ `100%`.
+  - Ngược lại, ở bước **Nghiệm thu A/B local (§5)** vẫn bắt buộc dùng snapshot cố định đồng bộ độ trễ `~30–34` chương (`chapter-0050.yaml`, `chapter-1050.yaml`, `chapter-1470.yaml`) để giữ đối chiếu công bằng với mốc `v2.11.1`.
 - **Trần độ dài token:** Tính `est_total_tokens = _estimate_prompt_tokens(system + user + assistant)`; chỉ giữ các mẫu có **`est_total_tokens <= 7,900`** (chừa dư địa an toàn dưới `max_seq_length = 8,192`).
 
 ### 3.3. Nhánh Single-shot 1–1 (`~1,200` mẫu)
@@ -136,13 +139,21 @@ Mỗi dòng trong `train.jsonl` và `val.jsonl` là 1 object JSON theo schema:
 
 ## 4. Chi Tiết Bước 3.2 — Huấn Luyện 2D Dense QLoRA Trên Vertex AI (`1 × A100 40GB` Spot) & Cổng Canary
 
-### 4.1. Đóng gói Container cố định qua Cloud Build (`tools/phase3_sft/docker/Dockerfile`)
-- Dùng `gcloud builds submit` build và đẩy image trực tiếp lên Artifact Registry cùng vùng (`<GCP_REGION>-docker.pkg.dev/<GCP_PROJECT_ID>/phase3-sft/unsloth-gemma4:v1`).
-- Ghim phiên bản cố định (`torch`, `unsloth`, `transformers`, `peft`, `trl`, `bitsandbytes`, `safetensors`, `accelerate`) tương thích kiến trúc `gemma4` — **không** `pip install` động lúc Spot VM khởi động (rút thời gian khởi chạy xuống `< 60s` và tránh xung đột gói làm tốn tiền `A100`).
+### 4.1. Một Vùng Duy Nhất (`us-central1`), Stage Weight CPU-Only & Dọn Sạch Tài Nguyên
+- **Đồng bộ 1 vùng để `$0.00` phí mạng chéo vùng:** GCS Bucket, Artifact Registry, Cloud Build và Vertex AI `a2-highgpu-1g` (`1 × NVIDIA_TESLA_A100` 40GB Spot + ổ boot **`pd-ssd` `150 GB`**) đều đặt mặc định tại **`us-central1`** (hỗ trợ chuyển sang `asia-southeast1` qua `--region` nếu thiếu Spot).
+- **`--preflight` bắt buộc:** kiểm tra đã bật đủ 4 API (`cloudbuild.googleapis.com`, `artifactregistry.googleapis.com`, `aiplatform.googleapis.com`, `storage.googleapis.com`) và xác nhận Billing Budget Alert đang hoạt động.
+- **Đóng gói Container cố định qua Cloud Build (`tools/phase3_sft/docker/Dockerfile` & `cloudbuild_image.yaml`):**
+  - Đẩy image lên `<GCP_REGION>-docker.pkg.dev/<GCP_PROJECT_ID>/phase3-sft/unsloth-gemma4:v1`, ghim phiên bản cố định (`torch`, `unsloth`, `transformers`, `peft`, `trl`, `bitsandbytes`, `safetensors`, `accelerate`) tương thích `gemma4` — **không** `pip install` động lúc Spot VM khởi động.
+- **Stage weight `~18 GB` bằng Cloud Build CPU-only (`cloudbuild_stage_model.yaml`, `$0` GPU):**
+  - Tải `unsloth/gemma-4-26B-A4B-it-bnb-4bit` một lần duy nhất trong hạn mức `120` phút/ngày miễn phí của Cloud Build lên `<GCS_BUCKET_URI>/models/gemma-4-26B-A4B-it-bnb-4bit/`.
+  - Khi worker `A100` khởi động, `train_sft.py` sao chép nhanh từ GCS cùng vùng về SSD cục bộ **`/tmp/model`** (`~20s`, tránh đọc ngẫu nhiên chậm qua GCS FUSE và tránh dính lỗi HTTP `429` từ HuggingFace trên giờ GPU tính phí).
+- **Chống phí lưu trữ ngầm (`Zero Residual Billing`):**
+  - `--ensure-bucket` tự gắn **GCS Lifecycle tự xóa sau `7` ngày** ngay khi tạo bucket.
+  - Bổ sung lệnh `submit_vertex_job.py --cleanup-cloud` xóa sạch image Artifact Registry (`~12–15 GB`) và toàn bộ object GCS tạm ngay sau khi đã xuất file `.lora.gguf` về local.
 - Mọi giá trị `<GCP_PROJECT_ID>`, `<GCP_REGION>`, `<GCP_BUCKET_URI>`, `<AR_REPO>` truyền qua cờ CLI hoặc biến môi trường `.env` (gitignored); tuyệt đối không hardcode trong mã nguồn.
 
 ### 4.2. Khóa chính xác `205` module 2D Dense & Loss Masking (`train_sft.py`)
-- **Mô hình nền:** `unsloth/gemma-4-26B-A4B-it-bnb-4bit` (`dtype=torch.bfloat16`, `load_in_4bit=True`, `max_seq_length=8192`).
+- **Mô hình nền:** Đọc từ bản sao SSD cục bộ **`/tmp/model`** (được copy từ `<GCS_BUCKET_URI>/models/gemma-4-26B-A4B-it-bnb-4bit/`, fallback HF Hub chỉ khi chạy ngoài GCS stage); `dtype=torch.bfloat16`, `load_in_4bit=True`, `max_seq_length=8192`.
 - **Bộ lọc target modules cứng (tránh bẫy `vision_tower` & `experts`):**
   - Quét `model.named_modules()`, thu thập các module Linear/Linear4bit có tên khớp:
     `r"(?:^|\.)language_model\.layers\.\d+\.(?:self_attn\.(?:q|k|v|o)_proj|mlp\.(?:gate|up|down)_proj)$"`
@@ -152,12 +163,13 @@ Mỗi dòng trong `train.jsonl` và `val.jsonl` là 1 object JSON theo schema:
 - **Chat template & Response-only Loss Masking:**
   - Format `messages` theo đúng chat template của Gemma 4 (khớp template mà `llama-server /v1/chat/completions` sinh ra).
   - Bật **`train_on_responses_only`** (mask `-100` trên toàn bộ token `system` và `user`; chỉ tính cross-entropy loss trên token của `assistant` + token kết thúc lượt `<end_of_turn>`).
-- **Siêu tham số SFT (ưu tiên giữ KL gần base để bảo toàn MTP acceptance):**
+- **Siêu tham số SFT & Cầu dao bảo vệ (ưu tiên giữ KL gần base để bảo toàn MTP acceptance):**
   - `lora_dropout = 0.0`, `bias = "none"`, `use_gradient_checkpointing = "unsloth"`
   - `packing = False`, `per_device_train_batch_size = 1`, `gradient_accumulation_steps = 16` (effective batch = `16`)
   - `optim = "adamw_8bit"`, `learning_rate = 5e-5`, `lr_scheduler_type = "cosine"`, `warmup_ratio = 0.05`, `weight_decay = 0.01`, `max_grad_norm = 1.0`
   - `num_train_epochs = 1.5` (`~225–240` optimizer steps với `~2,420` mẫu train)
   - `bf16 = True`, `fp16 = False`, `seed = 20261225`
+  - **Cầu dao ngắt sớm:** `NaNLossCircuitBreakerCallback` dừng ngay lập tức khi phát hiện `loss` hoặc `grad_norm` là `NaN`/`Inf` + `EarlyStoppingCallback(early_stopping_patience=2)` theo `eval_loss`.
 
 ### 4.3. Cổng Canary Bắt Buộc (`--mode canary`, `10` steps, `timeout = 1800s`)
 Chặn cứng `--mode full` cho tới khi Canary xác nhận đủ 4 điều kiện trên đúng `a2-highgpu-1g` (`1 × A100 40GB`, `SPOT`):
@@ -169,42 +181,55 @@ Chặn cứng `--mode full` cho tới khi Canary xác nhận đủ 4 điều ki�
 3. **Lưu và đọc lại checkpoint trên GCS** thành công.
 4. **Kiểm chứng vòng khép kín ở local (`$0`):** `submit_vertex_job.py --pull-and-convert` tải checkpoint Canary về `.tmp/phase3_sft/artifacts/`, chạy `tools/convert_gemma4_lora.py` xuất file `.lora.gguf`, và nạp thử qua `llama-server --lora` trên cổng `1239` dịch thông 1 đoạn mẫu.
 
-### 4.4. Full SFT & Chống mất tiến độ Spot (`--mode full`, `timeout = 18000s`)
-- **Cấu hình máy:** `a2-highgpu-1g` (`1 × NVIDIA_TESLA_A100` 40GB, `scheduling.strategy = SPOT`), ưu tiên `--region asia-southeast1` (cho phép chuyển sang `us-central1` / `europe-west4` khi hết dung lượng Spot).
-- **Trần thời gian cứng:** `timeout = 1800s` (Canary) và `timeout = 18000s` (Full SFT — `5` giờ) ngăn chặn rủi ro job treo đốt credit.
-- **Checkpoint & tự động Resume:**
-  - `save_steps = 25`, `save_total_limit = 3`, `eval_strategy = "steps"`, `eval_steps = 50`, `load_best_model_at_end = True`, `metric_for_best_model = "eval_loss"`.
+### 4.4. Full SFT, Trần Chi Phí USD, Timeout Động & Giữ Mốc `1.0` Epoch (`--mode full`)
+- **Cấu hình máy:** `a2-highgpu-1g` (`1 × NVIDIA_TESLA_A100` 40GB, `scheduling.strategy = SPOT`, ổ boot `pd-ssd` `150 GB`), mặc định `--region us-central1` (fallback `asia-southeast1` qua `--region`).
+- **Trần chi phí USD cứng (`--max-usd-cap`) & xác nhận trước khi nộp:**
+  - Canary: mặc định **`$0.80`**.
+  - Full SFT: mặc định **`$4.50`** (tính gộp cả GPU Spot + ổ boot `pd-ssd` `150 GB`).
+  - `submit_vertex_job.py` bắt buộc in bảng dự toán USD chi tiết và hỏi xác nhận `[y/N]` (trừ khi truyền cờ `--yes`) trước khi nộp job; nếu dự toán vượt `--max-usd-cap`, từ chối nộp ngay (`exit 2`).
+- **Timeout động theo số liệu Canary (trần cứng `2.5` giờ):**
+  - Canary khóa `timeout = 1800s` (`30` phút).
+  - Full SFT tính động: `timeout = min(9000, math.ceil(1.6 * canary_sec_per_step * total_steps))` (trần cứng **`9000s` = `2.5` giờ**).
+- **Checkpoint đồng bộ & bảo toàn mốc `1.0` epoch:**
+  - Đồng bộ **`save_steps = 50`**, **`eval_steps = 50`**, `save_total_limit = 3`, `eval_strategy = "steps"`, `load_best_model_at_end = True`, `metric_for_best_model = "eval_loss"`.
+  - Gắn **`EpochOneSnapshotCallback`** lưu bản sao bất biến **`epoch1_adapter/`** ở đúng mốc `1.0` epoch (~step `150`) để không bị `save_total_limit = 3` xóa mất trước khi chạy xong `1.5` epochs.
   - Khi worker Spot bị thu hồi và Vertex AI khởi động lại, `train_sft.py` tự quét `checkpoint-*` mới nhất trên `/gcs/<bucket>/phase3_sft/<run_id>/checkpoints/` và truyền `resume_from_checkpoint=<latest>`.
-- **Xuất artifact cuối:** Lưu `final_adapter/adapter_model.safetensors`, `adapter_config.json`, `training_metrics.json`. Tại local, chạy:
+- **Xuất cả 2 artifact (`epoch1` + `best`):** Lưu `epoch1_adapter/`, `best_adapter/` (từ `load_best_model_at_end`), `training_metrics.json`. Tại local:
   ```powershell
-  uv run python -m tools.phase3_sft.submit_vertex_job --pull-and-convert --run-id <run_id> --out-gguf "%USERPROFILE%\.local\llama-server\models\gemma-4-26B-A4B-tien-hiep-sft-v1.lora.gguf"
+  uv run python -m tools.phase3_sft.submit_vertex_job --pull-and-convert --run-id <run_id> --out-dir "%USERPROFILE%\.local\llama-server\models"
   ```
-  (Gọi trực tiếp `tools/convert_gemma4_lora.py` thay cho `convert_lora_to_gguf.py` của `llama.cpp`.)
+  (Gọi trực tiếp `tools/convert_gemma4_lora.py` xuất `gemma-4-26B-A4B-tien-hiep-sft-<run_id>-epoch1.lora.gguf` và `...-best.lora.gguf`.)
 
 ---
 
-## 5. Nghiệm Thu A/B Local & Tiêu Chí Quyết Định Bước 3.3 (`eval_holdout_ab.py`)
+## 5. Nghiệm Thu A/B Local 2 Tầng, Sàng Lọc 2 Checkpoint & Tiêu Chí Đóng Phase 3 (`eval_holdout_ab.py`)
 
-Chạy cục bộ trên clone tạm dưới `.tmp/phase3_eval/` (tự dọn sau khi hoàn tất, `books/*` chỉ đọc, `--hybrid-glossary-mode off` với snapshot cố định để tốn `0` token `agy` mining):
+Chạy cục bộ (`books/*` chỉ đọc, dữ liệu tạm dưới `.tmp/phase3_eval/`):
 
-- **3 lát cắt Holdout bắt buộc:**
-  1. `kiem-lai` `Ch.84–85` (`2` chương vừa, đối chiếu trực tiếp với `v2.11.1`).
-  2. `kiem-lai` `Ch.1075–1084` (`10` chương dài, đối chiếu trực tiếp với `v2.11.1` và `v2.11.2 Ch.1081`).
-  3. `gou-zai` `Ch.1500–1504` (`5` chương trong vùng Holdout `Ch.1494–1543`, kiểm chứng tổng quát hóa sang bộ Tiên hiệp khác).
-- **2 cấu hình chính (+ 1 nhánh dự phòng tự động):**
-  - Nhánh A (Base): `v2.11.2` không `--llama-lora`.
-  - Nhánh B (SFT + MTP ON): `v2.11.2` + `--llama-lora <sft.lora.gguf>`.
-  - Nhánh C (Tự động kích hoạt nếu Nhánh B có `mtp_accept_pct < 22%` hoặc `avg_decode_tok_s < 65.0`): `v2.11.2` + `--llama-lora <sft.lora.gguf> --llama-mtp-model none`.
-- **Tiêu chí đạt (Pass Gate):**
+### 5.1. Sàng lọc nhanh 2 Checkpoint (`screen-checkpoints`, `~4` phút, `$0`, `0` token `agy`)
+- Chạy Pure-Local 100% (không `agy` escalation) cho cả **`epoch1_adapter.lora.gguf`** lẫn **`best_adapter.lora.gguf`** trên **`kiem-lai Ch.84`** (`chapter-0050.yaml`) + **`gou-zai Ch.1500`** (`chapter-1470.yaml`).
+- Chọn `1` adapter tốt nhất theo thứ tự: (1) ít lỗi QA/sót chữ/gãy JSON nhất, (2) ít `would_escalate_chunks` nhất, (3) `avg_decode_tok_s` và `mtp_accept_pct` cao hơn.
+
+### 5.2. Tầng 1 — Pure-Local 100% trên `17` chương Holdout + Blind Judge `3` bên (`0` token dịch `agy`)
+- Chạy trực tiếp `LlamaServerRunner` + `verify_chunk_translation` + `repair_lines` local (**tắt** hoàn toàn `agy` escalation, giữ nguyên văn bản local kể cả chunk bị gắn cờ `would_escalate_chunks`) trên 3 lát cắt Holdout với **độ trễ snapshot đồng bộ ~`30–34` chương**:
+  1. `kiem-lai` `Ch.84–85` (`2` chương vừa, snapshot `chapter-0050.yaml`).
+  2. `kiem-lai` `Ch.1075–1084` (`10` chương dài, snapshot `chapter-1050.yaml`).
+  3. `gou-zai` `Ch.1500–1504` (`5` chương ngoại suy trong vùng Holdout `Ch.1494–1543`, snapshot `chapter-1470.yaml`).
+- **Cache nhánh Base Pure-Local (tiết kiệm `~35` phút/vòng):** lưu kết quả nhánh Base dưới `.tmp/phase3_eval/baseline_cache/<hash>/` theo khóa băm `(base_gguf_fingerprint + prompt_template_hash + snapshot_hashes)`; cung cấp cờ `--refresh-baseline` khi cần chạy lại.
+- **Nhánh dự phòng MTP OFF (Nhánh C):** nếu bản SFT thắng cuộc có `mtp_accept_pct < 22%` hoặc `avg_decode_tok_s < 65.0`, tự động chạy thêm với `--llama-mtp-model none`.
+- **Blind Judge `3` bên ẩn danh (`gemini-4-neon-medium`):** so sánh song song **`Base Pure-Local` vs `SFT Pure-Local` vs `agy_reference` (bản dịch gốc trong `books/*`)**, **xáo nhãn `A/B/C` độc lập từng chương** theo `seed = 20261225` để triệt tiêu thiên lệch vị trí.
+
+### 5.3. Tầng 2 — End-to-End Orchestrator Smoke (1 lượt cho bản SFT thắng cuộc)
+- Chạy thật `main.py orchestrate --engine hybrid --hybrid-glossary-mode off --llama-lora <winner.lora.gguf>` **1 lượt duy nhất** trên **`kiem-lai Ch.84–85` + `Ch.1077, 1081`** để xác nhận vòng khép kín (chunking, compact glossary, repair JSON, promotion, KV-cache).
+
+### 5.4. Tiêu chí Đạt (Pass Gate) & Quy tắc Đóng Phase 3
+- **Pass Gate:**
   - `0` lỗi QA cứng (`0` sót ký tự Đông Á, `0` `dropped_content`, `0` lỗi parse JSON `repair_lines`).
   - `avg_decode_tok_s >= 65.0`.
-  - `chapter_escalated`: `<= 1/10` trên `Ch.1075–1084` và `== 0` trên `Ch.84–85` + `gou-zai` `Ch.1500–1504`.
-  - Điểm **Blind Judge** (chấm mù đối xứng qua `agy`):
-    - `kiem-lai` `Ch.84–85`: `>= 7.60` (baseline `v2.11.1`: `6.58`).
-    - `kiem-lai` `Ch.1075–1084`: `>= 7.30` (baseline `v2.11.1`: `6.07`).
-- **Quy tắc đóng Phase 3 vs mở Bước 3.3 (DPO on-policy):**
-  - Nếu Blind Judge trung bình đạt **`>= 8.00`** trên cả `Ch.84–85` lẫn `Ch.1075–1084` (và `gou-zai` `Ch.1500–1504` cải thiện rõ so với Base) → **chốt hoàn tất Phase 3**, không cần chạy thêm Bước 3.3 DPO.
-  - Nếu đạt ngưỡng Pass Gate nhưng nằm trong khoảng **`[7.30, 8.00)`** với lỗi tập trung vào văn phong/đại từ lặp lại → chuyển sang thiết kế **Bước 3.3 (DPO/ORPO on-policy)**, sinh `rejected` trực tiếp từ chính bản SFT (không sinh từ base) để giữ ổn định MTP acceptance.
+  - `would_escalate_chunks` của SFT **giảm** so với Base Pure-Local (và ở Tầng 2: `chapter_escalated == 0`).
+  - Điểm **Blind Judge Tầng 1**: **`Δ(SFT - Base Pure-Local) >= +1.00`** trên cùng lượt chấm.
+- **Đóng luôn Phase 3 (không cần chạy Bước 3.3 DPO):** Khi khoảng cách tới bản gốc `agy_reference` **`<= 1.00` điểm** (hoặc điểm tuyệt đối của SFT **`>= 8.00`**).
+- **Mở Bước 3.3 (DPO on-policy):** Chỉ khi đạt Pass Gate nhưng `agy_reference - SFT > 1.00` (và điểm `< 8.00`), sinh `rejected` trực tiếp từ output của bản SFT (không sinh từ base) để giữ ổn định MTP acceptance.
 - Lưu báo cáo đã khử thông tin nhạy cảm tại `docs/benchmarks/2026-12-25-gemma4-26b-phase3-sft-acceptance.md` (hoặc ngày nghiệm thu thực tế).
 
 ---
@@ -213,11 +238,12 @@ Chạy cục bộ trên clone tạm dưới `.tmp/phase3_eval/` (tự dọn sau 
 
 - **Unit tests (không yêu cầu GPU hay tài khoản GCP thật):**
   - `tests/test_phase3_holdout.py`: xác nhận chặn toàn bộ `73` chương `kiem-lai` và `50` chương `gou-zai` kể cả khi xuất hiện ở `prev_tail`, và `train`/`val` không chia cắt cùng chương.
-  - `tests/test_phase3_glossary_slice.py`: xác nhận chọn snapshot gần nhất `<= chapter_id` (không rò thuật ngữ tương lai) và format compact khớp `_format_local_glossary_compact`.
+  - `tests/test_phase3_glossary_slice.py`: xác nhận SFT lọc theo `term in raw_text` & khớp bản dịch đích, ẩn `15%` CHỈ trên thuật ngữ phụ (`rejected_aliases` rỗng, không `narrator_pronoun`/`dialogue_pronouns`, count `<= 5`), snapshot cố định cho eval, và format compact khớp `_format_local_glossary_compact`.
   - `tests/test_phase3_aligner.py`: kiểm chứng DP alignment khớp biên trên dữ liệu giả lập có divider `————`, glossary anchors, thoại `“...”`, và từ chối chunk lệch tỷ lệ `> 30%` hoặc `missing_terms > 1`.
   - `tests/test_phase3_repair_synth.py`: xác nhận cả 4 dạng lỗi đều tạo JSON hợp lệ và `_apply_line_patches` khôi phục nguyên bản sạch `100%`.
   - `tests/test_phase3_build_dataset.py`: xác nhận schema ChatML, ngưỡng `STATIC_SYSTEM_GLOSSARY_MAX_CHARS = 18_000`, trần `est_total_tokens <= 7,900`, tỷ lệ `5%` `repair_json`, và tính tất định theo seed.
-  - `tests/test_phase3_train_sft_helpers.py`: dựng cây module giả lập giống Gemma 4 (có cả `vision_tower`, `embed_vision`, `audio_tower`, `experts`, `25` SWA layers, `5` Global `K=V` layers) và khẳng định hàm lọc trả đúng `205` module, đồng thời kiểm thử logic tự hạ `r=64 → r=32 → seq_len=6144` theo `peak_vram_gib`.
-  - `tests/test_phase3_submit_vertex_job.py`: mock `gcloud` / Vertex payload kiểm tra `SPOT`, `timeout` cứng (`1800s` / `18000s`), cổng chặn `--mode full` khi thiếu `canary_report.json` hợp lệ, và không lộ biến bí mật trong log.
+  - `tests/test_phase3_train_sft_helpers.py`: dựng cây module giả lập giống Gemma 4 (có cả `vision_tower`, `embed_vision`, `audio_tower`, `experts`, `25` SWA layers, `5` Global `K=V` layers) và khẳng định hàm lọc trả đúng `205` module, kiểm thử `choose_canary_rank_config` (`r=64 → r=32 → seq_len=6144`), `NaNLossCircuitBreakerCallback`, và `EpochOneSnapshotCallback`.
+  - `tests/test_phase3_submit_vertex_job.py`: mock `gcloud` / Vertex payload kiểm tra `us-central1`, `SPOT`, `150 GB pd-ssd`, timeout động trần `9000s`, `--max-usd-cap` (`$0.80` / `$4.50`), lifecycle GCS `7` ngày, cổng chặn `--mode full` khi thiếu `canary_report.json` hợp lệ, `--cleanup-cloud`, và không lộ biến bí mật trong log.
+  - `tests/test_phase3_eval_holdout_ab.py`: kiểm thử khóa băm cache Base Pure-Local, xáo nhãn `A/B/C` độc lập từng chương, logic chọn checkpoint sàng lọc (`Ch.84 + Ch.1500`), và hàm đánh giá Pass Gate (`Δ >= +1.00`) / Close Gate (`agy - SFT <= 1.00` hoặc `SFT >= 8.00`).
 - **Chất lượng & vệ sinh repo:** Mọi file mới dưới `tools/phase3_sft/` và `tests/test_phase3_*.py` phải vượt `ruff check`, `ruff format --check`, `pytest -q`, `tools/sync_harness_adapters.py --check`, và `tools/check_privacy_hygiene.py`.
 - **Bảo vệ thông tin nhạy cảm:** Tuyệt đối không commit `GCP_PROJECT_ID`, `GCP_BILLING_ACCOUNT_ID`, `GCP_BUCKET_URI`, email, số dư credit hoặc đường dẫn tuyệt đối cá nhân.
