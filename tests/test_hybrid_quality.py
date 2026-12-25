@@ -432,6 +432,19 @@ def test_normalize_chunk_quotes_fixes_mixed_and_inverted_even_lines() -> None:
     assert normalize_chunk_quotes("") == ""
 
 
+def test_normalize_chunk_quotes_preserves_nested_and_handles_edge_cases() -> None:
+    assert (
+        normalize_chunk_quotes("“Hắn nói: “Dưới đèn tối thui”, thật vậy.”")
+        == "“Hắn nói: ‘Dưới đèn tối thui’, thật vậy.”"
+    )
+    assert (
+        normalize_chunk_quotes("“Chào,” hắn nói, “đi thôi.”")
+        == "“Chào,” hắn nói, “đi thôi.”"
+    )
+    assert normalize_chunk_quotes("”Dưới đèn tối thui“") == "“Dưới đèn tối thui”"
+    assert normalize_chunk_quotes('"Ta biết rồi.”') == "“Ta biết rồi.”"
+
+
 def test_verify_chunk_translation_flags_odd_ascii_quotes_and_caps_quote_bad_lines() -> (
     None
 ):

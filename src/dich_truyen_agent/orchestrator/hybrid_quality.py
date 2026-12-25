@@ -195,8 +195,17 @@ def strip_duplicate_continuation_header(text: str) -> str:
     return _DUP_HEADER_RE.sub("", text, count=1)
 
 
+def _has_valid_curly_nesting(line: str, quote_positions: list[int]) -> bool:
+    depth = 0
+    for pos in quote_positions:
+        depth += 1 if line[pos] == "“" else -1
+        if depth < 0:
+            return False
+    return depth == 0
+
+
 def normalize_chunk_quotes(text: str) -> str:
-    """Fix mixed or inverted even-count double quotes per line to alternating curly quotes."""
+    """Fix mixed/inverted double quotes per line while converting valid nested quotes to single curly quotes."""
     lines = text.splitlines(keepends=True)
     if not lines:
         return text
@@ -205,18 +214,24 @@ def normalize_chunk_quotes(text: str) -> str:
         if idx == 0 and line.lstrip().startswith("# "):
             out.append(line)
             continue
-        total = sum(1 for ch in line if ch in _DOUBLE_QUOTE_CHARS)
-        if total < 2 or total % 2 != 0:
+        quote_positions = [i for i, ch in enumerate(line) if ch in _DOUBLE_QUOTE_CHARS]
+        if len(quote_positions) < 2 or len(quote_positions) % 2 != 0:
             out.append(line)
             continue
-        is_open = True
-        chars: list[str] = []
-        for ch in line:
-            if ch in _DOUBLE_QUOTE_CHARS:
-                chars.append("“" if is_open else "”")
-                is_open = not is_open
-            else:
-                chars.append(ch)
+        chars = list(line)
+        if '"' not in line and _has_valid_curly_nesting(line, quote_positions):
+            depth = 0
+            for pos in quote_positions:
+                if chars[pos] == "“":
+                    chars[pos] = "“" if depth == 0 else "‘"
+                    depth += 1
+                else:
+                    depth -= 1
+                    chars[pos] = "”" if depth == 0 else "’"
+            out.append("".join(chars))
+            continue
+        for quote_idx, pos in enumerate(quote_positions):
+            chars[pos] = "“" if quote_idx % 2 == 0 else "”"
         out.append("".join(chars))
     return "".join(out)
 
