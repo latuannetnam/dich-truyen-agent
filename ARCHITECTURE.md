@@ -109,6 +109,11 @@ Current versions:
   and `orchestrator/hybrid.py` (4-step failure ladder, 3-crash pause circuit breaker,
   5h quota deferral preserving VRAM release). Enforces `pyproject.toml` / doc / adapter
   version sync inside `tools/sync_harness_adapters.py --check`. See ADR-0012.
+  - **v2.11.1:** Auto-enables `--moe-cache-fit` on `>= 48 GiB` RAM (falling back to
+    `--n-cpu-moe 13`), extracts GGUF CJK `logit_bias` bans, pins a static chapter
+    `system_prompt` for KV prefix caching (`cache_n` telemetry), and adds 3-layer
+    escalation guards (Chunk-0 header normalizer, nuclear `i/y` canonicalization,
+    and word-boundary alias safety net).
 
 
 Versioned changes must update:
