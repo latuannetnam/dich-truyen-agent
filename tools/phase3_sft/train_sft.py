@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Sequence
+import gc
 import json
 import math
 from pathlib import Path
@@ -130,11 +131,25 @@ def copy_model_dir_to_local_ssd(
     return local_ssd_dir
 
 
+def _clear_cuda_cache() -> None:
+    """Release Python and CUDA cached allocations between canary probes."""
+    gc.collect()
+    try:
+        import torch
+    except ImportError:
+        return
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
 def build_nan_circuit_breaker_callback() -> Any:
     """Create a Transformers TrainerCallback halting immediately on NaN/Inf loss."""
     from transformers import TrainerCallback
 
     class _NaNLossCircuitBreaker(TrainerCallback):
+        def __init__(self) -> None:
+            self.tripped = False
+
         def on_log(
             self,
             args: Any,
@@ -147,6 +162,7 @@ def build_nan_circuit_breaker_callback() -> Any:
                 print(
                     f"CIRCUIT_BREAKER: non-finite metric detected: {logs}", flush=True
                 )
+                self.tripped = True
                 control.should_training_stop = True
             return control
 
@@ -169,6 +185,9 @@ def build_epoch_one_snapshot_callback(epoch1_dir: Path) -> Any:
             model: Any = None,
             **kwargs: Any,
         ) -> Any:
+            if (epoch1_dir / "adapter_config.json").is_file():
+                self._saved = True
+                return control
             if not self._saved and model is not None and (state.epoch or 0.0) >= 0.99:
                 epoch1_dir.mkdir(parents=True, exist_ok=True)
                 model.save_pretrained(str(epoch1_dir))
@@ -264,7 +283,8 @@ def _run_single_training(
         seed=PHASE3_SEED,
         report_to="none",
     )
-    callbacks = [build_nan_circuit_breaker_callback()]
+    nan_cb = build_nan_circuit_breaker_callback()
+    callbacks = [nan_cb]
     if max_steps <= 0:
         callbacks.append(
             build_epoch_one_snapshot_callback(output_dir / "epoch1_adapter")
@@ -296,10 +316,7 @@ def _run_single_training(
     wall = time.monotonic() - t0
     peak_vram = float(torch.cuda.max_memory_allocated()) / (1024**3)
     steps_done = max(1, int(trainer.state.global_step or 1))
-    best_dir = output_dir / "best_adapter"
-    best_dir.mkdir(parents=True, exist_ok=True)
-    model.save_pretrained(str(best_dir))
-    return {
+    metrics = {
         "rank": rank,
         "max_seq_length": max_seq_length,
         "target_module_count": len(target_modules),
@@ -307,7 +324,14 @@ def _run_single_training(
         "sec_per_step": round(wall / steps_done, 2),
         "global_step": steps_done,
         "train_loss": float(train_res.training_loss),
+        "halted_for_non_finite_loss": bool(nan_cb.tripped),
     }
+    if nan_cb.tripped:
+        return metrics
+    best_dir = output_dir / "best_adapter"
+    best_dir.mkdir(parents=True, exist_ok=True)
+    model.save_pretrained(str(best_dir))
+    return metrics
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -353,6 +377,17 @@ def main(argv: Sequence[str] | None = None) -> int:
                     resume=False,
                 )
                 probes.append({**m, "oom": False})
+                if m.get("halted_for_non_finite_loss"):
+                    report = {
+                        "passed": False,
+                        "halted_for_non_finite_loss": True,
+                        "probes": probes,
+                        "target_module_count": EXPECTED_2D_TARGET_COUNT,
+                    }
+                    (args.output_dir / "canary_report.json").write_text(
+                        json.dumps(report, indent=2) + "\n", encoding="utf-8"
+                    )
+                    return 1
                 last_metrics = m
                 if m["peak_vram_gib"] <= VRAM_CEILING_GIB:
                     break
@@ -367,6 +402,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                         "oom": True,
                     }
                 )
+            finally:
+                _clear_cuda_cache()
         chosen = choose_canary_rank_config(probes)
         report = {
             "passed": True,
@@ -394,7 +431,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     (args.output_dir / "training_metrics.json").write_text(
         json.dumps(metrics, indent=2) + "\n", encoding="utf-8"
     )
-    return 0
+    return 1 if metrics.get("halted_for_non_finite_loss") else 0
 
 
 if __name__ == "__main__":

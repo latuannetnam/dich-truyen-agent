@@ -1,11 +1,15 @@
 from __future__ import annotations
 
 from pathlib import Path
+import sys
 import types
 
 import pytest
 
 from tools.phase3_sft.train_sft import (
+    _clear_cuda_cache,
+    build_epoch_one_snapshot_callback,
+    build_nan_circuit_breaker_callback,
     choose_canary_rank_config,
     compute_dynamic_full_timeout_s,
     find_latest_checkpoint,
@@ -92,6 +96,73 @@ def test_find_latest_checkpoint_and_loss_circuit_breaker(tmp_path: Path) -> None
     assert find_latest_checkpoint(tmp_path) == tmp_path / "checkpoint-150"
     assert should_halt_for_loss({"loss": 1.23, "grad_norm": 0.45}) is False
     assert should_halt_for_loss({"loss": float("nan")}) is True
+    assert should_halt_for_loss({"eval_loss": float("nan")}) is True
     assert should_halt_for_loss({"grad_norm": float("inf")}) is True
     assert compute_dynamic_full_timeout_s(18.0, 230) == 6624
     assert compute_dynamic_full_timeout_s(30.0, 230) == 9000
+
+
+def test_nan_circuit_breaker_callback_sets_tripped_flag(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_transformers = types.SimpleNamespace(TrainerCallback=object)
+    monkeypatch.setitem(sys.modules, "transformers", fake_transformers)
+
+    cb = build_nan_circuit_breaker_callback()
+    control = types.SimpleNamespace(should_training_stop=False)
+    assert cb.tripped is False
+
+    cb.on_log(None, None, control, logs={"loss": 1.2, "eval_loss": 1.1})
+    assert cb.tripped is False
+    assert control.should_training_stop is False
+
+    cb.on_log(None, None, control, logs={"eval_loss": float("nan")})
+    assert cb.tripped is True
+    assert control.should_training_stop is True
+
+
+def test_epoch_one_snapshot_callback_does_not_overwrite_existing_adapter(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    fake_transformers = types.SimpleNamespace(TrainerCallback=object)
+    monkeypatch.setitem(sys.modules, "transformers", fake_transformers)
+
+    save_calls: list[str] = []
+
+    def _fake_save_pretrained(path_str: str) -> None:
+        save_calls.append(path_str)
+        Path(path_str, "adapter_config.json").write_text("{}", encoding="utf-8")
+
+    fake_model = types.SimpleNamespace(save_pretrained=_fake_save_pretrained)
+    control = types.SimpleNamespace(should_training_stop=False)
+    epoch1_dir = tmp_path / "epoch1_adapter"
+
+    # First run saves immutable epoch-1 adapter once epoch >= 0.99.
+    cb1 = build_epoch_one_snapshot_callback(epoch1_dir)
+    cb1.on_epoch_end(None, types.SimpleNamespace(epoch=1.0), control, model=fake_model)
+    assert save_calls == [str(epoch1_dir)]
+    assert (epoch1_dir / "adapter_config.json").is_file()
+
+    # Fresh callback instance (simulating resume past epoch 1.0) must not overwrite.
+    cb2 = build_epoch_one_snapshot_callback(epoch1_dir)
+    cb2.on_epoch_end(None, types.SimpleNamespace(epoch=1.5), control, model=fake_model)
+    assert save_calls == [str(epoch1_dir)]
+    assert cb2._saved is True
+
+
+def test_clear_cuda_cache_handles_mocked_torch_and_absent_torch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cleared: list[bool] = []
+    fake_torch = types.SimpleNamespace(
+        cuda=types.SimpleNamespace(
+            is_available=lambda: True,
+            empty_cache=lambda: cleared.append(True),
+        )
+    )
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    _clear_cuda_cache()
+    assert cleared == [True]
+
+    monkeypatch.setitem(sys.modules, "torch", None)
+    _clear_cuda_cache()

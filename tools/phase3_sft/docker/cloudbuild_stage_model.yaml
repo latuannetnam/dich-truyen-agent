@@ -13,10 +13,8 @@ steps:
             ignore_patterns=['*.msgpack', '*.h5', '*.ot'],
         )
         "
-        apt-get update && apt-get install -y --no-install-recommends curl && rm -rf /var/lib/apt/lists/*
-        pip install --no-cache-dir "gsutil" || true
         python -c "
-        import os, pathlib
+        import pathlib
         from google.cloud import storage
         dest = '${_GCS_MODEL_URI}'.removeprefix('gs://')
         bucket_name, prefix = dest.split('/', 1)
@@ -25,11 +23,15 @@ steps:
         bucket = client.bucket(bucket_name)
         root = pathlib.Path('/workspace/model')
         for p in sorted(root.rglob('*')):
-            if p.is_file():
-                rel = p.relative_to(root).as_posix()
-                blob = bucket.blob(f'{prefix}/{rel}')
-                blob.upload_from_filename(str(p), timeout=600)
-                print(f'uploaded {rel} ({p.stat().st_size} bytes)')
+            if not p.is_file():
+                continue
+            rel_parts = p.relative_to(root).parts
+            if '.cache' in rel_parts:
+                continue
+            rel = '/'.join(rel_parts)
+            blob = bucket.blob(f'{prefix}/{rel}')
+            blob.upload_from_filename(str(p), timeout=600)
+            print(f'uploaded {rel} ({p.stat().st_size} bytes)')
         "
 options:
   machineType: E2_HIGHCPU_8

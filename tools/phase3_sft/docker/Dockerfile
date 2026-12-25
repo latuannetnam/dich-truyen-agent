@@ -5,7 +5,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
     PIP_NO_CACHE_DIR=1
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    git curl ca-certificates && rm -rf /var/lib/apt/lists/*
+    build-essential git curl ca-certificates && rm -rf /var/lib/apt/lists/*
 
 # Pinned Unsloth + Gemma 4 stack (rebuilt explicitly via Cloud Build, never on A100 runtime).
 RUN pip install --upgrade pip && pip install \
