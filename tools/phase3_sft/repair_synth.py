@@ -44,18 +44,18 @@ def _inject_quote_error(
         if "“" in ln and "”" in ln:
             broken = ln.replace("”", "", 1)
             if broken != ln:
-                return idx, broken, "unbalanced_quote"
+                return idx, broken, "unbalanced_quotes"
     for idx in _body_line_indices(lines):
         ln = lines[idx]
         if len(ln.strip()) >= 12:
-            return idx, f'"{ln}', "straight_quote"
+            return idx, f'"{ln}', "unbalanced_quotes"
     return None
 
 
 def _inject_alias_or_pronoun_error(
     lines: list[str], ctx: GlossaryContext
 ) -> tuple[int, str, str] | None:
-    for term, entry in ctx.terms.items():
+    for _term, entry in ctx.terms.items():
         if not entry.rejected_aliases:
             continue
         alias = entry.rejected_aliases[0]
@@ -64,7 +64,7 @@ def _inject_alias_or_pronoun_error(
             if entry.translation in ln:
                 broken = ln.replace(entry.translation, alias, 1)
                 if broken != ln:
-                    return idx, broken, f"rejected_alias:{term}"
+                    return idx, broken, f"rejected_alias:{alias}"
     for idx in _body_line_indices(lines):
         ln = lines[idx]
         for pat, bad in _PRONOUN_REPLACEMENTS:
@@ -88,18 +88,33 @@ def _inject_cjk_leak(
 
 
 def _inject_missing_term(
-    lines: list[str], ctx: GlossaryContext
+    lines: list[str], raw_text: str, ctx: GlossaryContext
 ) -> tuple[int, str, dict[str, str]] | None:
     for term, entry in ctx.terms.items():
+        if not entry.translation:
+            continue
+        if sum(ln.count(entry.translation) for ln in lines) != 1:
+            continue
         for idx in _body_line_indices(lines):
             ln = lines[idx]
             if entry.translation in ln:
                 broken = ln.replace(entry.translation, "thứ đó", 1)
                 if broken != ln:
+                    pos = raw_text.find(term)
+                    if pos >= 0:
+                        start = max(0, pos - 40)
+                        end = min(len(raw_text), pos + len(term) + 40)
+                        snippet = raw_text[start:end].replace("\n", " ").strip()
+                    else:
+                        snippet = term
                     return (
                         idx,
                         broken,
-                        {"term": term, "expected": entry.translation, "snippet": term},
+                        {
+                            "term": term,
+                            "expected": entry.translation,
+                            "snippet": snippet,
+                        },
                     )
     return None
 
@@ -189,7 +204,7 @@ def synthesize_repair_samples(
             )
             patch_idx = idx
         else:
-            hit_m = _inject_missing_term(lines, ctx)
+            hit_m = _inject_missing_term(lines, raw_text, ctx)
             if hit_m is None:
                 continue
             idx, broken_line, miss = hit_m
@@ -226,6 +241,8 @@ def synthesize_repair_samples(
             translated_lines=broken_lines if missing_terms else None,
             raw_text=raw_text if missing_terms else None,
         )
+        if missing_terms and f"- Dòng {patch_idx + 1}: " not in msgs[1]["content"]:
+            continue
         assistant_json = json.dumps({"patches": patches}, ensure_ascii=False)
         est_tokens = _estimate_prompt_tokens(
             msgs[0]["content"] + "\n" + msgs[1]["content"] + "\n" + assistant_json
