@@ -73,6 +73,7 @@ uv run python main.py orchestrate --workspace books/<book-slug> --resume --decis
 - `--seed-chapters <int>`: Opening chapters routed to `--agy-escalation-model` before switching to bulk (default `3`; `0` disables).
 - `--batch-size <int>`: Optional fixed checkpoint override. Default is **Zero-Config Adaptive** (`batch_size` unset / `None`), sizing warm `AgyStreamSession` windows to `TARGET_SESSION_CONTEXT_TOKENS = 120,000` (`150,000` for long chapters `>= 10,000` CJK chars; `BASE_SESSION_FIXED_TOKENS = 34,000`) via exact last-call `context_tokens` telemetry, uncapped opening-chapter glossary terms plus `<= 120` lookahead terms on Turn 1, lean warm turns (`prev_tail_path: null` and delta/`null` glossary), in-session `[SURGICAL REPAIR — JSON PATCH ONLY]` patching, and mid-session 0-token `/usage` probes.
 - `--quota-floor-5h <float>` / `--quota-floor-weekly <float>` (default `0.10`): Release workspace lock on breach; 5h auto-sleeps outside the graph until reset unless `--no-quota-wait` pauses (`exit code 2`); weekly always pauses (`exit code 2`). All sessions validate model slugs upfront and enforce `"useG1Credits": false`.
+- `--engine <agy|hybrid>` (default `agy`; switchable across pause/`--resume`): Opt-in hybrid mode combines pre-window `agy` glossary mining and escalation with loopback `llama-server` local translation, configured via `--llama-*` and `--hybrid-*` flags (`--hybrid-max-local-cjk 0`, `--hybrid-glossary-mode <agy|local|off>`, `--hybrid-glossary-window-chapters 10`, `--hybrid-glossary-batch-candidates 150`).
 
 ### Token & Context Protection
 
@@ -86,10 +87,10 @@ uv run python main.py orchestrate --workspace books/<book-slug> --resume --decis
 
 ### Architecture and Ownership
 
-- **Design references:** [ARCHITECTURE.md](ARCHITECTURE.md) (`v2.10` / `ADR-0001..ADR-0011`), [2026-11-28-adaptive-lean-session-engine-design.md](docs/superpowers/specs/2026-11-28-adaptive-lean-session-engine-design.md), and [2026-12-01-v210-surgical-repair-and-scale-design.md](docs/superpowers/specs/2026-12-01-v210-surgical-repair-and-scale-design.md).
+- **Design references:** [ARCHITECTURE.md](ARCHITECTURE.md) (`v2.11` / `ADR-0001..ADR-0012`), [2026-11-28-adaptive-lean-session-engine-design.md](docs/superpowers/specs/2026-11-28-adaptive-lean-session-engine-design.md), [2026-12-01-v210-surgical-repair-and-scale-design.md](docs/superpowers/specs/2026-12-01-v210-surgical-repair-and-scale-design.md), and [2026-12-24-hybrid-llama-server-architecture-design.md](docs/superpowers/specs/2026-12-24-hybrid-llama-server-architecture-design.md).
 - **Domain operations (`src/dich_truyen_agent/`):** Own crawler/scope validation, glossary/typography (`text_norm.py`), atomic staging/promotion, QA, hash-backed approvals, and export.
-- **Orchestrator (`src/dich_truyen_agent/orchestrator/`):** Owns LangGraph phase routing (`graph.py`), adaptive token budgeting (`session_budget.py`), quota governance (`quota.py`), attempt journals, SQLite checkpoints (`reports/runs/<run_id>/checkpoint.sqlite`), and workspace locking.
-- **Harness runners (`src/dich_truyen_agent/orchestrator/runners/agy.py`, `agy_stream.py`):** Supervise Antigravity CLI processes and extract turn usage/context telemetry; never decide domain success independently.
+- **Orchestrator (`src/dich_truyen_agent/orchestrator/`):** Owns LangGraph phase routing (`graph.py`), adaptive token budgeting (`session_budget.py`), hybrid translation/chunking/glossary orchestration (`hybrid.py`, `hybrid_quality.py`, `hybrid_glossary.py`), quota governance (`quota.py`), attempt journals, SQLite checkpoints (`reports/runs/<run_id>/checkpoint.sqlite`), and workspace locking.
+- **Harness runners (`src/dich_truyen_agent/orchestrator/runners/agy.py`, `agy_stream.py`, `llama_server.py`):** Supervise Antigravity CLI and loopback `llama-server` processes and extract turn usage/context telemetry; never decide domain success independently.
 - **Forward-Only Storage Rule:** Never modify, compact, or delete `books/*` during development/testing; never commit `.worktrees/` or `.superpowers/`.
 
 ### Running Quality and Test Suites

@@ -1,6 +1,6 @@
 [project]
 name = "dich-truyen-agent"
-version = "2.10.0"
+version = "2.11.0"
 description = "Add your description here"
 readme = "README.md"
 requires-python = ">=3.13"
@@ -8,6 +8,7 @@ dependencies = [
     "beautifulsoup4>=4.14,<5",
     "chardet>=7.4,<8",
     "httpx>=0.28,<1",
+    "jieba>=0.42.1,<1",
     "langgraph>=1.2.12",
     "langgraph-checkpoint-sqlite>=3.1.1",
     "lxml>=6.1,<7",

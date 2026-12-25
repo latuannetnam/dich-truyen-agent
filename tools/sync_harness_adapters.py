@@ -5,6 +5,7 @@ from dataclasses import dataclass
 import json
 from pathlib import Path
 import shutil
+import tomllib
 
 ROOT = Path(__file__).resolve().parent.parent
 SOURCE = ROOT / ".harness" / "source"
@@ -580,6 +581,64 @@ def write_outputs(rendered: list[RenderedFile]) -> None:
         item.path.write_text(item.content, encoding="utf-8", newline="\n")
 
 
+def check_version_sync(root: Path = ROOT) -> list[str]:
+    """Verify MAJOR.MINOR (and package __version__) match across project metadata and docs."""
+    pyproject_path = root / "pyproject.toml"
+    if not pyproject_path.is_file():
+        return [f"missing: {pyproject_path.name}"]
+
+    data = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
+    version = str((data.get("project") or {}).get("version") or "").strip()
+    parts = version.split(".")
+    if len(parts) < 2 or not parts[0].isdigit() or not parts[1].isdigit():
+        return [f"invalid project.version in pyproject.toml: {version!r}"]
+    major_minor = f"{parts[0]}.{parts[1]}"
+    tag = f"v{major_minor}"
+
+    errors: list[str] = []
+
+    init_path = root / "src" / "dich_truyen_agent" / "__init__.py"
+    if not init_path.is_file():
+        errors.append("missing: src/dich_truyen_agent/__init__.py")
+    elif f'__version__ = "{version}"' not in init_path.read_text(encoding="utf-8"):
+        errors.append(
+            f'version mismatch: src/dich_truyen_agent/__init__.py does not contain __version__ = "{version}"'
+        )
+
+    arch_path = root / "ARCHITECTURE.md"
+    if not arch_path.is_file():
+        errors.append("missing: ARCHITECTURE.md")
+    else:
+        arch_text = arch_path.read_text(encoding="utf-8")
+        expected_header = f"Translation Orchestration Architecture {tag}"
+        expected_bullet = f"- **{tag} -"
+        if expected_header not in arch_text:
+            errors.append(
+                f"version mismatch: ARCHITECTURE.md missing {expected_header!r}"
+            )
+        if expected_bullet not in arch_text:
+            errors.append(
+                f"version mismatch: ARCHITECTURE.md missing bullet {expected_bullet!r}"
+            )
+
+    shared_path = root / ".harness" / "source" / "guides" / "shared-main-agent.md"
+    if not shared_path.is_file():
+        errors.append("missing: .harness/source/guides/shared-main-agent.md")
+    elif f"(`{tag}` / " not in shared_path.read_text(encoding="utf-8"):
+        errors.append(
+            f"version mismatch: .harness/source/guides/shared-main-agent.md missing (`{tag}` / "
+        )
+
+    for guide_name in ("AGENTS.md", "CLAUDE.md"):
+        guide_path = root / guide_name
+        if not guide_path.is_file():
+            errors.append(f"missing: {guide_name}")
+        elif f"(`{tag}` / " not in guide_path.read_text(encoding="utf-8"):
+            errors.append(f"version mismatch: {guide_name} missing (`{tag}` / ")
+
+    return errors
+
+
 def check_outputs(rendered: list[RenderedFile]) -> int:
     stale = []
     for item in rendered:
@@ -595,12 +654,13 @@ def check_outputs(rendered: list[RenderedFile]) -> int:
         if path.exists():
             obsolete.append(f"obsolete: {path.relative_to(ROOT)}")
 
-    if stale or obsolete:
-        print("Generated adapters are out of date:")
-        for entry in stale + obsolete:
+    version_errors = check_version_sync()
+    if stale or obsolete or version_errors:
+        print("Generated adapters or version metadata are out of date:")
+        for entry in stale + obsolete + version_errors:
             print(f"- {entry}")
         return 1
-    print("all generated adapters are current")
+    print("all generated adapters are current; version metadata is current")
     return 0
 
 

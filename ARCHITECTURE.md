@@ -10,7 +10,7 @@ For setup and everyday usage, see [README.md](README.md).
 
 ## Architecture Versioning
 
-This document describes **Translation Orchestration Architecture v2.10**.
+This document describes **Translation Orchestration Architecture v2.11**.
 
 Architecture changes are versioned when they alter durable workspace contracts,
 CLI orchestration contracts, generated harness behavior, or recovery semantics.
@@ -98,10 +98,22 @@ Current versions:
   glossary/conflict YAML loading (`clear_glossary_caches()`) and `os.scandir` `translations/`
   protection, tightens `tien_hiep` place-suffix and modern-pronoun guardrails, and records
   bounded `failure_reason` and `retry_summary` telemetry in `run_summary.json`. See ADR-0011.
+- **v2.11 - Hybrid `agy` + loopback `llama-server` engine, dialogue-safe chunking & pre-filter glossary mining:**
+  Adds opt-in `--engine hybrid` (default `agy` unchanged) switchable bidirectionally
+  even across pause/`--resume` with `engine_switches` audit records; adds
+  `orchestrator/runners/llama_server.py` (loopback-only Attach-or-Spawn manager
+  for `llama-server` + `Gemma-4-26B-A4B QAT-UD-Q4_K_XL` + MTP), `orchestrator/hybrid_quality.py`
+  (dialogue-safe balanced semantic chunking with no default upper cap plus deterministic
+  glossary adherence gate), `orchestrator/hybrid_glossary.py` (`jieba` POS + suffix
+  n-gram pre-filtering with rejected-candidate stop-list and warm-session `agy` mining),
+  and `orchestrator/hybrid.py` (4-step failure ladder, 3-crash pause circuit breaker,
+  5h quota deferral preserving VRAM release). Enforces `pyproject.toml` / doc / adapter
+  version sync inside `tools/sync_harness_adapters.py --check`. See ADR-0012.
 
 
 Versioned changes must update:
 
+- `pyproject.toml` (`version = "X.Y.Z"`) and `src/dich_truyen_agent/__init__.py` (`__version__`).
 - `ARCHITECTURE.md`, including an ADR entry for the decision.
 - `.harness/source/**` when generated harness behavior changes.
 - Generated adapters via `tools/sync_harness_adapters.py`.
@@ -1241,4 +1253,31 @@ Implement six coordinated upgrades in `v2.10` while keeping the translator tool 
 
 - Dedicated unit and integration tests cover uncapped Turn-1 glossaries, side-effect-free conflict validation, cache invalidation, `normalize_staged_chapter_header()`, `verify_staged_chapter()` diagnostics, `150,000`-token dynamic ceiling, `16,384`-char `AgyStreamSession` responses, in-session surgical repair & fallback, `os.scandir` tampering detection, `retry_summary` / `failure_reason` telemetry, `tien_hiep.yaml` guardrails, and synced harness adapters.
 - Full offline quality gate passes via `uv lock --check --offline`, `ruff format --check`, `ruff check`, `tools/sync_harness_adapters.py --check`, and `uv run python -m pytest -q`.
+
+---
+
+### ADR-0012: Hybrid `agy` + Loopback `llama-server` Engine, No-Cap Dialogue-Safe Chunking & Version Sync Governance
+
+- **Status:** Accepted
+- **Date:** 2026-12-24
+- **Architecture version:** v2.11
+- **Design spec:** [2026-12-24-hybrid-llama-server-architecture-design.md](docs/superpowers/specs/2026-12-24-hybrid-llama-server-architecture-design.md)
+
+#### Context
+
+Benchmarking on `books/kiem-lai` established that local `Gemma-4-26B-A4B QAT-UD-Q4_K_XL` + MTP on `llama-server b13689` sustains `61.5 tok/s` (`84.5s/ch`, `11.2 GB` VRAM at `16k` ctx) with `7.75` blind score vs `8.45` `agy` baseline. Across all `1,298` chapters of `kiem-lai`, `69.3%` exceed `6,500` CJK characters (`median=8,280`, `max=28,655`), making chunking the primary execution path, while local LLMs emit zero new glossary terms when combined with translation.
+
+#### Decision
+
+1. **Opt-in Hybrid Engine & Reversible Pause/Resume Switching:** Add `--engine <agy|hybrid>` (default `agy` preserves `v2.10`) plus `--llama-*` and `--hybrid-*` flags allowed on `--resume`. `BookOrchestrator.resume()` persists updated `run_policy` and logs `hybrid_summary["engine_switches"]`.
+2. **Loopback-Only Local Guardrail Clarification:** Keep cloud external LLM API bans in `check_external_llm.py` intact. Explicitly allow `http://127.0.0.1`, `http://localhost`, and `http://[::1]` connections via `httpx` (`trust_env=False`) exclusively for local `llama-server` when `--engine hybrid` is selected.
+3. **No-Cap Dialogue-Safe Chunking & 4-Step Escalation Ladder:** Route chapters `> 6,500` CJK through balanced semantic chunking (`N = ceil(len/4000)`, never splitting inside open dialogue quotes), `hybrid_max_local_cjk = 0` (no upper cap), deterministic glossary adherence gate, max 1 local surgical repair, lazy warm `AgyStreamSession` (`gemini-4-hydrogen-medium`) single-chunk retranslation, and full-chapter `agy` retry ladder fallback.
+4. **`jieba`-Prefiltered Pre-Window Glossary Mining:** Pre-filter unique `jieba` proper-noun POS (`nr/ns/nz/nt`) and suffix n-grams minus `glossary.yaml` and `glossary-rejected-candidates.yaml`, keeping freq `>= 2` or suffix hits with `<= 3` `±40`-char snippets. Send batches of `<= 150` candidates over `<= 10`-chapter windows to a dedicated warm `gemini-4-hydrogen-medium` mining session; existing glossary terms are immutable.
+5. **Operational Safety & Automated Version Sync:** Treat chapters as atomic (no chunk-level checkpoints); crash/timeout restarts once and `3` consecutive crashes pause (`exit_code=2`, `llama_server_repeated_crash`) without silently falling back to `agy`; during 5h quota floor, keep translating pre-mined local chapters and release VRAM before sleeping. Enforce `pyproject.toml` ↔ `__init__.py` ↔ `ARCHITECTURE.md` ↔ `shared-main-agent.md` ↔ `AGENTS.md`/`CLAUDE.md` sync in `tools/sync_harness_adapters.py --check`.
+
+#### Consequences
+
+- Zero regression to `--engine agy` standalone workflows and cloud-API guardrails.
+- Substantial `agy` quota reduction on long novels without compromising chapter atomicity or canonical glossary immutability.
+- Version drift between `pyproject.toml`, docs, and generated adapters fails CI/quality gates immediately.
 

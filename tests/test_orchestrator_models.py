@@ -171,8 +171,8 @@ def test_package_version_and_quota_validation(tmp_path: Path) -> None:
     import dich_truyen_agent
     from dich_truyen_agent.models import CrawlSettings, TranslationSettings
 
-    assert dich_truyen_agent.__version__ == "2.10.0"
-    assert CrawlSettings().user_agent == "dich-truyen-agent/2.10.0"
+    assert dich_truyen_agent.__version__ == "2.11.0"
+    assert CrawlSettings().user_agent == "dich-truyen-agent/2.11.0"
     assert TranslationSettings().glossary_snapshot_interval == 50
 
     with pytest.raises(ValueError):
