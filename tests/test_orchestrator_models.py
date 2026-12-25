@@ -277,3 +277,83 @@ def test_run_summary_retry_summary_default_and_serialization() -> None:
     roundtrip = RunSummary.model_validate_json(populated.model_dump_json())
     assert roundtrip.retry_summary["promoted_count"] == 2
     assert roundtrip.retry_summary["by_reason_bucket"] == {"cjk_residue": 1}
+
+
+def test_hybrid_config_defaults_and_backward_compat(tmp_path: Path) -> None:
+    from dich_truyen_agent.orchestrator.models import RunPolicy, RunSummary
+
+    cfg = OrchestratorConfig(workspace_root=tmp_path)
+    assert cfg.engine == "agy"
+    assert cfg.llama_url == "http://127.0.0.1:1235"
+    assert cfg.llama_n_cpu_moe == 13
+    assert cfg.llama_autostart is True
+    assert cfg.hybrid_chunk_threshold_cjk == 6500
+    assert cfg.hybrid_chunk_target_cjk == 4000
+    assert cfg.hybrid_max_local_cjk == 0
+    assert cfg.hybrid_glossary_mode == "agy"
+    assert cfg.hybrid_glossary_window_chapters == 10
+    assert cfg.hybrid_glossary_batch_candidates == 150
+
+    policy = RunPolicy.from_config(cfg)
+    assert policy.engine == "agy"
+    assert policy.hybrid_max_local_cjk == 0
+
+    # Legacy v2.10 RunPolicy dict without hybrid keys parses cleanly
+    legacy = RunPolicy.model_validate({"scope_limit": 5})
+    assert legacy.engine == "agy"
+    assert legacy.hybrid_glossary_window_chapters == 10
+
+    summary = RunSummary(
+        run_id=cfg.run_id,
+        start_at="auto",
+        stop_after="export",
+        selected_span=("auto", "export"),
+        current_phase="inspect",
+        requested_formats=["epub"],
+    )
+    assert summary.hybrid_summary == {}
+
+
+def test_resolve_hybrid_settings_precedence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "DICH_TRUYEN_ENGINE=hybrid\n"
+        "DICH_TRUYEN_LLAMA_N_CPU_MOE=15\n"
+        "DICH_TRUYEN_LLAMA_AUTOSTART=false\n"
+        "DICH_TRUYEN_HYBRID_GLOSSARY_MODE=local\n"
+        "DICH_TRUYEN_HYBRID_GLOSSARY_WINDOW_CHAPTERS=8\n"
+        "DICH_TRUYEN_HYBRID_GLOSSARY_BATCH_CANDIDATES=100\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("DICH_TRUYEN_LLAMA_N_CPU_MOE", "14")
+    resolved = OrchestratorConfig.resolve_hybrid_settings(
+        explicit_glossary_mode="off",
+        env_file=env_file,
+    )
+    assert resolved["engine"] == "hybrid"
+    assert resolved["llama_n_cpu_moe"] == 14
+    assert resolved["llama_autostart"] is False
+    assert resolved["hybrid_glossary_mode"] == "off"
+    assert resolved["hybrid_glossary_window_chapters"] == 8
+    assert resolved["hybrid_glossary_batch_candidates"] == 100
+
+
+def test_validate_loopback_url() -> None:
+    from dich_truyen_agent.orchestrator.runners.llama_server import (
+        validate_loopback_url,
+    )
+
+    assert validate_loopback_url("http://127.0.0.1:1235/") == "http://127.0.0.1:1235"
+    assert validate_loopback_url("http://localhost:1235") == "http://localhost:1235"
+    assert validate_loopback_url("http://[::1]:1235") == "http://[::1]:1235"
+    for bad in (
+        "https://127.0.0.1:1235",
+        "http://api.openai.com/v1",
+        "http://192.168.1.10:1235",
+        "http://user:pass@127.0.0.1:1235",
+        "ftp://localhost:1235",
+    ):
+        with pytest.raises(ValueError):
+            validate_loopback_url(bad)

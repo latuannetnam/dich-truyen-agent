@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 import os
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 import uuid
 
 from pydantic import BaseModel, Field, field_validator, model_validator
@@ -71,6 +71,19 @@ class OrchestratorConfig(BaseModel):
     quota_floor_weekly: float = Field(default=0.10, ge=0.0, lt=1.0)
     quota_auto_wait_5h: bool = True
     effective_model: str = "unknown"
+    engine: Literal["agy", "hybrid"] = "agy"
+    llama_url: str = "http://127.0.0.1:1235"
+    llama_bin: str | None = None
+    llama_model: str | None = None
+    llama_mtp_model: str | None = None
+    llama_n_cpu_moe: int = Field(default=13, ge=0)
+    llama_autostart: bool = True
+    hybrid_chunk_threshold_cjk: int = Field(default=6500, gt=0)
+    hybrid_chunk_target_cjk: int = Field(default=4000, gt=0)
+    hybrid_max_local_cjk: int = Field(default=0, ge=0)
+    hybrid_glossary_mode: Literal["agy", "local", "off"] = "agy"
+    hybrid_glossary_window_chapters: int = Field(default=10, gt=0)
+    hybrid_glossary_batch_candidates: int = Field(default=150, gt=0)
 
     @field_validator("run_id")
     @classmethod
@@ -264,6 +277,106 @@ class OrchestratorConfig(BaseModel):
             )
         return f5h, fwk, wait
 
+    @classmethod
+    def resolve_hybrid_settings(
+        cls,
+        *,
+        explicit_engine: str | None = None,
+        explicit_llama_url: str | None = None,
+        explicit_llama_bin: str | None = None,
+        explicit_llama_model: str | None = None,
+        explicit_llama_mtp_model: str | None = None,
+        explicit_llama_n_cpu_moe: int | None = None,
+        explicit_llama_autostart: bool | None = None,
+        explicit_chunk_threshold: int | None = None,
+        explicit_chunk_target: int | None = None,
+        explicit_max_local_cjk: int | None = None,
+        explicit_glossary_mode: str | None = None,
+        explicit_glossary_window_chapters: int | None = None,
+        explicit_glossary_batch_candidates: int | None = None,
+        env_file: Path | None = None,
+    ) -> dict[str, Any]:
+        """Resolve hybrid engine and llama-server settings (CLI -> env -> .env -> default)."""
+
+        def _parse_bool(key: str, default: bool) -> bool:
+            raw = _read_env_value(key, env_file)
+            if raw is None:
+                return default
+            return raw.strip().lower() not in {"0", "false", "no", "off"}
+
+        def _parse_int(key: str, default: int) -> int:
+            raw = _read_env_value(key, env_file)
+            return int(raw) if raw is not None else default
+
+        def _pick_str(
+            explicit: str | None, key: str, default: str | None = None
+        ) -> str | None:
+            if explicit is not None and explicit.strip():
+                return explicit.strip()
+            env_val = _read_env_value(key, env_file)
+            return env_val if env_val is not None else default
+
+        return {
+            "engine": (
+                explicit_engine.strip().lower()
+                if explicit_engine is not None and explicit_engine.strip()
+                else (_read_env_value("DICH_TRUYEN_ENGINE", env_file) or "agy").lower()
+            ),
+            "llama_url": _pick_str(
+                explicit_llama_url,
+                "DICH_TRUYEN_LLAMA_URL",
+                "http://127.0.0.1:1235",
+            ),
+            "llama_bin": _pick_str(explicit_llama_bin, "DICH_TRUYEN_LLAMA_BIN"),
+            "llama_model": _pick_str(explicit_llama_model, "DICH_TRUYEN_LLAMA_MODEL"),
+            "llama_mtp_model": _pick_str(
+                explicit_llama_mtp_model, "DICH_TRUYEN_LLAMA_MTP_MODEL"
+            ),
+            "llama_n_cpu_moe": (
+                explicit_llama_n_cpu_moe
+                if explicit_llama_n_cpu_moe is not None
+                else _parse_int("DICH_TRUYEN_LLAMA_N_CPU_MOE", 13)
+            ),
+            "llama_autostart": (
+                explicit_llama_autostart
+                if explicit_llama_autostart is not None
+                else _parse_bool("DICH_TRUYEN_LLAMA_AUTOSTART", True)
+            ),
+            "hybrid_chunk_threshold_cjk": (
+                explicit_chunk_threshold
+                if explicit_chunk_threshold is not None
+                else _parse_int("DICH_TRUYEN_HYBRID_CHUNK_THRESHOLD", 6500)
+            ),
+            "hybrid_chunk_target_cjk": (
+                explicit_chunk_target
+                if explicit_chunk_target is not None
+                else _parse_int("DICH_TRUYEN_HYBRID_CHUNK_TARGET", 4000)
+            ),
+            "hybrid_max_local_cjk": (
+                explicit_max_local_cjk
+                if explicit_max_local_cjk is not None
+                else _parse_int("DICH_TRUYEN_HYBRID_MAX_LOCAL_CJK", 0)
+            ),
+            "hybrid_glossary_mode": (
+                explicit_glossary_mode.strip().lower()
+                if explicit_glossary_mode is not None and explicit_glossary_mode.strip()
+                else (
+                    _read_env_value("DICH_TRUYEN_HYBRID_GLOSSARY_MODE", env_file)
+                    or "agy"
+                ).lower()
+            ),
+            "hybrid_glossary_window_chapters": (
+                explicit_glossary_window_chapters
+                if explicit_glossary_window_chapters is not None
+                else _parse_int("DICH_TRUYEN_HYBRID_GLOSSARY_WINDOW_CHAPTERS", 10)
+            ),
+            "hybrid_glossary_batch_candidates": (
+                explicit_glossary_batch_candidates
+                if explicit_glossary_batch_candidates is not None
+                else _parse_int("DICH_TRUYEN_HYBRID_GLOSSARY_BATCH_CANDIDATES", 150)
+            ),
+        }
+
 
 class RunPolicy(BaseModel):
     """Execution policy pinned for a run and preserved across pause/resume."""
@@ -289,6 +402,19 @@ class RunPolicy(BaseModel):
     quota_floor_weekly: float = 0.10
     quota_auto_wait_5h: bool = True
     allow_harness_permission_bypass: bool = False
+    engine: Literal["agy", "hybrid"] = "agy"
+    llama_url: str = "http://127.0.0.1:1235"
+    llama_bin: str | None = None
+    llama_model: str | None = None
+    llama_mtp_model: str | None = None
+    llama_n_cpu_moe: int = 13
+    llama_autostart: bool = True
+    hybrid_chunk_threshold_cjk: int = 6500
+    hybrid_chunk_target_cjk: int = 4000
+    hybrid_max_local_cjk: int = 0
+    hybrid_glossary_mode: Literal["agy", "local", "off"] = "agy"
+    hybrid_glossary_window_chapters: int = 10
+    hybrid_glossary_batch_candidates: int = 150
 
     @classmethod
     def from_config(cls, config: OrchestratorConfig) -> RunPolicy:
@@ -314,6 +440,19 @@ class RunPolicy(BaseModel):
             quota_floor_weekly=config.quota_floor_weekly,
             quota_auto_wait_5h=config.quota_auto_wait_5h,
             allow_harness_permission_bypass=config.allow_harness_permission_bypass,
+            engine=config.engine,
+            llama_url=config.llama_url,
+            llama_bin=config.llama_bin,
+            llama_model=config.llama_model,
+            llama_mtp_model=config.llama_mtp_model,
+            llama_n_cpu_moe=config.llama_n_cpu_moe,
+            llama_autostart=config.llama_autostart,
+            hybrid_chunk_threshold_cjk=config.hybrid_chunk_threshold_cjk,
+            hybrid_chunk_target_cjk=config.hybrid_chunk_target_cjk,
+            hybrid_max_local_cjk=config.hybrid_max_local_cjk,
+            hybrid_glossary_mode=config.hybrid_glossary_mode,
+            hybrid_glossary_window_chapters=config.hybrid_glossary_window_chapters,
+            hybrid_glossary_batch_candidates=config.hybrid_glossary_batch_candidates,
         )
 
 
@@ -350,6 +489,7 @@ class RunSummary(BaseModel):
     quota_snapshots: list[dict[str, Any]] = Field(default_factory=list)
     quota_wait_events: list[dict[str, Any]] = Field(default_factory=list)
     retry_summary: dict[str, Any] = Field(default_factory=dict)
+    hybrid_summary: dict[str, Any] = Field(default_factory=dict)
 
 
 class RunOutcome(BaseModel):
