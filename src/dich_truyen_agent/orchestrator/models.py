@@ -76,7 +76,9 @@ class OrchestratorConfig(BaseModel):
     llama_bin: str | None = None
     llama_model: str | None = None
     llama_mtp_model: str | None = None
+    llama_mtp_disabled: bool = False
     llama_lora: str | None = None
+    llama_lora_disabled: bool = False
     llama_n_cpu_moe: int | None = Field(default=None, ge=0)
     llama_autostart: bool = True
     hybrid_chunk_threshold_cjk: int = Field(default=6500, gt=0)
@@ -318,17 +320,26 @@ class OrchestratorConfig(BaseModel):
             env_val = _read_env_value(key, env_file)
             return env_val if env_val is not None else default
 
-        def _pick_optional_path(explicit: str | None, key: str) -> str | None:
+        def _pick_optional_path_and_disabled(
+            explicit: str | None, key: str
+        ) -> tuple[str | None, bool]:
             raw = (
                 explicit.strip()
                 if explicit is not None and explicit.strip()
                 else _read_env_value(key, env_file)
             )
             if raw is None:
-                return None
+                return None, False
             if raw.lower() in {"none", "off", "false", "0"}:
-                return None
-            return raw
+                return None, True
+            return raw, False
+
+        mtp_model, mtp_disabled = _pick_optional_path_and_disabled(
+            explicit_llama_mtp_model, "DICH_TRUYEN_LLAMA_MTP_MODEL"
+        )
+        lora_path, lora_disabled = _pick_optional_path_and_disabled(
+            explicit_llama_lora, "DICH_TRUYEN_LLAMA_LORA"
+        )
 
         return {
             "engine": (
@@ -343,12 +354,10 @@ class OrchestratorConfig(BaseModel):
             ),
             "llama_bin": _pick_str(explicit_llama_bin, "DICH_TRUYEN_LLAMA_BIN"),
             "llama_model": _pick_str(explicit_llama_model, "DICH_TRUYEN_LLAMA_MODEL"),
-            "llama_mtp_model": _pick_optional_path(
-                explicit_llama_mtp_model, "DICH_TRUYEN_LLAMA_MTP_MODEL"
-            ),
-            "llama_lora": _pick_optional_path(
-                explicit_llama_lora, "DICH_TRUYEN_LLAMA_LORA"
-            ),
+            "llama_mtp_model": mtp_model,
+            "llama_mtp_disabled": mtp_disabled,
+            "llama_lora": lora_path,
+            "llama_lora_disabled": lora_disabled,
             "llama_n_cpu_moe": (
                 explicit_llama_n_cpu_moe
                 if explicit_llama_n_cpu_moe is not None
@@ -433,7 +442,9 @@ class RunPolicy(BaseModel):
     llama_bin: str | None = None
     llama_model: str | None = None
     llama_mtp_model: str | None = None
+    llama_mtp_disabled: bool = False
     llama_lora: str | None = None
+    llama_lora_disabled: bool = False
     llama_n_cpu_moe: int | None = None
     llama_autostart: bool = True
     hybrid_chunk_threshold_cjk: int = 6500
@@ -472,7 +483,9 @@ class RunPolicy(BaseModel):
             llama_bin=config.llama_bin,
             llama_model=config.llama_model,
             llama_mtp_model=config.llama_mtp_model,
+            llama_mtp_disabled=config.llama_mtp_disabled,
             llama_lora=config.llama_lora,
+            llama_lora_disabled=config.llama_lora_disabled,
             llama_n_cpu_moe=config.llama_n_cpu_moe,
             llama_autostart=config.llama_autostart,
             hybrid_chunk_threshold_cjk=config.hybrid_chunk_threshold_cjk,

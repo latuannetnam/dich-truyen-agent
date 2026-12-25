@@ -31,11 +31,11 @@ Chạy trên workspace clone độc lập `.tmp/v2112-ch1081` (snapshot glossary
 | Chỉ số | `v2.11.1` (`Ch.1075–1084` / `Ch.1081`) | `v2.11.2` (`Ch.1081`) | Đánh giá |
 | --- | --- | --- | --- |
 | `cjk_logit_bias_tokens` | `20,572` | **`28,815`** | Đạt |
-| `prompt_tokens` / chunk | `12,238 – 13,167` (bị clamp `max_tokens=2048`) | **`10,872 / 10,685 / 10,627`** | Đạt (còn `5.5k–5.7k` dư địa, `0` chunk clamp `2048`) |
-| `local_prompt_cache_hit_ratio` (tổng) | `4.25%` (`Ch.1075–1084`) | **`34.52%`** (`13,504 / 39,124`) | Tăng `8.1×` (riêng 2 chunk tiếp nối đạt **`63.18%`** & **`63.53%`**) |
+| `prompt_tokens` / chunk | `12,238 – 13,167` (bị clamp `max_tokens=2048`) | **`10,872 / 10,685 / 10,627`** | Đạt (còn `5.5k–5.7k` dư địa, `~5.0k–5.2k` ngân sách output khả dụng sau `-512` safety reserve, `0` chunk clamp `2048`) |
+| `local_prompt_cache_hit_ratio` (tổng) | `4.25%` (`Ch.1075–1084`) | **`34.52%`** (`13,504 / 39,124`)* | Tăng `8.1×` (riêng 2 chunk tiếp nối đạt **`63.18%`** & **`63.53%`**) |
 | `local_chunks` (`total / repaired / escalated`) | `Ch.1081` rơi vào `chapter_escalated` | **`3 / 2 / 0`** | Đạt (`2/2` surgical repair thành công) |
 | `chapter_escalated` / `chunk_escalated` | `1 / 10` (`Ch.1081`) | **`0 / 0`** | Đạt |
-| `local_avg_decode_tok_per_s` | `92.12` (overall `Ch.1075–1084`) | **`99.98 tok/s`** | Đạt |
+| `local_avg_decode_tok_per_s` | `92.12` (overall `Ch.1075–1084`) | **`99.98 tok/s`** | Trung bình không trọng số cả 5 request (gồm 2 lượt repair ngắn `157.43` & `116.17 tok/s`); riêng 3 chunk dịch đạt **`75.44 tok/s`** (`(65.70 + 79.03 + 81.58) / 3`) |
 | `local_avg_wall_seconds` | — | `39.91 s` | — |
 | `tr_cjk` / `tr_foreign_ea` | `1` Hangul (`숙` ở `Ch.1075–1084`) | **`0 / 0`** | Đạt |
 | Tỷ lệ ký tự dịch / CJK (`tr_words`) | — | **`4.30`** (`45,116` ký tự / `10,004` từ) | Khỏe |
@@ -53,7 +53,7 @@ Chạy trên workspace clone độc lập `.tmp/v2112-ch1081` (snapshot glossary
 
 > **Ghi nhận thực tế:**
 > - `prompt_tokens` giảm còn `10,627–10,872` thay vì `~6.5k–8.5k` do bản thân mỗi chunk dài của `Ch.1081` + glossary compact (`13,814` ký tự) + system prompt vẫn chiếm ~`10.6k` tokens, nhưng **đã thoát hoàn toàn ngưỡng clamp `2048`**.
-> - `local_prompt_cache_hit_ratio` tổng là `34.52%` (sát mốc `35%`) vì `2` lượt surgical repair (`3,513` + `3,425` prompt tokens) không dùng lại KV prefix; tính riêng 2 chunk tiếp nối đạt **`63.35%`** (`6,751` token prefix cố định vẫn được giữ nguyên qua lượt repair).
+> - `local_prompt_cache_hit_ratio` tổng là `34.52%` (sát mốc `35%`) vì `2` lượt surgical repair (`3,513` + `3,425` prompt tokens) không dùng lại KV prefix; tính riêng 2 chunk tiếp nối đạt **`63.35%`** (`6,751` token prefix cố định vẫn được giữ nguyên qua lượt repair). *Lưu ý đối chiếu: `run_summary.json` ghi nhận `13,504 / 39,124` (`34.52%`), trong khi tổng các dòng per-task trong `llama_server.log` là `13,502 / 39,122` (`34.51%`, lệch đúng `+2` token ở cả tử và mẫu).*
 > - Hai dòng phân cảnh `————` đứng sát nhau trong raw (`['————', '————']`) không còn xuất hiện trong bản dịch (`[]`). Đáng theo dõi thêm ở `hybrid_quality.py` / chunker khi có cặp divider liên tiếp.
 
 ---
@@ -80,7 +80,7 @@ Chạy tuần tự 8 cấu hình trên 3 prompt thật (`ch5`, `ch84_c0`, `ch84_
 > 1. **2D Dense LoRA (`C1..C3a`) không có chi phí decode đáng kể:** ngay cả ở `r=64` (`141.8 MB`), tốc độ decode đạt `86.80–87.22 tok/s` (ngang `C0` `86.95 tok/s`). `C1`/`C2a` nhỉnh hơn `C0` (`~91.4` vs `86.95 tok/s`) nhiều khả năng do warm page cache / dao động xung GPU, không kết luận LoRA làm tăng tốc.
 > 2. **Prefill giảm khi gắn 2D LoRA + MTP ON:** từ `2,964.5 tok/s` (`C0`) xuống `1,940–1,951 tok/s` (`r=16`, `-34%`) và `1,459–1,466 tok/s` (`r=32/64`, `-51%`). Trên prompt ~`6,000` token (mới ~`3,000–4,500` token nhờ KV cache), độ trễ thêm chỉ khoảng `~1–1.5s/chunk`.
 > 3. **MTP OFF (`C3b`) là phương án dự phòng rất mạnh:** giải phóng `+375 MiB` VRAM cho MoE cache (`4,616 → 4,991 MiB`), giữ `84.54 tok/s` decode (`-2.26 tok/s` so với `C3a`), và tăng prefill lên `2,573.5 tok/s` (`+75.9%` so với `C3a`). Nếu Phase 3 fine-tune thật làm giảm draft acceptance của MTP, chuyển `--llama-mtp-model none` vẫn chạy rất nhanh.
-> 4. **3D MoE Experts (`C4`) không phù hợp chạy runtime `--lora`:** tuy nạp thành công (`453.8 MB`, `265` tensor) và không crash dưới `--moe-cache-fit`, nhưng tốc độ decode sụt **`3.14×`** (`86.95 → 27.68 tok/s`, wall time tăng từ `38–46s` lên `118–136s`/chunk). Không đưa 3D Experts vào ứng viên runtime LoRA của Phase 3.
+> 4. **3D MoE Experts (`C4`) không phù hợp chạy runtime `--lora`:** tuy nạp thành công (`453.8 MB`, `60` target expert tensors / `120` LoRA A+B tensors, experts-only) và không crash dưới `--moe-cache-fit`, nhưng tốc độ decode sụt **`3.14×`** (`86.95 → 27.68 tok/s`, wall time tăng từ `38–46s` lên `118–136s`/chunk). Không đưa 3D Experts vào ứng viên runtime LoRA của Phase 3.
 > 5. **KV prefix cache (`ch84_c1_cached_tokens`) ổn định tuyệt đối:** cả `8/8` cấu hình đều hit chính xác `3,391` tokens.
 > 6. **Lưu ý giới hạn:** `C3a`/`C3b` dùng nhiễu Gaussian tổng hợp (`--perturb-scale 0.005`), chỉ chứng minh đường chạy runtime ổn định và không suy biến output (`3,076–3,767` completion tokens/run); tỷ lệ chấp nhận MTP thực tế vẫn cần đo lại trên adapter Phase 3 đã fine-tune thật.
 

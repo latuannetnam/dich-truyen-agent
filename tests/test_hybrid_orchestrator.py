@@ -1537,6 +1537,7 @@ def test_cli_start_resolves_hybrid_flags_and_all_resume_overrides(
         "llama_bin": "/r/bin",
         "llama_model": "/r/model.gguf",
         "llama_mtp_model": "/r/mtp.gguf",
+        "llama_mtp_disabled": False,
         "llama_n_cpu_moe": 14,
         "llama_autostart": False,
         "hybrid_chunk_threshold_cjk": 6000,
@@ -2689,4 +2690,156 @@ def test_cli_llama_lora_and_mtp_none_forwarding(
     assert out.exit_code == 0
     assert captured["engine_override"] == "hybrid"
     assert captured["hybrid_overrides"]["llama_mtp_model"] is None
+    assert captured["hybrid_overrides"]["llama_mtp_disabled"] is True
     assert captured["hybrid_overrides"]["llama_lora"] == "/tmp/tien_hiep.lora.gguf"
+    assert captured["hybrid_overrides"]["llama_lora_disabled"] is False
+
+
+def test_resume_persists_disabled_mtp_and_lora_flags(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sqlite3
+
+    from dich_truyen_agent.orchestrator.models import RunOutcome, RunPolicy
+    from dich_truyen_agent.orchestrator.orchestrator import BookOrchestrator
+
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / "pyproject.toml").write_text("[project]\nname='t'\n", encoding="utf-8")
+    (proj / ".env").write_text(
+        "\n".join(
+            [
+                "DICH_TRUYEN_LLAMA_BIN=/ssd/llama-server",
+                "DICH_TRUYEN_LLAMA_MODEL=/ssd/model.gguf",
+                "DICH_TRUYEN_LLAMA_MTP_MODEL=/ssd/mtp.gguf",
+                "DICH_TRUYEN_LLAMA_LORA=/ssd/lora.gguf",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("DICH_TRUYEN_LLAMA_MTP_MODEL", "/env/mtp.gguf")
+    monkeypatch.setenv("DICH_TRUYEN_LLAMA_LORA", "/env/lora.gguf")
+
+    ws = _setup_workspace(proj, {1: "陈平安" + "走" * 250})
+    orch = BookOrchestrator()
+    run_id = "33333333-3333-3333-3333-333333333333"
+    run_dir = ws / "reports" / "runs" / run_id
+    run_dir.mkdir(parents=True, exist_ok=True)
+    orch._save_manifest(
+        ws,
+        {
+            "current_run_id": run_id,
+            "status": "paused",
+            "start_at": "translate",
+            "stop_after": "translate",
+            "selected_span": ["translate", "translate"],
+        },
+    )
+    # 1. Initial run disabled both MTP and LoRA (e.g. via --llama-mtp-model none / --llama-lora none)
+    initial_cfg = OrchestratorConfig(
+        run_id=run_id,
+        workspace_root=ws,
+        engine="hybrid",
+        llama_bin="/ssd/llama-server",
+        llama_model="/ssd/model.gguf",
+        llama_mtp_model=None,
+        llama_mtp_disabled=True,
+        llama_lora=None,
+        llama_lora_disabled=True,
+    )
+    summary = RunSummary(
+        run_id=run_id,
+        status="paused",
+        start_at="translate",
+        stop_after="translate",
+        selected_span=("translate", "translate"),
+        current_phase="translate",
+        requested_formats=["epub"],
+        run_policy=RunPolicy.from_config(initial_cfg).model_dump(),
+    )
+    (run_dir / "run_summary.json").write_text(
+        summary.model_dump_json(indent=2), encoding="utf-8"
+    )
+    sqlite3.connect(str(run_dir / "checkpoint.sqlite")).close()
+
+    captured_cfg: dict[str, Any] = {}
+
+    def _fake_graph_runner(**kw: Any) -> Any:
+        captured_cfg["config"] = kw["config"]
+        tracer = kw["tracer"]
+
+        def _run(resume_decision: Any = None) -> RunOutcome:
+            assert tracer is not None
+            tracer.write_summary()
+            return RunOutcome(
+                status="paused",
+                run_id=run_id,
+                selected_span=("translate", "translate"),
+                current_phase="translate",
+                exit_code=2,
+            )
+
+        return type(
+            "GR",
+            (),
+            {
+                "graph": type(
+                    "G",
+                    (),
+                    {"get_state": lambda self, cfg: type("S", (), {"tasks": []})()},
+                )(),
+                "run": _run,
+            },
+        )()
+
+    monkeypatch.setattr(
+        "dich_truyen_agent.orchestrator.orchestrator.GraphRunner",
+        _fake_graph_runner,
+    )
+
+    # Plain resume must keep both disabled and NOT reload from .env/OS env
+    orch.resume(ws)
+    assert captured_cfg["config"].llama_mtp_model is None
+    assert captured_cfg["config"].llama_mtp_disabled is True
+    assert captured_cfg["config"].llama_lora is None
+    assert captured_cfg["config"].llama_lora_disabled is True
+
+    # 2. Explicit paths on resume clear *_disabled and activate those paths
+    orch.resume(
+        ws,
+        hybrid_overrides={
+            "llama_mtp_model": "/new/mtp.gguf",
+            "llama_lora": "/new/lora.gguf",
+        },
+    )
+    assert captured_cfg["config"].llama_mtp_model == "/new/mtp.gguf"
+    assert captured_cfg["config"].llama_mtp_disabled is False
+    assert captured_cfg["config"].llama_lora == "/new/lora.gguf"
+    assert captured_cfg["config"].llama_lora_disabled is False
+    saved = json.loads((run_dir / "run_summary.json").read_text(encoding="utf-8"))
+    assert saved["run_policy"]["llama_mtp_disabled"] is False
+    assert saved["run_policy"]["llama_lora_disabled"] is False
+
+    # 3. Disabling via --resume persists *_disabled=True across a SECOND plain resume
+    orch.resume(
+        ws,
+        hybrid_overrides={
+            "llama_mtp_model": None,
+            "llama_lora": "none",
+        },
+    )
+    assert captured_cfg["config"].llama_mtp_model is None
+    assert captured_cfg["config"].llama_mtp_disabled is True
+    assert captured_cfg["config"].llama_lora is None
+    assert captured_cfg["config"].llama_lora_disabled is True
+    saved = json.loads((run_dir / "run_summary.json").read_text(encoding="utf-8"))
+    assert saved["run_policy"]["llama_mtp_disabled"] is True
+    assert saved["run_policy"]["llama_lora_disabled"] is True
+
+    # Second plain resume must STILL keep both None despite env/.env being set
+    orch.resume(ws)
+    assert captured_cfg["config"].llama_mtp_model is None
+    assert captured_cfg["config"].llama_mtp_disabled is True
+    assert captured_cfg["config"].llama_lora is None
+    assert captured_cfg["config"].llama_lora_disabled is True

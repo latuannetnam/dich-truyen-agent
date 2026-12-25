@@ -801,14 +801,20 @@ def run_orchestrate(args: argparse.Namespace) -> Any:
         hybrid_overrides["llama_model"] = args.llama_model
     if getattr(args, "llama_mtp_model", None) is not None:
         raw_mtp = str(args.llama_mtp_model).strip()
-        hybrid_overrides["llama_mtp_model"] = (
-            None if raw_mtp.lower() in {"none", "off", "false", "0"} else raw_mtp
-        )
+        if raw_mtp.lower() in {"none", "off", "false", "0"}:
+            hybrid_overrides["llama_mtp_model"] = None
+            hybrid_overrides["llama_mtp_disabled"] = True
+        else:
+            hybrid_overrides["llama_mtp_model"] = raw_mtp
+            hybrid_overrides["llama_mtp_disabled"] = False
     if getattr(args, "llama_lora", None) is not None:
         raw_lora = str(args.llama_lora).strip()
-        hybrid_overrides["llama_lora"] = (
-            None if raw_lora.lower() in {"none", "off", "false", "0"} else raw_lora
-        )
+        if raw_lora.lower() in {"none", "off", "false", "0"}:
+            hybrid_overrides["llama_lora"] = None
+            hybrid_overrides["llama_lora_disabled"] = True
+        else:
+            hybrid_overrides["llama_lora"] = raw_lora
+            hybrid_overrides["llama_lora_disabled"] = False
     if getattr(args, "llama_n_cpu_moe", None) is not None:
         hybrid_overrides["llama_n_cpu_moe"] = args.llama_n_cpu_moe
     if getattr(args, "llama_no_autostart", False):

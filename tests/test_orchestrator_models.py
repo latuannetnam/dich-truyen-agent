@@ -374,7 +374,9 @@ def test_resolve_hybrid_settings_lora_and_mtp_none(tmp_path: Path) -> None:
     )
     default_resolved = OrchestratorConfig.resolve_hybrid_settings(env_file=env_file)
     assert default_resolved["llama_mtp_model"] == "/env/mtp.gguf"
+    assert default_resolved["llama_mtp_disabled"] is False
     assert default_resolved["llama_lora"] == "/env/adapter.gguf"
+    assert default_resolved["llama_lora_disabled"] is False
 
     disabled = OrchestratorConfig.resolve_hybrid_settings(
         explicit_llama_mtp_model="none",
@@ -382,7 +384,11 @@ def test_resolve_hybrid_settings_lora_and_mtp_none(tmp_path: Path) -> None:
         env_file=env_file,
     )
     assert disabled["llama_mtp_model"] is None
+    assert disabled["llama_mtp_disabled"] is True
     assert disabled["llama_lora"] is None
+    assert disabled["llama_lora_disabled"] is True
 
     legacy = RunPolicy.model_validate({"engine": "hybrid"})
     assert legacy.llama_lora is None
+    assert legacy.llama_mtp_disabled is False
+    assert legacy.llama_lora_disabled is False

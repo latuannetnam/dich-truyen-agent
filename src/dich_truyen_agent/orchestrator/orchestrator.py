@@ -792,7 +792,9 @@ class BookOrchestrator:
                 "llama_bin",
                 "llama_model",
                 "llama_mtp_model",
+                "llama_mtp_disabled",
                 "llama_lora",
+                "llama_lora_disabled",
                 "llama_n_cpu_moe",
                 "llama_autostart",
                 "hybrid_chunk_threshold_cjk",
@@ -811,13 +813,35 @@ class BookOrchestrator:
                 config_kwargs["engine"] = engine_override
                 applied_overrides["engine"] = engine_override
             if hybrid_overrides:
-                config_kwargs.update(hybrid_overrides)
-                applied_overrides.update(hybrid_overrides)
+                normalized_overrides = dict(hybrid_overrides)
+                for path_key, disabled_key in (
+                    ("llama_mtp_model", "llama_mtp_disabled"),
+                    ("llama_lora", "llama_lora_disabled"),
+                ):
+                    if path_key in normalized_overrides:
+                        val = normalized_overrides[path_key]
+                        if val is None or (
+                            isinstance(val, str)
+                            and val.strip().lower() in {"none", "off", "false", "0"}
+                        ):
+                            normalized_overrides[path_key] = None
+                            normalized_overrides.setdefault(disabled_key, True)
+                        else:
+                            normalized_overrides[path_key] = (
+                                val.strip() if isinstance(val, str) else val
+                            )
+                            normalized_overrides.setdefault(disabled_key, False)
+                config_kwargs.update(normalized_overrides)
+                applied_overrides.update(normalized_overrides)
 
             if config_kwargs.get("engine") == "hybrid" and (
                 prev_engine != "hybrid"
                 or any(
                     not config_kwargs.get(k)
+                    and not (
+                        k == "llama_mtp_model"
+                        and config_kwargs.get("llama_mtp_disabled")
+                    )
                     for k in ("llama_bin", "llama_model", "llama_mtp_model")
                 )
             ):
@@ -861,9 +885,15 @@ class BookOrchestrator:
                                 "llama_n_cpu_moe"
                             ]
                     elif k in ("llama_mtp_model", "llama_lora"):
+                        disabled_key = (
+                            "llama_mtp_disabled"
+                            if k == "llama_mtp_model"
+                            else "llama_lora_disabled"
+                        )
                         explicit = bool(hybrid_overrides and k in hybrid_overrides)
                         if (
                             not explicit
+                            and not config_kwargs.get(disabled_key)
                             and not config_kwargs.get(k)
                             and env_hybrid.get(k)
                         ):
