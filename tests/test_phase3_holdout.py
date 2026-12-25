@@ -1,5 +1,10 @@
 from __future__ import annotations
 
+import json
+import os
+import subprocess
+import sys
+
 import pytest
 
 from tools.phase3_sft.holdout import (
@@ -103,27 +108,41 @@ def test_split_train_val_by_chapter_keeps_chunks_together() -> None:
 
 
 def test_split_train_val_by_chapter_deterministic_on_tied_tasks() -> None:
-    records = []
-    for ch in range(100, 120):
-        records.append(
-            {
-                "id": f"kiem-lai:ch{ch:04d}:c0",
-                "task": "translate_chunk0",
-                "book": "kiem-lai",
-                "chapter_id": ch,
-                "chunk_idx": 0,
-            }
+    script = """
+import json
+from tools.phase3_sft.holdout import split_train_val_by_chapter
+
+records = []
+for ch in range(100, 120):
+    if ch % 3 == 0:
+        tasks = ["translate_chunk0", "translate_cont"]
+    elif ch % 3 == 1:
+        tasks = ["translate_chunk0"]
+    else:
+        tasks = ["translate_cont"]
+    for idx, task in enumerate(tasks):
+        records.append({
+            "id": f"kiem-lai:ch{ch:04d}:c{idx}",
+            "task": task,
+            "book": "kiem-lai",
+            "chapter_id": ch,
+            "chunk_idx": idx,
+        })
+
+train, val = split_train_val_by_chapter(records, val_target=8, seed=20261225)
+print(json.dumps({"train": [r["id"] for r in train], "val": [r["id"] for r in val]}))
+"""
+    results = []
+    for hash_seed in ("1", "42"):
+        env = dict(os.environ, PYTHONHASHSEED=hash_seed)
+        proc = subprocess.run(
+            [sys.executable, "-c", script],
+            capture_output=True,
+            text=True,
+            check=True,
+            env=env,
         )
-        records.append(
-            {
-                "id": f"kiem-lai:ch{ch:04d}:c1",
-                "task": "translate_cont",
-                "book": "kiem-lai",
-                "chapter_id": ch,
-                "chunk_idx": 1,
-            }
-        )
-    train1, val1 = split_train_val_by_chapter(records, val_target=8, seed=20261225)
-    train2, val2 = split_train_val_by_chapter(records, val_target=8, seed=20261225)
-    assert [r["id"] for r in train1] == [r["id"] for r in train2]
-    assert [r["id"] for r in val1] == [r["id"] for r in val2]
+        results.append(json.loads(proc.stdout))
+    assert results[0]["train"] == results[1]["train"]
+    assert results[0]["val"] == results[1]["val"]
+    assert results[0]["val"]
