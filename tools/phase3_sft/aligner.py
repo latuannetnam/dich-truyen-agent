@@ -243,6 +243,7 @@ def filter_aligned_chunk(
         chunk.vi_text,
         glossary_ctx,
         is_continuation=chunk.is_continuation,
+        chapter_id=chunk.chapter_id,
     )
     if not ver.header_ok:
         return False, "bad_header"

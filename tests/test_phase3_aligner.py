@@ -215,3 +215,43 @@ def test_filter_aligned_chunk_happy_path_and_remaining_gates() -> None:
         False,
         "too_many_missing_terms",
     )
+
+
+def test_filter_aligned_chunk_validates_chunk0_header() -> None:
+    raw = "星" * 1000
+    body = "Lời văn mượt. " * 260
+    mu = len(body.strip()) / 1000
+    ctx = GlossaryContext(chapter_id=100, terms={})
+
+    chunk_ok = AlignedChunk(
+        chapter_id=100,
+        chunk_idx=0,
+        is_continuation=False,
+        raw_text=raw,
+        vi_text=f"# Chương 100: Khởi đầu\n\n{body}",
+        prev_tail_text="",
+        mu_chapter=mu,
+    )
+    assert filter_aligned_chunk(chunk_ok, ctx) == (True, "ok")
+
+    chunk_wrong_num = AlignedChunk(
+        chapter_id=100,
+        chunk_idx=0,
+        is_continuation=False,
+        raw_text=raw,
+        vi_text=f"# Chương 99: Sai số\n\n{body}",
+        prev_tail_text="",
+        mu_chapter=mu,
+    )
+    assert filter_aligned_chunk(chunk_wrong_num, ctx) == (False, "bad_header")
+
+    chunk_missing = AlignedChunk(
+        chapter_id=100,
+        chunk_idx=0,
+        is_continuation=False,
+        raw_text=raw,
+        vi_text=body,
+        prev_tail_text="",
+        mu_chapter=mu,
+    )
+    assert filter_aligned_chunk(chunk_missing, ctx) == (False, "bad_header")
