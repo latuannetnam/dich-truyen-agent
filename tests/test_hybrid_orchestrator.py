@@ -33,6 +33,7 @@ from dich_truyen_agent.orchestrator.models import OrchestratorConfig, RunSummary
 from dich_truyen_agent.orchestrator.quota import QuotaDecision
 from dich_truyen_agent.orchestrator.runners.llama_server import (
     LlamaServerCrashError,
+    LlamaServerUnavailableError,
     LocalCompletionResult,
 )
 from dich_truyen_agent.orchestrator.tracer import ActivityTracer
@@ -267,6 +268,7 @@ def test_circuit_breaker_pauses_after_3_consecutive_crashes(tmp_path: Path) -> N
     assert mgr.started == 1
     assert mgr.restarted >= 1
     assert mgr.stopped >= 1
+    assert journal.get_attempts(cfg.run_id, "chapter_1") == 0
     assert journal.get_attempts(cfg.run_id, 1) == 0
     assert tracer.summary.hybrid_summary["engine"] == "hybrid"
 
@@ -301,7 +303,8 @@ def test_local_single_shot_and_surgical_repair_promotes_without_agy(
     hs = tracer.summary.hybrid_summary
     assert hs["local_chapters_promoted"]["single_shot"] == 1
     assert hs["local_surgical_repairs"]["succeeded"] == 1
-    assert journal.get_attempts(cfg.run_id, 1) == 1
+    assert journal.get_attempts(cfg.run_id, "chapter_1") == 1
+    assert journal.get_attempts(cfg.run_id, 1) == 0
     assert (ws / "reports" / "runs" / cfg.run_id / "hybrid-chapters.jsonl").is_file()
 
 
@@ -877,3 +880,230 @@ def test_graph_translate_node_dispatches_hybrid_engine(
     )
     assert called["engine"] == "hybrid"
     assert result["status"] == "completed"
+
+
+def test_escalate_chunk_unlinks_stale_out_txt_and_resets_session(
+    tmp_path: Path,
+) -> None:
+    ws = _setup_workspace(tmp_path, {1: "陈平安" + "走" * 250})
+    cfg = OrchestratorConfig(
+        workspace_root=ws,
+        engine="hybrid",
+        seed_chapters=0,
+        hybrid_glossary_mode="off",
+        stop_after="translate",
+    )
+    run_dir = ws / "reports" / "runs" / cfg.run_id
+    out_txt = run_dir / "staging" / "chuong-0001-chunk-00-staged.txt"
+    out_txt.parent.mkdir(parents=True, exist_ok=True)
+    out_txt.write_text("STALE OLD CHUNK", encoding="utf-8")
+
+    closed = {"n": 0}
+    seen_exists_before_write: list[bool] = []
+
+    class _FakeFailingEscSession:
+        def send_turn(self, prompt: str, timeout_seconds: float = 600.0) -> Any:
+            seen_exists_before_write.append(out_txt.is_file())
+            # Simulate a failed turn that leaves out_txt untouched
+            now = datetime.now(UTC)
+            return type(
+                "Res",
+                (),
+                {
+                    "exit_code": 1,
+                    "timed_out": False,
+                    "cancelled": False,
+                    "started_at": now,
+                    "ended_at": now,
+                    "failure_detail": "turn failed",
+                    "data": {"status": "ERROR"},
+                },
+            )()
+
+        def close(self) -> None:
+            closed["n"] += 1
+
+    class _FakeEmptyEscSession:
+        def send_turn(self, prompt: str, timeout_seconds: float = 600.0) -> Any:
+            out_txt.write_text("   \n  ", encoding="utf-8")
+            return _make_turn_result()
+
+        def close(self) -> None:
+            closed["n"] += 1
+
+    sessions = [_FakeFailingEscSession(), _FakeEmptyEscSession()]
+
+    class _FakeAgy:
+        def open_translation_session(self, **kw: Any) -> Any:
+            return sessions.pop(0)
+
+    pipe, _, _ = _make_pipeline(
+        ws,
+        cfg,
+        _FakeManager(),
+        _FakeLocalRunner(
+            lambda **kw: LocalCompletionResult(content="", wall_seconds=0.1)
+        ),
+        agy_runner=_FakeAgy(),
+    )
+    text, stop = pipe._escalate_chunk_to_agy(
+        chapter_id=1,
+        chunk_idx=0,
+        raw_chunk="陈平安",
+        glossary_yaml="",
+        prev_tail_text="",
+        is_continuation=False,
+    )
+    assert (text, stop) == (None, None)
+    assert seen_exists_before_write == [False]
+    assert not out_txt.is_file()
+    assert closed["n"] == 1
+    assert pipe._esc_session is None
+
+    # Empty/whitespace output is also rejected and resets the session
+    text2, stop2 = pipe._escalate_chunk_to_agy(
+        chapter_id=1,
+        chunk_idx=0,
+        raw_chunk="陈平安",
+        glossary_yaml="",
+        prev_tail_text="",
+        is_continuation=False,
+    )
+    assert (text2, stop2) == (None, None)
+    assert not out_txt.is_file()
+    assert closed["n"] == 2
+    assert pipe._esc_session is None
+
+
+def test_translate_full_chapter_via_agy_unlinks_stale_staging_and_checks_timeout(
+    tmp_path: Path,
+) -> None:
+    ws = _setup_workspace(tmp_path, {1: "陈平安" + "走" * 250})
+    cfg = OrchestratorConfig(
+        workspace_root=ws,
+        engine="hybrid",
+        seed_chapters=1,
+        max_chapter_attempts=1,
+        hybrid_glossary_mode="off",
+        stop_after="translate",
+    )
+    run_staging = ws / "reports" / "runs" / cfg.run_id / "staging"
+    run_staging.mkdir(parents=True, exist_ok=True)
+    stale_txt = run_staging / "chuong-0001-attempt-01-staged.txt"
+    stale_yaml = run_staging / "chuong-0001-attempt-01-proposals.yaml"
+    stale_txt.write_text("# Chương 1: Cũ\n\nNội dung cũ.", encoding="utf-8")
+    stale_yaml.write_text("old: {translation: cũ}\n", encoding="utf-8")
+
+    saw_stale: list[tuple[bool, bool]] = []
+
+    class _FakeTimeoutAgy:
+        def open_translation_session(self, **kw: Any) -> Any:
+            return self
+
+        def send_turn(self, prompt: str, timeout_seconds: float = 600.0) -> Any:
+            saw_stale.append((stale_txt.is_file(), stale_yaml.is_file()))
+            stale_txt.write_text(
+                "# Chương 1: Mới\n\n" + "Trần Bình An bước đi. " * 40,
+                encoding="utf-8",
+            )
+            now = datetime.now(UTC)
+            return type(
+                "Res",
+                (),
+                {
+                    "exit_code": 0,
+                    "timed_out": True,
+                    "cancelled": False,
+                    "started_at": now,
+                    "ended_at": now,
+                    "failure_detail": "timed out",
+                    "data": {"status": "ERROR"},
+                },
+            )()
+
+        def close(self) -> None:
+            pass
+
+    pipe, _, journal = _make_pipeline(
+        ws,
+        cfg,
+        _FakeManager(),
+        _FakeLocalRunner(
+            lambda **kw: LocalCompletionResult(content="", wall_seconds=0.1)
+        ),
+        agy_runner=_FakeTimeoutAgy(),
+    )
+    ok, stop = pipe._translate_full_chapter_via_agy(
+        chapter_id=1,
+        work_data={
+            "original_title": "第1章",
+            "raw_path": str(ws / "raw" / "0001-ch1.txt"),
+            "style_path": str(ws / "style.yaml"),
+        },
+        is_seed=True,
+        is_extreme=False,
+        snapshot_interval=50,
+    )
+    assert not ok
+    assert stop is not None and stop["status"] == "blocked"
+    assert saw_stale == [(False, False)]
+    assert not (ws / "translations" / "0001-ch1.txt").is_file()
+    assert journal.get_attempts(cfg.run_id, "chapter_1") == 1
+
+
+def test_crash_breaker_stops_immediately_when_restart_fails(tmp_path: Path) -> None:
+    ws = _setup_workspace(tmp_path, {1: "陈平安" + "走" * 250})
+    cfg = OrchestratorConfig(
+        workspace_root=ws,
+        engine="hybrid",
+        seed_chapters=0,
+        hybrid_glossary_mode="off",
+        stop_after="translate",
+    )
+
+    class _CrashRestartManager(_FakeManager):
+        def restart(self) -> None:
+            self.restarted += 1
+            raise LlamaServerCrashError("restart exploded")
+
+    calls_a = {"n": 0}
+
+    def crash_a(**kw: Any) -> LocalCompletionResult:
+        calls_a["n"] += 1
+        raise LlamaServerCrashError("boom")
+
+    mgr_a = _CrashRestartManager()
+    pipe_a, _, journal_a = _make_pipeline(ws, cfg, mgr_a, _FakeLocalRunner(crash_a))
+    out_a = pipe_a.run_translation_loop()
+    assert out_a["status"] == "paused"
+    assert out_a["error_code"] == "llama_server_repeated_crash"
+    assert calls_a["n"] == 1
+    assert mgr_a.restarted == 1
+    assert journal_a.get_attempts(cfg.run_id, "chapter_1") == 0
+
+    class _UnavailableRestartManager(_FakeManager):
+        def restart(self) -> None:
+            self.restarted += 1
+            raise LlamaServerUnavailableError("binary vanished")
+
+    calls_b = {"n": 0}
+
+    def crash_b(**kw: Any) -> LocalCompletionResult:
+        calls_b["n"] += 1
+        raise LlamaServerCrashError("boom")
+
+    ws_b = _setup_workspace(tmp_path / "b", {1: "陈平安" + "走" * 250})
+    cfg_b = OrchestratorConfig(
+        workspace_root=ws_b,
+        engine="hybrid",
+        seed_chapters=0,
+        hybrid_glossary_mode="off",
+        stop_after="translate",
+    )
+    mgr_b = _UnavailableRestartManager()
+    pipe_b, _, _ = _make_pipeline(ws_b, cfg_b, mgr_b, _FakeLocalRunner(crash_b))
+    out_b = pipe_b.run_translation_loop()
+    assert out_b["status"] == "blocked"
+    assert out_b["error_code"] == "llama_server_unavailable"
+    assert calls_b["n"] == 1
+    assert mgr_b.restarted == 1

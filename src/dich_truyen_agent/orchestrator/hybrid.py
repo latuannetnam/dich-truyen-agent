@@ -213,7 +213,9 @@ class HybridTranslationPipeline:
     def _reserve_attempt(self, chapter_id: int) -> dict[str, Any] | None:
         try:
             self.journal.reserve(
-                self.config.run_id, chapter_id, limit=self._attempt_limit()
+                self.config.run_id,
+                f"chapter_{chapter_id}",
+                limit=self._attempt_limit(),
             )
             return None
         except RuntimeError as exc:
@@ -224,7 +226,7 @@ class HybridTranslationPipeline:
             }
 
     def _release_attempt(self, chapter_id: int) -> None:
-        self.journal.release(self.config.run_id, chapter_id)
+        self.journal.release(self.config.run_id, f"chapter_{chapter_id}")
 
     def _ensure_llama_started(self) -> dict[str, Any] | None:
         if self._llama_started:
@@ -415,15 +417,23 @@ class HybridTranslationPipeline:
                 restarted = True
                 try:
                     self.llama_manager.restart()
+                except LlamaServerUnavailableError as u_exc:
+                    self._llama_started = False
+                    return None, {
+                        "status": "blocked",
+                        "phase": "translate",
+                        "error_code": "llama_server_unavailable",
+                        "error_message": str(u_exc),
+                    }
                 except LlamaServerCrashError as r_exc:
+                    self._llama_started = False
                     self._consecutive_crashes += 1
-                    if self._consecutive_crashes >= MAX_CONSECUTIVE_LOCAL_CRASHES:
-                        return None, {
-                            "status": "paused",
-                            "phase": "translate",
-                            "error_code": "llama_server_repeated_crash",
-                            "error_message": f"llama-server restart failed repeatedly: {r_exc}",
-                        }
+                    return None, {
+                        "status": "paused",
+                        "phase": "translate",
+                        "error_code": "llama_server_repeated_crash",
+                        "error_message": f"llama-server restart failed: {r_exc}",
+                    }
 
     def _get_escalation_session(self) -> Any:
         if (
@@ -468,6 +478,7 @@ class HybridTranslationPipeline:
             / f"chuong-{chapter_id:04d}-chunk-{chunk_idx:02d}-staged.txt"
         )
         out_txt.parent.mkdir(parents=True, exist_ok=True)
+        out_txt.unlink(missing_ok=True)
         heading_rule = (
             "Không lặp lại tiêu đề chương."
             if is_continuation
@@ -489,12 +500,17 @@ class HybridTranslationPipeline:
         ctx = res_data.get("context_tokens")
         if isinstance(ctx, int) and not isinstance(ctx, bool):
             self._esc_context_tokens = ctx
-        failed = (
+        turn_failed = (
             getattr(res, "exit_code", 0) not in (None, 0)
             or getattr(res, "timed_out", False)
             or getattr(res, "cancelled", False)
-            or not out_txt.is_file()
         )
+        file_exists = out_txt.is_file()
+        text = ""
+        if not turn_failed and file_exists:
+            text = out_txt.read_text(encoding="utf-8")
+        out_txt.unlink(missing_ok=True)
+        failed = turn_failed or not file_exists or not text.strip()
         self._record_agy_invocation(
             "chunk_escalation",
             res,
@@ -503,9 +519,14 @@ class HybridTranslationPipeline:
             status="failed" if failed else "completed",
         )
         if failed:
+            if self._esc_session is not None:
+                try:
+                    self._esc_session.close()
+                except Exception:
+                    pass
+                self._esc_session = None
+                self._esc_context_tokens = 0
             return None, None
-        text = out_txt.read_text(encoding="utf-8")
-        out_txt.unlink(missing_ok=True)
         return text, None
 
     def _translate_full_chapter_via_agy(
@@ -515,6 +536,7 @@ class HybridTranslationPipeline:
         work_data: dict[str, Any],
         is_seed: bool,
         is_extreme: bool,
+        snapshot_interval: int = 50,
     ) -> tuple[bool, dict[str, Any] | None]:
         if self.agy_runner is None:
             return False, {
@@ -552,6 +574,8 @@ class HybridTranslationPipeline:
                 self.paths, chapter_id, run_id=self.config.run_id, attempt=attempt
             )
             staged_txt.parent.mkdir(parents=True, exist_ok=True)
+            staged_txt.unlink(missing_ok=True)
+            staged_yaml.unlink(missing_ok=True)
             prompt = (
                 f"Translate chapter {chapter_id}: {work_data.get('original_title', '')}\n"
                 f"raw_path: {work_data.get('raw_path')}\n"
@@ -582,7 +606,12 @@ class HybridTranslationPipeline:
                     model=model,
                     timeout_seconds=self.config.translation_timeout_seconds,
                 )
-            if getattr(res, "exit_code", 0) == 0 and staged_txt.is_file():
+            turn_ok = (
+                getattr(res, "exit_code", 0) == 0
+                and not getattr(res, "timed_out", False)
+                and not getattr(res, "cancelled", False)
+            )
+            if turn_ok and staged_txt.is_file():
                 prom = promote_chapter_translation(
                     self.workspace_root,
                     chapter_id,
@@ -590,6 +619,7 @@ class HybridTranslationPipeline:
                     attempt=attempt,
                     staged_txt_path=staged_txt,
                     staged_yaml_path=staged_yaml,
+                    snapshot_interval=snapshot_interval,
                 )
                 if prom.status is OperationStatus.OK:
                     self._record_agy_invocation(
@@ -778,6 +808,7 @@ class HybridTranslationPipeline:
                         work_data=work_data,
                         is_seed=is_seed,
                         is_extreme=is_extreme,
+                        snapshot_interval=snapshot_interval,
                     )
                     if stop is not None:
                         return stop
@@ -1004,6 +1035,7 @@ class HybridTranslationPipeline:
                     work_data=work_data,
                     is_seed=False,
                     is_extreme=False,
+                    snapshot_interval=snapshot_interval,
                 )
                 if stop is not None:
                     if _is_pause_stop(stop):
