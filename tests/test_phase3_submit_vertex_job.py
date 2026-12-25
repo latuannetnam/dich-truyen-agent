@@ -389,6 +389,8 @@ def test_pull_and_convert_returns_1_when_no_adapters_converted(
     rc = main(
         [
             "--pull-and-convert",
+            "--mode",
+            "full",
             "--project",
             "demo-proj",
             "--bucket",
@@ -410,6 +412,8 @@ def test_pull_and_convert_returns_1_when_no_adapters_converted(
     rc_empty = main(
         [
             "--pull-and-convert",
+            "--mode",
+            "full",
             "--project",
             "demo-proj",
             "--bucket",
@@ -424,3 +428,210 @@ def test_pull_and_convert_returns_1_when_no_adapters_converted(
         cmd_runner=lambda cmd, *, input_text=None: (0, "", ""),
     )
     assert rc_empty == 1
+
+
+@pytest.mark.parametrize("cap_value", ["nan", "inf", "-inf", "0", "-1"])
+def test_submit_rejects_non_finite_or_non_positive_usd_cap(
+    cap_value: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    calls: list[list[str]] = []
+
+    def fake_runner(
+        cmd: list[str], *, input_text: str | None = None
+    ) -> tuple[int, str, str]:
+        calls.append(cmd)
+        return 0, "", ""
+
+    rc = main(
+        [
+            "--submit",
+            "--mode",
+            "canary",
+            "--project",
+            "demo-proj",
+            "--region",
+            "us-central1",
+            "--bucket",
+            "gs://demo-bucket",
+            "--run-id",
+            "run01",
+            f"--max-usd-cap={cap_value}",
+            "--yes",
+        ],
+        cmd_runner=fake_runner,
+    )
+    assert rc == 2
+    assert "max-usd-cap" in capsys.readouterr().err.lower()
+    assert calls == []
+
+
+@pytest.mark.parametrize(
+    "bad_bucket",
+    ["demo-bucket", "https://storage.googleapis.com/demo", "gs://", "gs:///prefix"],
+)
+def test_gcs_commands_reject_invalid_bucket_uri(
+    bad_bucket: str,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("GCP_BUCKET_URI", raising=False)
+    calls: list[list[str]] = []
+
+    def fake_runner(
+        cmd: list[str], *, input_text: str | None = None
+    ) -> tuple[int, str, str]:
+        calls.append(cmd)
+        return 0, "", ""
+
+    rc = main(
+        ["--ensure-bucket", "--project", "demo-proj", "--bucket", bad_bucket],
+        cmd_runner=fake_runner,
+    )
+    assert rc == 2
+    assert "gs://" in capsys.readouterr().err
+    assert calls == []
+
+
+def test_submit_eof_on_confirmation_returns_exit_2(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    calls: list[list[str]] = []
+
+    def fake_input(_prompt: str) -> str:
+        raise EOFError
+
+    monkeypatch.setattr("builtins.input", fake_input)
+    rc = main(
+        [
+            "--submit",
+            "--mode",
+            "canary",
+            "--project",
+            "demo-proj",
+            "--region",
+            "us-central1",
+            "--bucket",
+            "gs://demo-bucket",
+            "--run-id",
+            "run01",
+        ],
+        cmd_runner=lambda cmd, *, input_text=None: calls.append(cmd) or (0, "", ""),
+    )
+    assert rc == 2
+    assert "aborted" in capsys.readouterr().err.lower()
+    assert calls == []
+
+
+def test_pull_and_convert_canary_fetches_report_and_probe_adapter(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import tools.phase3_sft.submit_vertex_job as mod
+
+    monkeypatch.setattr(mod, "DEFAULT_DATASET_DIR", tmp_path)
+    out_dir = tmp_path / "out"
+    base_gguf = tmp_path / "base.gguf"
+    calls: list[list[str]] = []
+    converted_args: list[dict[str, object]] = []
+
+    def fake_runner(
+        cmd: list[str], *, input_text: str | None = None
+    ) -> tuple[int, str, str]:
+        calls.append(cmd)
+        src = cmd[-2]
+        dst = Path(cmd[-1])
+        if src.endswith("/outputs/canary/canary_report.json"):
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_text(
+                json.dumps(
+                    {
+                        "passed": True,
+                        "chosen": {"rank": 64, "max_seq_length": 8192},
+                        "sec_per_step": 12.0,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            return 0, "", ""
+        if src.endswith("/outputs/canary/probe_r64_8192/best_adapter"):
+            best_dir = dst / "best_adapter"
+            best_dir.mkdir(parents=True, exist_ok=True)
+            (best_dir / "adapter_config.json").write_text(
+                json.dumps({"r": 64, "lora_alpha": 64}), encoding="utf-8"
+            )
+            (best_dir / "adapter_model.safetensors").write_bytes(b"fake")
+            return 0, "", ""
+        return 1, "", f"unexpected source: {src}"
+
+    def fake_convert(**kwargs: object) -> None:
+        converted_args.append(kwargs)
+
+    monkeypatch.setattr(mod, "convert_peft_to_gguf_lora", fake_convert)
+
+    rc = main(
+        [
+            "--pull-and-convert",
+            "--mode",
+            "canary",
+            "--project",
+            "demo-proj",
+            "--bucket",
+            "gs://demo-bucket",
+            "--run-id",
+            "c01",
+            "--out-dir",
+            str(out_dir),
+            "--base-gguf",
+            str(base_gguf),
+        ],
+        cmd_runner=fake_runner,
+    )
+    assert rc == 0
+    assert len(calls) == 2
+    assert calls[0][-2].endswith("/phase3_sft/c01/outputs/canary/canary_report.json")
+    assert calls[1][-2].endswith(
+        "/phase3_sft/c01/outputs/canary/probe_r64_8192/best_adapter"
+    )
+    assert len(converted_args) == 1
+    assert converted_args[0]["out_path"] == (
+        out_dir / "gemma-4-26B-A4B-tien-hiep-sft-c01-canary.lora.gguf"
+    )
+
+
+def test_cleanup_cloud_only_removes_staged_model_when_flagged() -> None:
+    calls_default: list[list[str]] = []
+    rc1 = main(
+        [
+            "--cleanup-cloud",
+            "--project",
+            "demo-proj",
+            "--bucket",
+            "gs://demo-bucket",
+            "--run-id",
+            "r01",
+        ],
+        cmd_runner=lambda cmd, *, input_text=None: (
+            calls_default.append(cmd) or (0, "", "")
+        ),
+    )
+    assert rc1 == 0
+    assert len(calls_default) == 2
+
+    calls_with_model: list[list[str]] = []
+    rc2 = main(
+        [
+            "--cleanup-cloud",
+            "--include-staged-model",
+            "--project",
+            "demo-proj",
+            "--bucket",
+            "gs://demo-bucket",
+            "--run-id",
+            "r01",
+        ],
+        cmd_runner=lambda cmd, *, input_text=None: (
+            calls_with_model.append(cmd) or (0, "", "")
+        ),
+    )
+    assert rc2 == 0
+    assert len(calls_with_model) == 3
+    assert calls_with_model[2][-1].startswith("gs://demo-bucket/models/")

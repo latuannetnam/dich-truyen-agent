@@ -14,6 +14,7 @@ from dich_truyen_agent.orchestrator.runners.llama_server import LocalCompletionR
 from tools.check_privacy_hygiene import scan_text
 from tools.phase3_sft import REPO_ROOT
 from tools.phase3_sft.eval_holdout_ab import (
+    _compute_eval_prompt_hash,
     _run_pure_local_slice,
     _sanitize_for_markdown,
     build_baseline_cache_key,
@@ -861,3 +862,107 @@ def test_run_pure_local_slice_passes_style_tone_and_postprocesses_chunks(
     assert "“Đi thôi, hắn không sợ.”" in post_text
     assert "，" not in post_text
     assert "。" not in post_text
+
+
+def test_run_pure_local_slice_counts_malformed_repair_json_and_ignores_zero_decode(
+    tmp_path: Path,
+) -> None:
+    books_dir = tmp_path / "books"
+    _make_fake_book(books_dir, "kiem-lai", 84)
+    out_dir = tmp_path / "eval_out"
+
+    class FakeManager:
+        def __init__(self, **kwargs: Any) -> None:
+            pass
+
+        def __enter__(self) -> FakeManager:
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            return None
+
+    class FakeRunner:
+        def __init__(self, **kwargs: Any) -> None:
+            pass
+
+        def translate_text(self, **kwargs: Any) -> LocalCompletionResult:
+            # Modern pronoun triggers repair_lines.
+            return LocalCompletionResult(
+                content=(
+                    "# Chương 84: Thiếu niên\n\n"
+                    'Trần Bình An nói: "Anh ấy không sợ."\n\n'
+                    + (
+                        "Trần Bình An đứng ở đầu ngõ Nê Bình, ngẩng đầu nhìn bầu trời. "
+                        * 15
+                    )
+                ),
+                wall_seconds=1.0,
+                decode_tok_per_s=80.0,
+            )
+
+        def repair_lines(
+            self, **kwargs: Any
+        ) -> tuple[list[dict[str, Any]], LocalCompletionResult]:
+            # Malformed JSON caught by LlamaServerRunner.repair_lines -> returns ([], res).
+            # decode_tok_per_s=0.0 must be excluded from avg_decode_tok_s.
+            return [], LocalCompletionResult(
+                content="not valid json {{{",
+                wall_seconds=0.2,
+                decode_tok_per_s=0.0,
+            )
+
+    with (
+        patch("tools.phase3_sft.eval_holdout_ab.LlamaServerManager", FakeManager),
+        patch("tools.phase3_sft.eval_holdout_ab.LlamaServerRunner", FakeRunner),
+    ):
+        summary = _run_pure_local_slice(
+            books_dir=books_dir,
+            slices=(
+                {
+                    "name": "kl_84",
+                    "book": "kiem-lai",
+                    "chapters": (84,),
+                    "snapshot": "chapter-0050.yaml",
+                },
+            ),
+            out_dir=out_dir,
+            base_gguf=tmp_path / "base.gguf",
+            mtp_gguf=None,
+            lora_gguf=None,
+            port=1239,
+            llama_bin=tmp_path / "llama-server.exe",
+        )
+
+    assert summary["repair_json_errors"] == 1
+    assert summary["hard_errors"] >= 1
+    assert summary["avg_decode_tok_s"] == 80.0
+    disk_summary = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
+    assert disk_summary["repair_json_errors"] == 1
+
+
+def test_eval_prompt_hash_tracks_llama_server_and_eval_script(tmp_path: Path) -> None:
+    llama_file = tmp_path / "src/dich_truyen_agent/orchestrator/runners/llama_server.py"
+    eval_file = tmp_path / "tools/phase3_sft/eval_holdout_ab.py"
+    llama_file.parent.mkdir(parents=True, exist_ok=True)
+    eval_file.parent.mkdir(parents=True, exist_ok=True)
+    llama_file.write_text("v1", encoding="utf-8")
+    eval_file.write_text("e1", encoding="utf-8")
+
+    h0 = _compute_eval_prompt_hash(tmp_path)
+    k0 = build_baseline_cache_key(
+        base_gguf_id="base.gguf", prompt_hash=h0, snapshot_hashes={"s": "1"}
+    )
+
+    llama_file.write_text("v2", encoding="utf-8")
+    h1 = _compute_eval_prompt_hash(tmp_path)
+    k1 = build_baseline_cache_key(
+        base_gguf_id="base.gguf", prompt_hash=h1, snapshot_hashes={"s": "1"}
+    )
+    assert k1 != k0
+
+    eval_file.write_text("e2", encoding="utf-8")
+    h2 = _compute_eval_prompt_hash(tmp_path)
+    k2 = build_baseline_cache_key(
+        base_gguf_id="base.gguf", prompt_hash=h2, snapshot_hashes={"s": "1"}
+    )
+    assert len({k0, k1, k2}) == 3

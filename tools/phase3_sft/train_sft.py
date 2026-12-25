@@ -120,6 +120,18 @@ def should_halt_for_loss(logs: dict[str, Any]) -> bool:
     return False
 
 
+def assert_response_only_mask_valid(labels: Sequence[int]) -> None:
+    """Raise ValueError unless labels contain both masked prompt (-100) and assistant tokens."""
+    has_masked = any(tok == -100 for tok in labels)
+    has_unmasked = any(tok != -100 for tok in labels)
+    if not has_masked or not has_unmasked:
+        raise ValueError(
+            "Response-only label mask invalid: expected both -100 (masked prompt) "
+            f"and non--100 (assistant response) tokens (has_masked={has_masked}, "
+            f"has_unmasked={has_unmasked}, length={len(labels)})."
+        )
+
+
 def copy_model_dir_to_local_ssd(
     gcs_fuse_dir: Path, local_ssd_dir: Path = Path("/tmp/model")
 ) -> Path:
@@ -185,7 +197,9 @@ def build_epoch_one_snapshot_callback(epoch1_dir: Path) -> Any:
             model: Any = None,
             **kwargs: Any,
         ) -> Any:
-            if (epoch1_dir / "adapter_config.json").is_file():
+            if (epoch1_dir / "adapter_config.json").is_file() and (
+                epoch1_dir / "adapter_model.safetensors"
+            ).is_file():
                 self._saved = True
                 return control
             if not self._saved and model is not None and (state.epoch or 0.0) >= 0.99:
@@ -308,6 +322,8 @@ def _run_single_training(
         instruction_part="<start_of_turn>user\n",
         response_part="<start_of_turn>model\n",
     )
+    if len(trainer.train_dataset) > 0:
+        assert_response_only_mask_valid(trainer.train_dataset[0]["labels"])
     latest_ckpt = find_latest_checkpoint(ckpt_dir) if resume else None
     t0 = time.monotonic()
     train_res = trainer.train(
@@ -316,6 +332,8 @@ def _run_single_training(
     wall = time.monotonic() - t0
     peak_vram = float(torch.cuda.max_memory_allocated()) / (1024**3)
     steps_done = max(1, int(trainer.state.global_step or 1))
+    raw_train_loss = float(train_res.training_loss)
+    train_loss = raw_train_loss if math.isfinite(raw_train_loss) else None
     metrics = {
         "rank": rank,
         "max_seq_length": max_seq_length,
@@ -323,7 +341,7 @@ def _run_single_training(
         "peak_vram_gib": round(peak_vram, 2),
         "sec_per_step": round(wall / steps_done, 2),
         "global_step": steps_done,
-        "train_loss": float(train_res.training_loss),
+        "train_loss": train_loss,
         "halted_for_non_finite_loss": bool(nan_cb.tripped),
     }
     if nan_cb.tripped:

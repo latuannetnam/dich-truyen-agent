@@ -169,7 +169,47 @@ def _require_bucket(bucket: str) -> str | None:
     if not cleaned:
         print("Missing --bucket or GCP_BUCKET_URI env var.", file=sys.stderr)
         return None
+    if not cleaned.startswith("gs://"):
+        print(
+            f"Invalid --bucket {cleaned!r}: expected gs://<bucket-name> URI.",
+            file=sys.stderr,
+        )
+        return None
+    bucket_name = cleaned.removeprefix("gs://").split("/", 1)[0]
+    if not bucket_name:
+        print(
+            f"Invalid --bucket {cleaned!r}: bucket name cannot be empty.",
+            file=sys.stderr,
+        )
+        return None
     return cleaned
+
+
+def _read_canary_rank_seq(path: Path) -> tuple[int, int] | None:
+    try:
+        cr = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        print(f"Failed reading canary_report JSON at {path}: {exc}", file=sys.stderr)
+        return None
+    if not isinstance(cr, dict):
+        print(f"canary_report JSON at {path} must be an object.", file=sys.stderr)
+        return None
+    chosen = cr.get("chosen")
+    if not isinstance(chosen, dict):
+        print(
+            f"canary_report.chosen at {path} must be an object.",
+            file=sys.stderr,
+        )
+        return None
+    rank = chosen.get("rank")
+    max_seq = chosen.get("max_seq_length")
+    if not _is_positive_int(rank) or not _is_positive_int(max_seq):
+        print(
+            f"canary_report.chosen at {path} requires positive integer rank and max_seq_length.",
+            file=sys.stderr,
+        )
+        return None
+    return rank, max_seq
 
 
 def _is_already_exists_error(stdout: str, stderr: str) -> bool:
@@ -340,6 +380,7 @@ def main(
     parser.add_argument("--mode", choices=("canary", "full"), default="canary")
     parser.add_argument("--pull-and-convert", action="store_true")
     parser.add_argument("--cleanup-cloud", action="store_true")
+    parser.add_argument("--include-staged-model", action="store_true")
     parser.add_argument("--yes", action="store_true")
     args = parser.parse_args(argv)
 
@@ -435,6 +476,12 @@ def main(
             f"Estimate [{args.mode} | {args.region} | timeout={timeout_s}s | r={rank} | seq={max_seq}]: "
             f"gpu<=${est['gpu_usd']:.2f} + disk<=${est['disk_usd']:.2f} = ${est['total_usd']:.2f} (cap=${cap:.2f})"
         )
+        if not (math.isfinite(cap) and cap > 0):
+            print(
+                f"Refusing submit: --max-usd-cap must be a finite positive number, got {cap!r}.",
+                file=sys.stderr,
+            )
+            return 2
         if est["total_usd"] > cap:
             print(
                 f"Refusing submit: worst-case cost ${est['total_usd']:.2f} exceeds --max-usd-cap ${cap:.2f}.",
@@ -442,7 +489,17 @@ def main(
             )
             return 2
         if not args.yes:
-            ans = input("Proceed to submit Vertex AI Spot job? [y/N]: ").strip().lower()
+            try:
+                ans = (
+                    input("Proceed to submit Vertex AI Spot job? [y/N]: ")
+                    .strip()
+                    .lower()
+                )
+            except EOFError:
+                print(
+                    "Aborted: no interactive confirmation available.", file=sys.stderr
+                )
+                return 2
             if ans != "y":
                 print("Aborted by user.")
                 return 2
@@ -511,11 +568,48 @@ def main(
         )
         local_art = DEFAULT_DATASET_DIR / "artifacts" / args.run_id
         local_art.mkdir(parents=True, exist_ok=True)
-        gcs_full = f"{bucket.rstrip('/')}/phase3_sft/{args.run_id}/outputs/full"
         converted = 0
-        for sub in ("epoch1_adapter", "best_adapter"):
+        if args.mode == "canary":
+            gcs_canary = f"{bucket.rstrip('/')}/phase3_sft/{args.run_id}/outputs/canary"
+            report_path = args.canary_report
+            if report_path is None:
+                fetched_report = local_art / "canary_report.json"
+                rc_cr, _o_cr, e_cr = cmd_runner(
+                    [
+                        "gcloud",
+                        "storage",
+                        "cp",
+                        f"{gcs_canary}/canary_report.json",
+                        str(fetched_report),
+                    ]
+                )
+                if rc_cr != 0:
+                    print(
+                        f"Error: could not fetch canary_report.json: {e_cr}",
+                        file=sys.stderr,
+                    )
+                    return 1
+                report_path = fetched_report
+            rank_seq = _read_canary_rank_seq(report_path)
+            if rank_seq is None:
+                return 2
+            rank, max_seq = rank_seq
+            targets = [
+                (
+                    f"{gcs_canary}/probe_r{rank}_{max_seq}/best_adapter",
+                    "best_adapter",
+                    "canary",
+                )
+            ]
+        else:
+            gcs_full = f"{bucket.rstrip('/')}/phase3_sft/{args.run_id}/outputs/full"
+            targets = [
+                (f"{gcs_full}/epoch1_adapter", "epoch1_adapter", "epoch1"),
+                (f"{gcs_full}/best_adapter", "best_adapter", "best"),
+            ]
+        for gcs_adapter_uri, sub, tag in targets:
             rc, _o, e = cmd_runner(
-                ["gcloud", "storage", "cp", "-r", f"{gcs_full}/{sub}", str(local_art)]
+                ["gcloud", "storage", "cp", "-r", gcs_adapter_uri, str(local_art)]
             )
             if rc != 0:
                 print(f"Warning: could not fetch {sub}: {e}", file=sys.stderr)
@@ -528,7 +622,6 @@ def main(
                     file=sys.stderr,
                 )
                 continue
-            tag = "epoch1" if sub == "epoch1_adapter" else "best"
             gguf_out = (
                 out_dir / f"gemma-4-26B-A4B-tien-hiep-sft-{args.run_id}-{tag}.lora.gguf"
             )
@@ -574,8 +667,22 @@ def main(
                 f"{bucket.rstrip('/')}/phase3_sft/{args.run_id}",
             ]
         )
-        if rc1 != 0 or rc2 != 0:
-            print(f"Cleanup warnings: ar={e1!r} gcs={e2!r}", file=sys.stderr)
+        rc3, e3 = 0, ""
+        if args.include_staged_model:
+            rc3, _o3, e3 = cmd_runner(
+                [
+                    "gcloud",
+                    "storage",
+                    "rm",
+                    "-r",
+                    f"{bucket.rstrip('/')}/{DEFAULT_MODEL_GCS_SUBPATH}",
+                ]
+            )
+        if rc1 != 0 or rc2 != 0 or rc3 != 0:
+            print(
+                f"Cleanup warnings: ar={e1!r} gcs={e2!r} model={e3!r}",
+                file=sys.stderr,
+            )
             return 1
         print("Cloud image and run artifacts deleted cleanly.")
         return 0

@@ -8,6 +8,7 @@ import pytest
 
 from tools.phase3_sft.train_sft import (
     _clear_cuda_cache,
+    assert_response_only_mask_valid,
     build_epoch_one_snapshot_callback,
     build_nan_circuit_breaker_callback,
     choose_canary_rank_config,
@@ -132,22 +133,36 @@ def test_epoch_one_snapshot_callback_does_not_overwrite_existing_adapter(
     def _fake_save_pretrained(path_str: str) -> None:
         save_calls.append(path_str)
         Path(path_str, "adapter_config.json").write_text("{}", encoding="utf-8")
+        Path(path_str, "adapter_model.safetensors").write_bytes(b"weights")
 
     fake_model = types.SimpleNamespace(save_pretrained=_fake_save_pretrained)
     control = types.SimpleNamespace(should_training_stop=False)
     epoch1_dir = tmp_path / "epoch1_adapter"
 
-    # First run saves immutable epoch-1 adapter once epoch >= 0.99.
-    cb1 = build_epoch_one_snapshot_callback(epoch1_dir)
-    cb1.on_epoch_end(None, types.SimpleNamespace(epoch=1.0), control, model=fake_model)
+    # Partial snapshot (adapter_config.json only, missing safetensors) must re-save.
+    epoch1_dir.mkdir(parents=True, exist_ok=True)
+    (epoch1_dir / "adapter_config.json").write_text("{}", encoding="utf-8")
+    cb0 = build_epoch_one_snapshot_callback(epoch1_dir)
+    cb0.on_epoch_end(None, types.SimpleNamespace(epoch=1.0), control, model=fake_model)
     assert save_calls == [str(epoch1_dir)]
     assert (epoch1_dir / "adapter_config.json").is_file()
+    assert (epoch1_dir / "adapter_model.safetensors").is_file()
 
-    # Fresh callback instance (simulating resume past epoch 1.0) must not overwrite.
+    # Fresh callback instance (simulating resume past epoch 1.0) must not overwrite once complete.
     cb2 = build_epoch_one_snapshot_callback(epoch1_dir)
     cb2.on_epoch_end(None, types.SimpleNamespace(epoch=1.5), control, model=fake_model)
     assert save_calls == [str(epoch1_dir)]
     assert cb2._saved is True
+
+
+def test_assert_response_only_mask_valid() -> None:
+    assert_response_only_mask_valid([-100, -100, 12, 15])
+    with pytest.raises(ValueError, match="mask"):
+        assert_response_only_mask_valid([-100, -100, -100])
+    with pytest.raises(ValueError, match="mask"):
+        assert_response_only_mask_valid([1, 2, 3])
+    with pytest.raises(ValueError, match="mask"):
+        assert_response_only_mask_valid([])
 
 
 def test_clear_cuda_cache_handles_mocked_torch_and_absent_torch(

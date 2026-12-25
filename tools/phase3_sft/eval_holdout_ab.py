@@ -50,6 +50,7 @@ from dich_truyen_agent.orchestrator.runners.agy import AgyRunner  # noqa: E402
 from dich_truyen_agent.orchestrator.runners.llama_server import (  # noqa: E402
     LlamaServerManager,
     LlamaServerRunner,
+    _extract_json_object,
 )
 from dich_truyen_agent.paths import workspace_paths  # noqa: E402
 from dich_truyen_agent.storage import atomic_write_text, load_yaml_model  # noqa: E402
@@ -379,6 +380,20 @@ def _file_sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()[:16]
 
 
+def _compute_eval_prompt_hash(repo_root: Path = REPO_ROOT) -> str:
+    """Hash prompt/postprocessing sources so stale Base cache entries invalidate on edits."""
+    digest = hashlib.sha256()
+    for rel in (
+        Path("src/dich_truyen_agent/orchestrator/runners/llama_server.py"),
+        Path("tools/phase3_sft/eval_holdout_ab.py"),
+    ):
+        digest.update(rel.as_posix().encode("utf-8"))
+        digest.update(b"\0")
+        digest.update((repo_root / rel).read_bytes())
+        digest.update(b"\0")
+    return digest.hexdigest()[:16]
+
+
 def _default_user_home() -> Path:
     user_profile = os.environ.get("USERPROFILE")
     if user_profile:
@@ -485,6 +500,7 @@ def _run_pure_local_slice(
     draft_total = 0
     draft_accepted = 0
     hard_errors = 0
+    repair_json_errors = 0
     would_escalate_chunks = 0
 
     with mgr:
@@ -518,6 +534,7 @@ def _run_pure_local_slice(
                 translated_parts: list[str] = []
                 ch_would_esc = 0
                 ch_hard_err = 0
+                ch_repair_json_err = 0
                 for idx, raw_chunk in enumerate(chunks):
                     ctx = build_chapter_glossary_context(
                         book_dir,
@@ -536,7 +553,8 @@ def _run_pure_local_slice(
                         raw_text=raw_chunk,
                         is_continuation=idx > 0,
                     )
-                    decode_samples.append(res.decode_tok_per_s)
+                    if res.decode_tok_per_s > 0.0:
+                        decode_samples.append(res.decode_tok_per_s)
                     draft_total += res.draft_total
                     draft_accepted += res.draft_accepted
                     vi_chunk = _postprocess_chunk_text(
@@ -565,9 +583,16 @@ def _run_pure_local_slice(
                                 translated_lines=vi_chunk.splitlines(),
                                 raw_text=raw_chunk,
                             )
-                            decode_samples.append(rep_res.decode_tok_per_s)
+                            if rep_res.decode_tok_per_s > 0.0:
+                                decode_samples.append(rep_res.decode_tok_per_s)
                             draft_total += rep_res.draft_total
                             draft_accepted += rep_res.draft_accepted
+                            rep_obj = _extract_json_object(rep_res.content)
+                            if rep_obj is None or not isinstance(
+                                rep_obj.get("patches"), list
+                            ):
+                                ch_hard_err += 1
+                                ch_repair_json_err += 1
                             vi_chunk = _apply_line_patches(vi_chunk, patches)
                             vi_chunk = _postprocess_chunk_text(
                                 vi_chunk,
@@ -599,6 +624,7 @@ def _run_pure_local_slice(
                 tr_out = out_dir / f"{sl['book']}-ch{cid:04d}.txt"
                 atomic_write_text(tr_out, full_vi + "\n")
                 hard_errors += ch_hard_err
+                repair_json_errors += ch_repair_json_err
                 would_escalate_chunks += ch_would_esc
                 chapter_results.append(
                     {
@@ -617,6 +643,7 @@ def _run_pure_local_slice(
     )
     summary = {
         "hard_errors": hard_errors,
+        "repair_json_errors": repair_json_errors,
         "would_escalate_chunks": would_escalate_chunks,
         "avg_decode_tok_s": avg_decode,
         "mtp_accept_pct": mtp_pct,
@@ -1061,9 +1088,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         }
         cache_key = build_baseline_cache_key(
             base_gguf_id=base_gguf.name,
-            prompt_hash=_file_sha256(
-                REPO_ROOT / "tools" / "phase3_sft" / "glossary_slice.py"
-            ),
+            prompt_hash=_compute_eval_prompt_hash(REPO_ROOT),
             snapshot_hashes=snap_hashes,
         )
         base_dir = DEFAULT_EVAL_DIR / "baseline_cache" / cache_key
