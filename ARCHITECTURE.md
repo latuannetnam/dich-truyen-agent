@@ -114,6 +114,13 @@ Current versions:
     `system_prompt` for KV prefix caching (`cache_n` telemetry), and adds 3-layer
     escalation guards (Chunk-0 header normalizer, nuclear `i/y` canonicalization,
     and word-boundary alias safety net).
+  - **v2.11.2:** Expands GGUF `logit_bias` and `verify_chunk_translation` script
+    detection to CJK + Hangul + Kana, normalizes `***`/`---` scene dividers to `————`,
+    adds a `dropped_content` completeness gate (`< 2.20` vi/raw ratio or `>= 50%`
+    paragraph loss), compacts local-chunk glossary blocks (`source`/`target`/`note`
+    only), splits prompt token estimation (`0.90` East-Asian / `0.34` Latin), and
+    adds `--llama-lora` (`DICH_TRUYEN_LLAMA_LORA`) plus `--llama-mtp-model none`
+    (or `DICH_TRUYEN_LLAMA_MTP_MODEL=none`) toggle support.
 
 
 Versioned changes must update:

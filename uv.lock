@@ -205,7 +205,7 @@ wheels = [
 
 [[package]]
 name = "dich-truyen-agent"
-version = "2.11.1"
+version = "2.11.2"
 source = { virtual = "." }
 dependencies = [
     { name = "beautifulsoup4" },
