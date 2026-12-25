@@ -535,6 +535,18 @@ def test_normalize_hybrid_chunk0_header_and_verify_header_guard() -> None:
         normalize_hybrid_chunk0_header("# Hỏi Đạo Kiếm Tâm\n\nNội dung.", 1077)
         == "# Chương 1077: Hỏi Đạo Kiếm Tâm\n\nNội dung."
     )
+    assert (
+        normalize_hybrid_chunk0_header("# Hỏi Đạo Kiếm Tâm\n   \nNội dung.", 1077)
+        == "# Chương 1077: Hỏi Đạo Kiếm Tâm\n\nNội dung."
+    )
+    assert (
+        normalize_hybrid_chunk0_header("# Chương 1068 Hỏi Đạo\n\nNội dung.", 1077)
+        == "# Chương 1077: Hỏi Đạo\n\nNội dung."
+    )
+    assert (
+        normalize_hybrid_chunk0_header("# Chương 1068\n\nNội dung.", 1077)
+        == "# Chương 1077\n\nNội dung."
+    )
 
     ctx = GlossaryContext(chapter_id=1077, terms={})
     raw = "道" * 300

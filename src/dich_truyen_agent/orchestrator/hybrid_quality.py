@@ -24,7 +24,7 @@ jieba.setLogLevel(logging.WARNING)
 
 _DUP_HEADER_RE = re.compile(r"^\s*#\s*(?:Chương|Chuong)\b[^\n]*\r?\n+", re.IGNORECASE)
 _MISMATCHED_CH_HEADER_RE = re.compile(
-    r"^#*\s*(?:Chương|Chuong)\s+\d+(?!\d)\s*(?:[:.\-–—]\s*(.*))?$",
+    r"^#*\s*(?:Chương|Chuong)\s+\d+(?!\d)(?:\s*[:.\-–—]\s*(.*)|\s+(.*))?$",
     re.IGNORECASE,
 )
 _SHORT_HASH_TITLE_RE = re.compile(r"^#\s+([^#\n]{1,120})$")
@@ -266,7 +266,7 @@ def normalize_hybrid_chunk0_header(text: str, chapter_id: int) -> str:
     if not re.match(rf"^# (?:Chương|Chuong) {chapter_id}(?!\d)", lines[0]):
         m_ord = _MISMATCHED_CH_HEADER_RE.match(lines[0].strip())
         if m_ord is not None:
-            subtitle = (m_ord.group(1) or "").strip()
+            subtitle = (m_ord.group(1) or m_ord.group(2) or "").strip()
             lines[0] = (
                 f"# Chương {chapter_id}: {subtitle}"
                 if subtitle
@@ -280,6 +280,7 @@ def normalize_hybrid_chunk0_header(text: str, chapter_id: int) -> str:
             m_hash = _SHORT_HASH_TITLE_RE.match(lines[0].strip())
             if m_hash is not None:
                 lines[0] = f"# Chương {chapter_id}: {m_hash.group(1).strip()}"
+                lines[1] = ""
     result = "\n".join(lines)
     if trailing_newline:
         result += "\n"
