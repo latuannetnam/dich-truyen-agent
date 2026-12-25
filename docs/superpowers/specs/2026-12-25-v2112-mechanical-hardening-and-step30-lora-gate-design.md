@@ -103,12 +103,12 @@ Các số liệu đo trực tiếp trên `books/kiem-lai` và header nhị phân
 
 ---
 
-## 5. Cờ Tùy Chọn `--llama-lora` & Đồng Bộ Phiên Bản `2.11.2`
+## 5. Cờ Tùy Chọn `--llama-lora`, `--llama-mtp-model none` & Đồng Bộ Phiên Bản `2.11.2`
 
 - **Cấu hình & CLI:**
-  - `src/dich_truyen_agent/orchestrator/models.py`: thêm `llama_lora: str | None = None` vào `OrchestratorConfig`, `RunPolicy`, và `resolve_hybrid_settings()` (đọc `DICH_TRUYEN_LLAMA_LORA`, mặc định `None`).
-  - `src/dich_truyen_agent/cli.py`: thêm cờ `--llama-lora <path>`, cho phép truyền kèm `--resume` giống các cờ `--llama-*` khác.
-  - `src/dich_truyen_agent/orchestrator/orchestrator.py`: bổ sung `"llama_lora"` vào danh sách trường khôi phục khi `--resume` và `.env` fallback khi chuyển `agy → hybrid`.
+  - `src/dich_truyen_agent/orchestrator/models.py`: thêm `llama_lora: str | None = None` vào `OrchestratorConfig`, `RunPolicy`, và `resolve_hybrid_settings()` (đọc `DICH_TRUYEN_LLAMA_LORA`, mặc định `None`). Chuẩn hóa giá trị sentinel `"none" | "off" | "false" | "0"` → `None` cho cả `llama_mtp_model` (`--llama-mtp-model none` / `DICH_TRUYEN_LLAMA_MTP_MODEL=none`) lẫn `llama_lora` (giống quy ước `--agy-fallback-model none`).
+  - `src/dich_truyen_agent/cli.py`: thêm cờ `--llama-lora <path>`, cho phép truyền cả `--llama-lora` và `--llama-mtp-model none` kèm `--resume` giống các cờ `--llama-*` khác.
+  - `src/dich_truyen_agent/orchestrator/orchestrator.py`: bổ sung `"llama_lora"` vào danh sách trường khôi phục khi `--resume` và `.env` fallback khi chuyển `agy → hybrid`; thêm guard `"llama_mtp_model" in hybrid_overrides` và `"llama_lora" in hybrid_overrides` để `.env` không bao giờ bật lại MTP/LoRA khi người dùng đã truyền tường minh `none`.
   - `src/dich_truyen_agent/orchestrator/hybrid.py`: truyền `llama_lora=config.llama_lora` sang `LlamaServerManager(...)`.
 - **`LlamaServerManager` (`src/dich_truyen_agent/orchestrator/runners/llama_server.py`):**
   - Thêm tham số tùy chọn `llama_lora: Path | str | None = None`.
@@ -116,43 +116,41 @@ Các số liệu đo trực tiếp trên `books/kiem-lai` và header nhị phân
   - Trong `build_command()`: khi `self.llama_lora is not None`, thêm `["--lora", str(self.llama_lora)]`.
 - **Đồng bộ phiên bản `2.11.2`:**
   - Nâng `2.11.1 → 2.11.2` trong `pyproject.toml`, `uv.lock`, `src/dich_truyen_agent/__init__.py`, `tests/test_orchestrator_models.py`.
-  - Cập nhật `.env.example` (thêm `# DICH_TRUYEN_LLAMA_LORA=`), `ARCHITECTURE.md` (sub-bullet `v2.11.2` dưới `v2.11`), `.harness/source/guides/shared-main-agent.md`, và chạy `uv run python tools/sync_harness_adapters.py` để đồng bộ `AGENTS.md` / `CLAUDE.md`.
+  - Cập nhật `.env.example` (thêm `# DICH_TRUYEN_LLAMA_LORA=`, ghi chú `none` tắt MTP), `ARCHITECTURE.md` (sub-bullet `v2.11.2` dưới `v2.11`), `.harness/source/guides/shared-main-agent.md`, và chạy `uv run python tools/sync_harness_adapters.py` để đồng bộ `AGENTS.md` / `CLAUDE.md`.
 
 ---
 
-## 6. Thiết Kế Công Cụ & Cổng Kiểm Chứng Bước 3.0 (`tools/local_benchmark/lora_smoketest.py`)
+## 6. Thiết Kế Công Cụ Chuyển Đổi Sản Xuất (`tools/convert_gemma4_lora.py`) & Cổng Kiểm Chứng Bước 3.0 (`tools/local_benchmark/lora_smoketest.py`)
 
-Công cụ độc lập pure-Python (`struct`, `math`, `json`, `httpx`, 0 dependency mới) nằm trong `tools/local_benchmark/lora_smoketest.py`, tái sử dụng trực tiếp `LlamaServerManager` và `LlamaServerRunner` của `v2.11.2` (chạy trên port riêng **`1239`**, **`$0`**, `0` quota `agy`):
+### 6.1. Sự thật cấu trúc đã xác minh trên upstream `HF` + `llama.cpp` + `llama.dll b13689`
+- **Tensor names trên `unsloth/gemma-4-26B-A4B-it` (`model.safetensors.index.json`):**
+  - Khối ngôn ngữ dùng tiền tố `model.language_model.layers.{i}.{self_attn,mlp}.*` (`5` tầng Global `5,11,17,23,29` không có `v_proj`; `experts.{gate_up_proj,down_proj}`).
+  - Khối hình ảnh `model.vision_tower.encoder.layers.{i}.*` **cũng có** `q_proj/k_proj/v_proj/o_proj/gate_proj/up_proj/down_proj` → phải **từ chối cứng** `vision_tower`/`embed_vision`/`audio_tower`.
+- **Không cần hoán vị hàng RoPE (`0` permutation):** `Gemma4Model` trong `llama.cpp/conversion/gemma.py` giữ nguyên thứ tự chiều `q_proj`/`k_proj` (dùng `rope_freqs.weight` riêng cho proportional RoPE). Bố cục row-major PyTorch PEFT `lora_A (r, in)` / `lora_B (out, r)` khớp **1-1 không cần đảo byte** với GGML `[ne0=in, ne1=r]` / `[ne0=r, ne1=out]` (và 3D MoE `[ne0, r, 128]` / `[r, ne1, 128]`).
+- **`llama.dll b13689`** đã tích hợp kiểm tra GGUF adapter (`general.type="adapter"`, `adapter.type="lora"`, `adapter.lora.alpha`, nhánh 3D `' has incorrect expert count`).
 
-1. **`inspect_gemma4_lora_targets(base_gguf_path: Path) -> list[LoraTargetTensor]`:**
-   - Đọc header metadata + tensor descriptors từ file `.gguf` cơ sở (không đọc tensor weights).
-   - Lọc nghiêm ngặt các tensor **2D** khớp `^blk\.(\d+)\.(attn_q|attn_k|attn_v|attn_output|ffn_gate|ffn_up|ffn_down)\.weight$`.
-   - Xác nhận đúng `205` tensor trên `gemma-4-26B-A4B-it` (`0` tensor `attn_v` ở các tầng global `5, 11, 17, 23, 29`; `0` tensor 3D `ffn_*_exps`).
-2. **`write_synthetic_gguf_lora(out_path, targets, *, rank=16, alpha=16.0, mode="zero"|"nonzero") -> Path`:**
-   - Xuất file nhị phân GGUF v3 adapter chuẩn mà `llama.dll b13689` yêu cầu:
-     - Metadata: `general.architecture="gemma4"`, `general.type="adapter"`, `adapter.type="lora"`, `adapter.lora.alpha=float32(alpha)`, `general.alignment=uint32(32)`.
-     - `410` tensor `GGML_TYPE_F16` (`type=1`), căn lề 32 byte: `<name>.lora_a` shape `[ne0, rank]` và `<name>.lora_b` shape `[rank, ne1]` (đúng thứ tự dimensions `[ne0, ne1]` của GGUF / đã transpose của `llama.cpp`).
-     - `mode="zero"`: `A = 1e-3` FP16, `B = 0.0` FP16 (kiểm tra nạp sạch + bảo toàn phân phối gốc).
-     - `mode="nonzero"`: `A, B = ±1e-4` FP16 xen kẽ tất định (buộc CUDA kernel chạy thật 100% phép nhân ma trận LoRA trên cả `205` tensor ở mọi token decode & MTP verify).
-   - Dung lượng ước tính mỗi adapter `r=16` FP16: `~135 MB` (ghi vào `.tmp/step30-lora/` và xóa sạch sau khi đo xong).
-3. **`audit_hf_to_gguf_lora_mapping(targets) -> dict[str, Any]`:**
-   - Kiểm chứng biểu thức regex Unsloth/PEFT dự kiến dùng ở Pha 3:
-     `r"^(?:language_model\.)?model\.layers\.\d+\.(?:self_attn\.(?:q|k|v|o)_proj|mlp\.(?:gate|up|down)_proj)$"`
-   - Xác nhận ánh xạ 1-1 tới đúng `205` tensor GGUF (`q_proj→attn_q`, `k_proj→attn_k`, `v_proj→attn_v`, `o_proj→attn_output`, `gate_proj→ffn_gate`, `up_proj→ffn_up`, `down_proj→ffn_down`) và **loại trừ tuyệt đối** `vision_tower.*` cùng `experts.*`.
-4. **Ma trận đo A/B trực tiếp trên port `1239`:**
-   - Chạy lần lượt `C0_no_lora`, `C1_zero_lora_r16`, `C2_nonzero_lora_r16` (cùng bật `--moe-cache-fit --moe-cache-cpu-share 0.90` + `draft-mtp` + `28,815` `logit_bias` + compact static glossary).
-   - Đầu vào mỗi cấu hình: `Ch.5` (`single-shot`) + `Ch.84` (`Chunk 0` & `Chunk 1`).
-   - Ghi lại: dung lượng `--moe-cache-mib` thực tế từ log server, `decode tok/s` từng lượt & `% chênh lệch vs C0`, `MTP acceptance %`, `Ch.84 Chunk 1 cached_tokens`, trạng thái crash/lỗi CUDA, và xuất báo cáo `docs/benchmarks/2026-12-25-gemma4-26b-step30-lora-smoketest.md`.
+### 6.2. Công cụ CLI chuyển đổi sản xuất `tools/convert_gemma4_lora.py` (0 dependency ML ngoài)
+- Đọc `adapter_config.json` + `adapter_model.safetensors` (`F16`, `BF16` qua bảng LUT 65,536 phần tử có clamp `±65504`, và `F32`) và đối chiếu trực tiếp header `.gguf` local (**không cần tải 52 GB HF base model**).
+- `inspect_gemma4_lora_targets(base_gguf_path, *, include_experts=False) -> list[LoraTargetTensor]`: trả đúng `205` tensor 2D (hoặc `205 + 60 = 265` khi bật `include_experts=True` cho `ffn_gate_up_exps`/`ffn_down_exps` `[ne0, ne1, 128]`).
+- `map_peft_key_to_gguf(key) -> tuple[str, str] | None`: nhận diện các biến thể tiền tố PEFT/Unsloth (`base_model.model.model.language_model.layers...`, hậu tố `.default`), **ném lỗi cứng** nếu phát hiện `vision_tower`/`embed_vision`/`audio_tower`, ánh xạ 1-1 sang `blk.{i}.attn_{q,k,v,output}.weight` / `blk.{i}.ffn_{gate,up,down}.weight` (+ 3D `experts.{gate_up_proj,down_proj}`).
+- `write_gguf_lora_adapter(out_path, lora_pairs, *, alpha=16.0, architecture="gemma4") -> Path`: xuất file GGUF v3 `GGML_TYPE_F16` (`type=1`), căn lề 32-byte, kiểm tra khớp kích thước từng cặp với base GGUF.
 
-### Tiêu chí cổng quyết định Go/No-Go (Bước 3.0)
-- **GO sang Pha 3 (Vertex AI `A100 40GB` Spot LoRA/DPO):**
-  - `C2_nonzero_lora_r16` chạy hoàn tất `0` crash / `0` lỗi kernel CUDA.
-  - `decode >= 60.0 tok/s` và suy giảm `<= 25%` so với `C0_no_lora`.
-  - `MTP acceptance >= 25%` trên `C1_zero_lora_r16` và `C2_nonzero_lora_r16`.
-  - `Ch.84 Chunk 1` giữ được `cached_tokens > 0`.
-  - Đối chiếu ánh xạ `205/205` tensor 2D HF↔GGUF hợp lệ.
-- **NO-GO với `--lora` runtime (chuyển hướng Merge BF16 vào trọng số gốc):**
-  - Xung đột / crash khi chạy đồng thời với `--moe-cache-fit` hoặc `draft-mtp`, **hoặc** `decode < 45.0 tok/s`.
+### 6.3. Ma trận đo A/B mở rộng Bước 3.0 (`tools/local_benchmark/lora_smoketest.py`, Port `1239`, `$0`)
+Sinh mock PEFT `.safetensors`, chuyển đổi thật end-to-end qua `tools/convert_gemma4_lora.py`, rồi chạy qua `LlamaServerManager(..., llama_lora=...)` & `LlamaServerRunner` (`--moe-cache-fit --moe-cache-cpu-share 0.90` + `28,815` `logit_bias` + compact static glossary) trên `Ch.5` (`single-shot`) + `Ch.84` (`Chunk 0` & `Chunk 1`):
+
+| Cấu hình | Mô tả | Mục tiêu đo |
+| :--- | :--- | :--- |
+| **`C0_base_mtp_on`** | Không LoRA, bật MTP | Đường cơ sở tốc độ, `--moe-cache-mib`, MTP %, `cached_tokens` |
+| **`C1_2d_r16_zero`** | 2D Dense `r=16`, `B=0` | Kiểm chứng nạp sạch & bảo toàn phân phối gốc |
+| **`C2a_2d_r16_tiny`** / **`C2b_2d_r32_tiny`** / **`C2c_2d_r64_tiny`** | 2D Dense (`1e-4` khác 0), rank `16 / 32 / 64` | Đo trần `--moe-cache-mib` và chi phí CUDA kernel theo bậc rank |
+| **`C3a_2d_perturbed_mtp_on`** vs **`C3b_2d_perturbed_mtp_off`** | 2D Dense nhiễu `~1.5%` chuẩn trọng số (`σ_A = 1/sqrt(ne0)`, `σ_B = 0.015 * sqrt(r) / alpha`) ở bậc rank tốt nhất từ `C2`, **Bật MTP** vs **Tắt MTP (`--llama-mtp-model none`)** | Xác định độ tụt MTP khi phân phối dịch chuyển thật và điểm cắt bật/tắt MTP |
+| **`C4_3d_experts_r8_probe`** | 3D MoE Expert LoRA (`r=8`, `ffn_gate_up_exps` + `ffn_down_exps`) | Kết luận dứt khoát `llama-server b13689 + --moe-cache-fit` có hỗ trợ 3D Expert LoRA không |
+
+### Quy tắc chọn cấu hình sang Pha 3 (ghi vào `docs/benchmarks/2026-12-25-gemma4-26b-step30-lora-smoketest.md`)
+- Giữ Bước 3.0 thuần kỹ thuật/hiệu năng (`$0`, `0` quota `agy`) để chốt Go/No-Go nhanh.
+- **Mặc định an toàn cho `A100 40GB` Spot:** chọn **2D Dense ở bậc rank cao nhất (`r=32` hoặc `r=64`, fallback `r=16`) giữ được `decode >= 65.0 tok/s`**.
+- **Ứng viên mở rộng 3D MoE Experts (`r=8`):** chỉ đưa vào Pha 3 nếu `C4_3d_experts_r8_probe` chạy ổn định `0` crash với `--moe-cache-fit` **và** giữ được `decode >= 60.0 tok/s`.
+- **NO-GO với `--lora` runtime (chuyển hướng Merge BF16):** nếu `C2/C3` crash khi chạy kèm `--moe-cache-fit` hoặc `decode < 45.0 tok/s` ở cả MTP ON lẫn MTP OFF.
 
 ---
 
@@ -160,11 +158,12 @@ Công cụ độc lập pure-Python (`struct`, `math`, `json`, `httpx`, 0 depend
 
 ### 7.1. Kiểm thử tự động offline + 6 quality gates
 - `tests/test_gguf_vocab.py`: kiểm chứng lọc CJK + Hangul + Kana, loại trừ `<0xXX>` và dấu câu.
-- `tests/test_llama_server_runner.py`: `_estimate_prompt_tokens` tách biệt CJK vs Việt/Latin, không còn fence ```` ```yaml ````, rule `4.` giữ dấu phân cảnh, cờ `--lora` và lỗi `LlamaServerUnavailableError` khi file LoRA thiếu.
+- `tests/test_llama_server_runner.py`: `_estimate_prompt_tokens` tách biệt Đông Á vs Việt/Latin, không còn fence ```` ```yaml ````, rule `4.` giữ dấu phân cảnh, cờ `--lora` và lỗi `LlamaServerUnavailableError` khi file LoRA thiếu.
 - `tests/test_hybrid_quality.py`: bắt ký tự Hangul/Kana trong `verify_chunk_translation`, `normalize_scene_dividers` (`***`/`---` → `————` khi raw dùng `—`), `dropped_content` (`ratio < 2.20` hoặc `< 50%` số đoạn khi `raw_paras >= 8`), `missing_scene_dividers` chẩn đoán.
-- `tests/test_hybrid_orchestrator.py` & `tests/test_orchestrator_models.py`: `_format_local_glossary_compact` bỏ `note` và giữ `ngôi kể`/`thoại`/`cấm`, `dropped_content` bỏ qua `repair_lines` đi thẳng sang chunk escalation, `llama_lora` trong `RunPolicy` & `--resume`, version `2.11.2`.
-- `tests/test_lora_smoketest.py`: test synthetic GGUF v3 base header → `inspect_gemma4_lora_targets` (bỏ tensor 3D & thiếu `attn_v` tầng global) → `write_synthetic_gguf_lora` (căn lề 32-byte, header metadata `adapter`/`lora`, shape `[ne0, rank]` & `[rank, ne1]`, `zero` vs `nonzero`) → `audit_hf_to_gguf_lora_mapping`.
-- Đạt đủ 6 quality gates: `uv lock --check --offline`, `pytest -q`, `ruff check`, `ruff format --check`, `tools/sync_harness_adapters.py --check`, `tools/check_privacy_hygiene.py`.
+- `tests/test_hybrid_orchestrator.py` & `tests/test_orchestrator_models.py`: `_format_local_glossary_compact` bỏ `note` và giữ `ngôi kể`/`thoại`/`cấm`, `dropped_content` bỏ qua `repair_lines` đi thẳng sang chunk escalation, `llama_lora` & `--llama-mtp-model none` trong `RunPolicy` & `--resume`, version `2.11.2`.
+- `tests/test_convert_gemma4_lora.py`: kiểm chứng `BF16/F32/F16` `.safetensors` reader, `map_peft_key_to_gguf` (bao gồm từ chối `vision_tower`), đối chiếu shape 2D & 3D với base GGUF, căn lề 32-byte và header GGUF v3 adapter.
+- `tests/test_lora_smoketest.py`: test synthetic mock PEFT → `convert_gemma4_lora` → `--moe-cache-mib` log parser → evaluator `select_phase3_recommendation`.
+- Đạt đủ 6 quality gates: `uv lock --check --offline`, `pytest -q`, `ruff check`, `ruff format --check`, `tools/sync_harness_adapters.py --check`, `tools/check_privacy_hygiene.py` (mở rộng `ruff` cho `tools/convert_gemma4_lora.py`).
 
 ### 7.2. Kiểm chứng thực tế tiết kiệm quota (`Ch.1081` + Bước 3.0)
 1. **Shadow test `Ch.1081` (`--hybrid-glossary-mode off --stop-after translate`, `0` token mining):**
