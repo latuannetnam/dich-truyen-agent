@@ -252,6 +252,28 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         default=False,
     )
+    orch.add_argument("--engine", choices=["agy", "hybrid"], default=None)
+    orch.add_argument("--llama-url", type=str, default=None)
+    orch.add_argument("--llama-bin", type=str, default=None)
+    orch.add_argument("--llama-model", type=str, default=None)
+    orch.add_argument("--llama-mtp-model", type=str, default=None)
+    orch.add_argument("--llama-n-cpu-moe", type=int, default=None)
+    orch.add_argument(
+        "--llama-no-autostart",
+        dest="llama_no_autostart",
+        action="store_true",
+        default=False,
+    )
+    orch.add_argument("--hybrid-chunk-threshold", type=int, default=None)
+    orch.add_argument("--hybrid-chunk-target", type=int, default=None)
+    orch.add_argument("--hybrid-max-local-cjk", type=int, default=None)
+    orch.add_argument(
+        "--hybrid-glossary-mode",
+        choices=["agy", "local", "off"],
+        default=None,
+    )
+    orch.add_argument("--hybrid-glossary-window-chapters", type=int, default=None)
+    orch.add_argument("--hybrid-glossary-batch-candidates", type=int, default=None)
     add_json_flag(orch)
 
     return parser
@@ -768,6 +790,36 @@ def run_orchestrate(args: argparse.Namespace) -> Any:
             exit_code=3,
         )
 
+    hybrid_overrides: dict[str, Any] = {}
+    if getattr(args, "llama_url", None) is not None:
+        hybrid_overrides["llama_url"] = args.llama_url
+    if getattr(args, "llama_bin", None) is not None:
+        hybrid_overrides["llama_bin"] = args.llama_bin
+    if getattr(args, "llama_model", None) is not None:
+        hybrid_overrides["llama_model"] = args.llama_model
+    if getattr(args, "llama_mtp_model", None) is not None:
+        hybrid_overrides["llama_mtp_model"] = args.llama_mtp_model
+    if getattr(args, "llama_n_cpu_moe", None) is not None:
+        hybrid_overrides["llama_n_cpu_moe"] = args.llama_n_cpu_moe
+    if getattr(args, "llama_no_autostart", False):
+        hybrid_overrides["llama_autostart"] = False
+    if getattr(args, "hybrid_chunk_threshold", None) is not None:
+        hybrid_overrides["hybrid_chunk_threshold_cjk"] = args.hybrid_chunk_threshold
+    if getattr(args, "hybrid_chunk_target", None) is not None:
+        hybrid_overrides["hybrid_chunk_target_cjk"] = args.hybrid_chunk_target
+    if getattr(args, "hybrid_max_local_cjk", None) is not None:
+        hybrid_overrides["hybrid_max_local_cjk"] = args.hybrid_max_local_cjk
+    if getattr(args, "hybrid_glossary_mode", None) is not None:
+        hybrid_overrides["hybrid_glossary_mode"] = args.hybrid_glossary_mode
+    if getattr(args, "hybrid_glossary_window_chapters", None) is not None:
+        hybrid_overrides["hybrid_glossary_window_chapters"] = (
+            args.hybrid_glossary_window_chapters
+        )
+    if getattr(args, "hybrid_glossary_batch_candidates", None) is not None:
+        hybrid_overrides["hybrid_glossary_batch_candidates"] = (
+            args.hybrid_glossary_batch_candidates
+        )
+
     if args.resume:
         # Check creation options
         if any(
@@ -872,7 +924,12 @@ def run_orchestrate(args: argparse.Namespace) -> Any:
                 exit_code=3,
             )
 
-        outcome = orchestrator.resume(workspace_root, decision=args.decision)
+        outcome = orchestrator.resume(
+            workspace_root,
+            decision=args.decision,
+            engine_override=getattr(args, "engine", None),
+            hybrid_overrides=hybrid_overrides or None,
+        )
     else:
         # Normal (start) execution
         start_at = args.start_at if args.start_at is not _UNSET else "auto"
@@ -1114,6 +1171,28 @@ def run_orchestrate(args: argparse.Namespace) -> Any:
                 explicit_auto_wait_5h=explicit_auto_wait,
                 env_file=PROJECT_ROOT / ".env",
             )
+            hybrid_cfg = OrchestratorConfig.resolve_hybrid_settings(
+                explicit_engine=getattr(args, "engine", None),
+                explicit_llama_url=getattr(args, "llama_url", None),
+                explicit_llama_bin=getattr(args, "llama_bin", None),
+                explicit_llama_model=getattr(args, "llama_model", None),
+                explicit_llama_mtp_model=getattr(args, "llama_mtp_model", None),
+                explicit_llama_n_cpu_moe=getattr(args, "llama_n_cpu_moe", None),
+                explicit_llama_autostart=(
+                    False if getattr(args, "llama_no_autostart", False) else None
+                ),
+                explicit_chunk_threshold=getattr(args, "hybrid_chunk_threshold", None),
+                explicit_chunk_target=getattr(args, "hybrid_chunk_target", None),
+                explicit_max_local_cjk=getattr(args, "hybrid_max_local_cjk", None),
+                explicit_glossary_mode=getattr(args, "hybrid_glossary_mode", None),
+                explicit_glossary_window_chapters=getattr(
+                    args, "hybrid_glossary_window_chapters", None
+                ),
+                explicit_glossary_batch_candidates=getattr(
+                    args, "hybrid_glossary_batch_candidates", None
+                ),
+                env_file=PROJECT_ROOT / ".env",
+            )
         except Exception as e:
             return RunOutcome(
                 status="blocked",
@@ -1159,6 +1238,7 @@ def run_orchestrate(args: argparse.Namespace) -> Any:
                 quota_floor_5h=effective_floor_5h,
                 quota_floor_weekly=effective_floor_weekly,
                 quota_auto_wait_5h=effective_auto_wait_5h,
+                **hybrid_cfg,
             )
         except Exception as e:
             return RunOutcome(

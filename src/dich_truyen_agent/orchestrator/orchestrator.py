@@ -25,6 +25,7 @@ from dich_truyen_agent.orchestrator.graph import GraphRunner
 from dich_truyen_agent.orchestrator.models import (
     OrchestratorConfig,
     RunOutcome,
+    RunPolicy,
     RunSummary,
 )
 from dich_truyen_agent.orchestrator.quota import (
@@ -445,8 +446,13 @@ class BookOrchestrator:
                             pass
 
         # Model validation preflight
-        if config.start_at not in ("qa", "export") and hasattr(
-            self.runner, "get_available_models"
+        skip_agy_preflight = config.engine == "hybrid" and (
+            config.hybrid_glossary_mode in ("local", "off")
+        )
+        if (
+            not skip_agy_preflight
+            and config.start_at not in ("qa", "export")
+            and hasattr(self.runner, "get_available_models")
         ):
             models_to_check: list[str] = []
             for candidate in (
@@ -546,6 +552,9 @@ class BookOrchestrator:
         self,
         workspace: Path | str,
         decision: str | bool | None = None,
+        *,
+        engine_override: str | None = None,
+        hybrid_overrides: dict[str, Any] | None = None,
         **kwargs: Any,
     ) -> RunOutcome:
         workspace_root = Path(workspace)
@@ -561,7 +570,12 @@ class BookOrchestrator:
                 exit_code=3,
             )
 
-        outcome = self._run_once_resume(workspace_root, decision=decision)
+        outcome = self._run_once_resume(
+            workspace_root,
+            decision=decision,
+            engine_override=engine_override,
+            hybrid_overrides=hybrid_overrides,
+        )
         if outcome.status == "quota_wait_5h":
             return self._supervise_quota_wait(workspace_root, outcome)
         return outcome
@@ -572,6 +586,8 @@ class BookOrchestrator:
         *,
         decision: str | bool | None = None,
         pending_wait_event: dict[str, Any] | None = None,
+        engine_override: str | None = None,
+        hybrid_overrides: dict[str, Any] | None = None,
     ) -> RunOutcome:
         ext_lock, legacy_lock = self._acquire_locks(workspace_root)
         if ext_lock is None:
@@ -768,7 +784,70 @@ class BookOrchestrator:
                 if val is not None:
                     config_kwargs[field_name] = val
 
+            prev_engine = str(policy.get("engine") or "agy")
+            for field_name in (
+                "engine",
+                "llama_url",
+                "llama_bin",
+                "llama_model",
+                "llama_mtp_model",
+                "llama_n_cpu_moe",
+                "llama_autostart",
+                "hybrid_chunk_threshold_cjk",
+                "hybrid_chunk_target_cjk",
+                "hybrid_max_local_cjk",
+                "hybrid_glossary_mode",
+                "hybrid_glossary_window_chapters",
+                "hybrid_glossary_batch_candidates",
+            ):
+                val = policy.get(field_name)
+                if val is not None:
+                    config_kwargs[field_name] = val
+
+            applied_overrides: dict[str, Any] = {}
+            if engine_override is not None:
+                config_kwargs["engine"] = engine_override
+                applied_overrides["engine"] = engine_override
+            if hybrid_overrides:
+                config_kwargs.update(hybrid_overrides)
+                applied_overrides.update(hybrid_overrides)
+
+            if config_kwargs.get("engine") == "hybrid" and (
+                prev_engine != "hybrid"
+                or any(
+                    not config_kwargs.get(k)
+                    for k in ("llama_bin", "llama_model", "llama_mtp_model")
+                )
+            ):
+                env_file = find_project_root(workspace_root) / ".env"
+                env_hybrid = OrchestratorConfig.resolve_hybrid_settings(
+                    env_file=env_file
+                )
+                for k in ("llama_bin", "llama_model", "llama_mtp_model", "llama_url"):
+                    if not config_kwargs.get(k) and env_hybrid.get(k):
+                        config_kwargs[k] = env_hybrid[k]
+
             config = OrchestratorConfig(**config_kwargs)
+            if applied_overrides:
+                summary["run_policy"] = RunPolicy.from_config(config).model_dump()
+                hs = summary.get("hybrid_summary")
+                if not isinstance(hs, dict):
+                    hs = {}
+                    summary["hybrid_summary"] = hs
+                hs["engine"] = config.engine
+                switches = hs.setdefault("engine_switches", [])
+                switches.append(
+                    {
+                        "timestamp": datetime.now(UTC).isoformat(),
+                        "from_engine": prev_engine,
+                        "to_engine": config.engine,
+                        "completed_chapters": _count_completed_translations(
+                            workspace_root
+                        ),
+                        "overrides": applied_overrides,
+                    }
+                )
+                summary_file.write_text(json.dumps(summary, indent=2), encoding="utf-8")
 
             tracer: ActivityTracer | None = None
             try:

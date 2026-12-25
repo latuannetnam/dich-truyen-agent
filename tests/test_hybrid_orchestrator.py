@@ -5,6 +5,8 @@ import json
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from dich_truyen_agent.checkpoints import approve_full_crawl
 from dich_truyen_agent.crawl_reports import build_crawl_report
 from dich_truyen_agent.glossary import _load_glossary
@@ -1107,3 +1109,493 @@ def test_crash_breaker_stops_immediately_when_restart_fails(tmp_path: Path) -> N
     assert out_b["error_code"] == "llama_server_unavailable"
     assert calls_b["n"] == 1
     assert mgr_b.restarted == 1
+
+
+def test_cli_allows_engine_override_on_resume_and_orchestrator_switches_both_ways(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dich_truyen_agent import cli
+    from dich_truyen_agent.orchestrator.orchestrator import BookOrchestrator
+    from dich_truyen_agent.orchestrator.models import RunOutcome
+
+    ws = _setup_workspace(tmp_path, {1: "陈平安" + "走" * 250})
+    captured: dict[str, Any] = {}
+
+    class _FakeOrch:
+        def resume(
+            self,
+            workspace_root: Path,
+            decision: str | None = None,
+            *,
+            engine_override: str | None = None,
+            hybrid_overrides: dict[str, Any] | None = None,
+        ) -> RunOutcome:
+            captured["engine_override"] = engine_override
+            captured["hybrid_overrides"] = hybrid_overrides
+            return RunOutcome(
+                status="completed",
+                run_id="00000000-0000-0000-0000-000000000001",
+                selected_span=("auto", "export"),
+                current_phase="export",
+                exit_code=0,
+            )
+
+    monkeypatch.setattr(cli, "BookOrchestrator", lambda: _FakeOrch())
+    args = cli.build_parser().parse_args(
+        [
+            "orchestrate",
+            "--workspace",
+            str(ws),
+            "--resume",
+            "--engine",
+            "hybrid",
+            "--hybrid-glossary-mode",
+            "local",
+            "--llama-n-cpu-moe",
+            "15",
+            "--llama-no-autostart",
+        ]
+    )
+    out = cli.run_orchestrate(args)
+    assert out.exit_code == 0
+    assert captured["engine_override"] == "hybrid"
+    assert captured["hybrid_overrides"]["hybrid_glossary_mode"] == "local"
+    assert captured["hybrid_overrides"]["llama_n_cpu_moe"] == 15
+    assert captured["hybrid_overrides"]["llama_autostart"] is False
+
+    # Now test real BookOrchestrator.resume() policy rewrite & engine_switches audit
+    orch = BookOrchestrator()
+    run_id = "11111111-1111-1111-1111-111111111111"
+    run_dir = ws / "reports" / "runs" / run_id
+    run_dir.mkdir(parents=True, exist_ok=True)
+    orch._save_manifest(
+        ws,
+        {
+            "current_run_id": run_id,
+            "status": "paused",
+            "start_at": "translate",
+            "stop_after": "translate",
+            "selected_span": ["translate", "translate"],
+        },
+    )
+    # Create minimal paused checkpoint & summary
+    summary = RunSummary(
+        run_id=run_id,
+        status="paused",
+        start_at="translate",
+        stop_after="translate",
+        selected_span=("translate", "translate"),
+        current_phase="translate",
+        requested_formats=["epub"],
+        run_policy={"engine": "agy"},
+    )
+    (run_dir / "run_summary.json").write_text(
+        summary.model_dump_json(indent=2), encoding="utf-8"
+    )
+    import sqlite3
+
+    sqlite3.connect(str(run_dir / "checkpoint.sqlite")).close()
+
+    monkeypatch.setattr(
+        "dich_truyen_agent.orchestrator.orchestrator.GraphRunner",
+        lambda **kw: type(
+            "GR",
+            (),
+            {
+                "graph": type(
+                    "G",
+                    (),
+                    {"get_state": lambda self, cfg: type("S", (), {"tasks": []})()},
+                )(),
+                "run": lambda self, resume_decision=None: RunOutcome(
+                    status="paused",
+                    run_id=run_id,
+                    selected_span=("translate", "translate"),
+                    current_phase="translate",
+                    exit_code=2,
+                ),
+            },
+        )(),
+    )
+
+    # agy -> hybrid
+    orch.resume(
+        ws, engine_override="hybrid", hybrid_overrides={"hybrid_glossary_mode": "off"}
+    )
+    saved = json.loads((run_dir / "run_summary.json").read_text(encoding="utf-8"))
+    assert saved["run_policy"]["engine"] == "hybrid"
+    assert saved["run_policy"]["hybrid_glossary_mode"] == "off"
+    assert saved["hybrid_summary"]["engine_switches"][-1]["from_engine"] == "agy"
+    assert saved["hybrid_summary"]["engine_switches"][-1]["to_engine"] == "hybrid"
+
+    # hybrid -> agy
+    orch.resume(ws, engine_override="agy")
+    saved2 = json.loads((run_dir / "run_summary.json").read_text(encoding="utf-8"))
+    assert saved2["run_policy"]["engine"] == "agy"
+    assert saved2["hybrid_summary"]["engine_switches"][-1]["from_engine"] == "hybrid"
+    assert saved2["hybrid_summary"]["engine_switches"][-1]["to_engine"] == "agy"
+
+
+def test_resume_switch_env_fallback_and_tracer_preserves_policy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sqlite3
+
+    from dich_truyen_agent.orchestrator.models import RunOutcome
+    from dich_truyen_agent.orchestrator.orchestrator import BookOrchestrator
+
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / "pyproject.toml").write_text("[project]\nname='t'\n", encoding="utf-8")
+    (proj / ".env").write_text(
+        "\n".join(
+            [
+                "DICH_TRUYEN_LLAMA_BIN=/ssd/llama-server",
+                "DICH_TRUYEN_LLAMA_MODEL=/ssd/model.gguf",
+                "DICH_TRUYEN_LLAMA_MTP_MODEL=/ssd/mtp.gguf",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    for key in (
+        "DICH_TRUYEN_LLAMA_BIN",
+        "DICH_TRUYEN_LLAMA_MODEL",
+        "DICH_TRUYEN_LLAMA_MTP_MODEL",
+        "DICH_TRUYEN_LLAMA_URL",
+    ):
+        monkeypatch.delenv(key, raising=False)
+
+    ws = _setup_workspace(proj, {1: "陈平安" + "走" * 250, 2: "陈平安" + "跑" * 250})
+    # Mark chapter 1 translation completed to verify completed_chapters audit
+    st_path = ws / "state.yaml"
+    from dich_truyen_agent.storage import load_yaml_model
+
+    st = load_yaml_model(st_path, BookState)
+    tpath = ws / "translations" / "0001-ch1.txt"
+    tpath.write_text("# Chương 1\n\nTrần Bình An bước đi.\n", encoding="utf-8")
+    st.chapters[0].translation = StageRecord(
+        status=StageStatus.COMPLETED,
+        canonical_path="translations/0001-ch1.txt",
+        sha256=sha256_file(tpath),
+    )
+    atomic_write_yaml(st_path, st)
+
+    orch = BookOrchestrator()
+    run_id = "22222222-2222-2222-2222-222222222222"
+    run_dir = ws / "reports" / "runs" / run_id
+    run_dir.mkdir(parents=True, exist_ok=True)
+    orch._save_manifest(
+        ws,
+        {
+            "current_run_id": run_id,
+            "status": "paused",
+            "start_at": "translate",
+            "stop_after": "translate",
+            "selected_span": ["translate", "translate"],
+        },
+    )
+    summary = RunSummary(
+        run_id=run_id,
+        status="paused",
+        start_at="translate",
+        stop_after="translate",
+        selected_span=("translate", "translate"),
+        current_phase="translate",
+        requested_formats=["epub"],
+        run_policy={"engine": "agy"},
+    )
+    (run_dir / "run_summary.json").write_text(
+        summary.model_dump_json(indent=2), encoding="utf-8"
+    )
+    conn = sqlite3.connect(str(run_dir / "checkpoint.sqlite"))
+    conn.close()
+
+    captured_cfg: dict[str, Any] = {}
+
+    def _fake_graph_runner(**kw: Any) -> Any:
+        captured_cfg["config"] = kw["config"]
+        tracer = kw["tracer"]
+
+        def _run(resume_decision: Any = None) -> RunOutcome:
+            # Simulate GraphRunner flushing tracer summary; must NOT clobber policy/switches
+            assert tracer is not None
+            tracer.write_summary()
+            return RunOutcome(
+                status="paused",
+                run_id=run_id,
+                selected_span=("translate", "translate"),
+                current_phase="translate",
+                exit_code=2,
+            )
+
+        return type(
+            "GR",
+            (),
+            {
+                "graph": type(
+                    "G",
+                    (),
+                    {"get_state": lambda self, cfg: type("S", (), {"tasks": []})()},
+                )(),
+                "run": _run,
+            },
+        )()
+
+    monkeypatch.setattr(
+        "dich_truyen_agent.orchestrator.orchestrator.GraphRunner",
+        _fake_graph_runner,
+    )
+
+    orch.resume(
+        ws,
+        engine_override="hybrid",
+        hybrid_overrides={"hybrid_glossary_mode": "local"},
+    )
+    assert captured_cfg["config"].llama_bin == "/ssd/llama-server"
+    assert captured_cfg["config"].llama_model == "/ssd/model.gguf"
+    assert captured_cfg["config"].llama_mtp_model == "/ssd/mtp.gguf"
+
+    saved = json.loads((run_dir / "run_summary.json").read_text(encoding="utf-8"))
+    assert saved["run_policy"]["engine"] == "hybrid"
+    assert saved["run_policy"]["llama_bin"] == "/ssd/llama-server"
+    assert saved["run_policy"]["llama_model"] == "/ssd/model.gguf"
+    assert saved["run_policy"]["llama_mtp_model"] == "/ssd/mtp.gguf"
+    assert saved["run_policy"]["hybrid_glossary_mode"] == "local"
+    assert saved["hybrid_summary"]["engine"] == "hybrid"
+    assert len(saved["hybrid_summary"]["engine_switches"]) == 1
+    sw = saved["hybrid_summary"]["engine_switches"][0]
+    assert sw["from_engine"] == "agy"
+    assert sw["to_engine"] == "hybrid"
+    assert sw["completed_chapters"] == 1
+    assert sw["overrides"] == {
+        "engine": "hybrid",
+        "hybrid_glossary_mode": "local",
+    }
+
+    # Same-engine hybrid resume with unset llama paths also falls back to .env
+    saved["run_policy"]["llama_bin"] = None
+    saved["run_policy"]["llama_model"] = None
+    saved["run_policy"]["llama_mtp_model"] = None
+    (run_dir / "run_summary.json").write_text(json.dumps(saved), encoding="utf-8")
+    orch.resume(ws)
+    assert captured_cfg["config"].llama_bin == "/ssd/llama-server"
+    assert captured_cfg["config"].llama_model == "/ssd/model.gguf"
+    assert captured_cfg["config"].llama_mtp_model == "/ssd/mtp.gguf"
+
+
+def test_cli_start_resolves_hybrid_flags_and_all_resume_overrides(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dich_truyen_agent import cli
+    from dich_truyen_agent.orchestrator.models import RunOutcome
+
+    ws = _setup_workspace(tmp_path, {1: "陈平安" + "走" * 250})
+    captured: dict[str, Any] = {}
+
+    class _FakeOrch:
+        def start(self, config: OrchestratorConfig) -> RunOutcome:
+            captured["config"] = config
+            return RunOutcome(
+                status="completed",
+                run_id="00000000-0000-0000-0000-000000000010",
+                selected_span=("auto", "export"),
+                current_phase="export",
+                exit_code=0,
+            )
+
+        def resume(
+            self,
+            workspace_root: Path,
+            decision: str | None = None,
+            *,
+            engine_override: str | None = None,
+            hybrid_overrides: dict[str, Any] | None = None,
+        ) -> RunOutcome:
+            captured["engine_override"] = engine_override
+            captured["hybrid_overrides"] = hybrid_overrides
+            return RunOutcome(
+                status="completed",
+                run_id="00000000-0000-0000-0000-000000000011",
+                selected_span=("auto", "export"),
+                current_phase="export",
+                exit_code=0,
+            )
+
+    monkeypatch.setattr(cli, "BookOrchestrator", lambda: _FakeOrch())
+    env_file = tmp_path / ".env"
+    env_file.write_text("DICH_TRUYEN_LLAMA_BIN=/env/llama\n", encoding="utf-8")
+    monkeypatch.setattr(cli, "PROJECT_ROOT", tmp_path)
+    for key in (
+        "DICH_TRUYEN_ENGINE",
+        "DICH_TRUYEN_LLAMA_URL",
+        "DICH_TRUYEN_LLAMA_BIN",
+        "DICH_TRUYEN_LLAMA_MODEL",
+        "DICH_TRUYEN_LLAMA_MTP_MODEL",
+        "DICH_TRUYEN_LLAMA_N_CPU_MOE",
+        "DICH_TRUYEN_LLAMA_AUTOSTART",
+        "DICH_TRUYEN_HYBRID_CHUNK_THRESHOLD",
+        "DICH_TRUYEN_HYBRID_CHUNK_TARGET",
+        "DICH_TRUYEN_HYBRID_MAX_LOCAL_CJK",
+        "DICH_TRUYEN_HYBRID_GLOSSARY_MODE",
+        "DICH_TRUYEN_HYBRID_GLOSSARY_WINDOW_CHAPTERS",
+        "DICH_TRUYEN_HYBRID_GLOSSARY_BATCH_CANDIDATES",
+    ):
+        monkeypatch.delenv(key, raising=False)
+
+    start_args = cli.build_parser().parse_args(
+        [
+            "orchestrate",
+            "--workspace",
+            str(ws),
+            "--engine",
+            "hybrid",
+            "--llama-url",
+            "http://127.0.0.1:9999",
+            "--llama-model",
+            "/cli/model.gguf",
+            "--llama-mtp-model",
+            "/cli/mtp.gguf",
+            "--llama-n-cpu-moe",
+            "17",
+            "--llama-no-autostart",
+            "--hybrid-chunk-threshold",
+            "7000",
+            "--hybrid-chunk-target",
+            "4500",
+            "--hybrid-max-local-cjk",
+            "20000",
+            "--hybrid-glossary-mode",
+            "local",
+            "--hybrid-glossary-window-chapters",
+            "12",
+            "--hybrid-glossary-batch-candidates",
+            "180",
+        ]
+    )
+    out_start = cli.run_orchestrate(start_args)
+    assert out_start.exit_code == 0
+    cfg = captured["config"]
+    assert cfg.engine == "hybrid"
+    assert cfg.llama_url == "http://127.0.0.1:9999"
+    assert cfg.llama_bin == "/env/llama"
+    assert cfg.llama_model == "/cli/model.gguf"
+    assert cfg.llama_mtp_model == "/cli/mtp.gguf"
+    assert cfg.llama_n_cpu_moe == 17
+    assert cfg.llama_autostart is False
+    assert cfg.hybrid_chunk_threshold_cjk == 7000
+    assert cfg.hybrid_chunk_target_cjk == 4500
+    assert cfg.hybrid_max_local_cjk == 20000
+    assert cfg.hybrid_glossary_mode == "local"
+    assert cfg.hybrid_glossary_window_chapters == 12
+    assert cfg.hybrid_glossary_batch_candidates == 180
+
+    resume_args = cli.build_parser().parse_args(
+        [
+            "orchestrate",
+            "--workspace",
+            str(ws),
+            "--resume",
+            "--engine",
+            "hybrid",
+            "--llama-url",
+            "http://127.0.0.1:8888",
+            "--llama-bin",
+            "/r/bin",
+            "--llama-model",
+            "/r/model.gguf",
+            "--llama-mtp-model",
+            "/r/mtp.gguf",
+            "--llama-n-cpu-moe",
+            "14",
+            "--llama-no-autostart",
+            "--hybrid-chunk-threshold",
+            "6000",
+            "--hybrid-chunk-target",
+            "3500",
+            "--hybrid-max-local-cjk",
+            "15000",
+            "--hybrid-glossary-mode",
+            "off",
+            "--hybrid-glossary-window-chapters",
+            "8",
+            "--hybrid-glossary-batch-candidates",
+            "100",
+        ]
+    )
+    out_resume = cli.run_orchestrate(resume_args)
+    assert out_resume.exit_code == 0
+    assert captured["engine_override"] == "hybrid"
+    assert captured["hybrid_overrides"] == {
+        "llama_url": "http://127.0.0.1:8888",
+        "llama_bin": "/r/bin",
+        "llama_model": "/r/model.gguf",
+        "llama_mtp_model": "/r/mtp.gguf",
+        "llama_n_cpu_moe": 14,
+        "llama_autostart": False,
+        "hybrid_chunk_threshold_cjk": 6000,
+        "hybrid_chunk_target_cjk": 3500,
+        "hybrid_max_local_cjk": 15000,
+        "hybrid_glossary_mode": "off",
+        "hybrid_glossary_window_chapters": 8,
+        "hybrid_glossary_batch_candidates": 100,
+    }
+
+
+def test_execute_start_skips_agy_preflight_when_purely_local(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dich_truyen_agent.orchestrator.models import RunOutcome
+    from dich_truyen_agent.orchestrator.orchestrator import BookOrchestrator
+
+    preflight_calls = {"n": 0}
+
+    class _SpyRunner:
+        def get_available_models(self) -> list[str]:
+            preflight_calls["n"] += 1
+            return ["gemini-4-neon-high"]
+
+    def _fake_gr(**kw: Any) -> Any:
+        return type(
+            "GR",
+            (),
+            {
+                "run": lambda self: RunOutcome(
+                    status="completed",
+                    run_id=kw["config"].run_id,
+                    selected_span=("translate", "translate"),
+                    current_phase="translate",
+                    exit_code=0,
+                )
+            },
+        )()
+
+    monkeypatch.setattr(
+        "dich_truyen_agent.orchestrator.orchestrator.GraphRunner", _fake_gr
+    )
+
+    for idx, (engine, gmode, expected_calls) in enumerate(
+        [
+            ("hybrid", "local", 0),
+            ("hybrid", "off", 0),
+            ("hybrid", "agy", 1),
+            ("agy", "off", 1),
+        ]
+    ):
+        preflight_calls["n"] = 0
+        ws = _setup_workspace(tmp_path / f"case-{idx}", {1: "陈平安" + "走" * 250})
+        orch = BookOrchestrator(runner=_SpyRunner())  # type: ignore[arg-type]
+        cfg = OrchestratorConfig(
+            workspace_root=ws,
+            engine=engine,
+            hybrid_glossary_mode=gmode,
+            global_model="gemini-4-neon-high",
+            start_at="translate",
+            stop_after="translate",
+        )
+        out = orch.start(cfg)
+        assert out.exit_code == 0
+        assert preflight_calls["n"] == expected_calls, (
+            f"engine={engine} gmode={gmode} expected {expected_calls} preflight calls, "
+            f"got {preflight_calls['n']}"
+        )
