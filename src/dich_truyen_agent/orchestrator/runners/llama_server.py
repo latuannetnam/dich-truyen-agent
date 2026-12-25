@@ -613,9 +613,10 @@ class LlamaServerRunner:
                         else None
                     ),
                 )
-        rejected = [
-            str(x).strip()
-            for x in (payload.get("rejected") or [])
-            if isinstance(x, str) and x.strip()
-        ]
+        raw_rejected = payload.get("rejected")
+        rejected = (
+            [x.strip() for x in raw_rejected if isinstance(x, str) and x.strip()]
+            if isinstance(raw_rejected, list)
+            else []
+        )
         return terms, rejected, res

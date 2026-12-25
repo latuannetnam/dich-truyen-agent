@@ -342,3 +342,29 @@ def test_runner_error_and_edge_cases() -> None:
         style_data={"name": "general"},
     )
     assert patches == [{"line": 2, "text": "Sửa đúng."}]
+
+
+@pytest.mark.parametrize("bad_rejected", ["说道", 123, True, {"term": "说道"}])
+def test_extract_glossary_local_ignores_non_list_rejected(
+    bad_rejected: Any,
+) -> None:
+    def handler(req: httpx.Request) -> httpx.Response:
+        content = json.dumps(
+            {"accepted": {}, "rejected": bad_rejected},
+            ensure_ascii=False,
+        )
+        return httpx.Response(
+            200, json={"choices": [{"message": {"content": content}}]}
+        )
+
+    runner = LlamaServerRunner(
+        base_url="http://127.0.0.1:1235",
+        transport=httpx.MockTransport(handler),
+    )
+    terms, rejected, _ = runner.extract_glossary_local(
+        chapter_id=4,
+        candidates=[{"term": "陈平安", "snippets": ["陈平安走去"]}],
+        existing_glossary_text="",
+    )
+    assert terms == {}
+    assert rejected == []
