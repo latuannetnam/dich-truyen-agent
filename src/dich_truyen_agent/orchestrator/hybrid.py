@@ -36,9 +36,13 @@ from dich_truyen_agent.orchestrator.hybrid_glossary import (
 )
 from dich_truyen_agent.orchestrator.hybrid_quality import (
     ChunkVerificationResult,
+    canonicalize_glossary_orthography,
+    check_glossary_adherence,
     clear_adherence_warning,
     normalize_chunk_quotes,
+    normalize_hybrid_chunk0_header,
     record_adherence_warning,
+    replace_residual_multiword_rejected_aliases,
     split_chapter_into_semantic_chunks,
     strip_duplicate_continuation_header,
     verify_chunk_translation,
@@ -117,6 +121,11 @@ def _ensure_hybrid_summary(summary: Any, engine: str) -> dict[str, Any]:
     hs.setdefault("local_avg_decode_tok_per_s", 0.0)
     hs.setdefault("local_avg_wall_seconds", 0.0)
     hs.setdefault("local_total_completion_tokens", 0)
+    hs.setdefault("local_total_prompt_tokens", 0)
+    hs.setdefault("local_total_cached_tokens", 0)
+    hs.setdefault("local_prompt_cache_hit_ratio", 0.0)
+    hs.setdefault("cjk_logit_bias_tokens", 0)
+    hs.setdefault("residual_alias_replacements", 0)
     return hs
 
 
@@ -151,7 +160,8 @@ def _is_adherence_acceptable(
 ) -> bool:
     """Accept <=2 missing glossary terms (and residual unbalanced quotes only after repair), never rejected aliases."""
     core_ok = (
-        ver.length_ratio_ok
+        ver.header_ok
+        and ver.length_ratio_ok
         and ver.cjk_char_count == 0
         and ver.rejected_alias_count == 0
         and len(ver.missing_terms) <= 2
@@ -203,6 +213,7 @@ class HybridTranslationPipeline:
         self.llama_runner = llama_runner or LlamaServerRunner(
             base_url=config.llama_url,
             timeout_seconds=float(config.translation_timeout_seconds),
+            llama_model=config.llama_model,
         )
         self._llama_started = False
         self._consecutive_crashes = 0
@@ -331,6 +342,20 @@ class HybridTranslationPipeline:
             if res.wall_seconds > 0:
                 self._wall_samples.append(res.wall_seconds)
             self.hs["local_total_completion_tokens"] += int(res.completion_tokens or 0)
+            prompt_tok = int(getattr(res, "prompt_tokens", 0) or 0)
+            cached_tok = int(getattr(res, "cached_tokens", 0) or 0)
+            self.hs["local_total_prompt_tokens"] += prompt_tok
+            self.hs["local_total_cached_tokens"] += cached_tok
+            total_prompt = self.hs["local_total_prompt_tokens"]
+            if total_prompt > 0:
+                self.hs["local_prompt_cache_hit_ratio"] = round(
+                    self.hs["local_total_cached_tokens"] / total_prompt, 4
+                )
+            bias_count = int(
+                getattr(self.llama_runner, "cjk_logit_bias_tokens", 0) or 0
+            )
+            if bias_count > 0:
+                self.hs["cjk_logit_bias_tokens"] = bias_count
             if self._decode_samples:
                 self.hs["local_avg_decode_tok_per_s"] = round(
                     sum(self._decode_samples) / len(self._decode_samples), 2
@@ -416,6 +441,19 @@ class HybridTranslationPipeline:
                 max(0.0, (res.ended_at - res.started_at).total_seconds()), 3
             )
         self.tracer.record_invocation(inv)
+
+    def _postprocess_chunk_text(
+        self, text: str, *, chapter_id: int, is_continuation: bool, ctx: Any
+    ) -> str:
+        cleaned = (
+            strip_duplicate_continuation_header(text)
+            if is_continuation
+            else normalize_hybrid_chunk0_header(text, chapter_id)
+        )
+        cleaned = normalize_cjk_punctuation(cleaned)
+        cleaned = normalize_chunk_quotes(cleaned)
+        cleaned = canonicalize_glossary_orthography(cleaned, ctx)
+        return cleaned
 
     def _append_chapter_log(self, entry: dict[str, Any]) -> None:
         self._chapters_log.parent.mkdir(parents=True, exist_ok=True)
@@ -987,6 +1025,10 @@ class HybridTranslationPipeline:
                         -CHAPTER_PREV_TAIL_CHARS:
                     ]
 
+                chapter_ctx = build_chapter_glossary_context(
+                    self.workspace_root, cid, raw_text
+                )
+                chapter_ctx_yaml = _format_glossary_yaml(chapter_ctx)
                 translated_chunks: list[str] = []
                 ch_adherence_warnings: list[dict[str, str]] = []
                 ch_escalated_chunks = 0
@@ -1002,11 +1044,12 @@ class HybridTranslationPipeline:
                     ctx_yaml = _format_glossary_yaml(ctx)
                     is_cont = idx > 0
                     res, stop = self._call_local_with_crash_breaker(
-                        lambda c=chunk_raw, cy=ctx_yaml, pt=prev_chunk_tail, ic=is_cont: (
+                        lambda c=chunk_raw, cy=ctx_yaml, scy=chapter_ctx_yaml, pt=prev_chunk_tail, ic=is_cont: (
                             self.llama_runner.translate_text(
                                 chapter_id=cid,
                                 style_data=style_data,
                                 glossary_context_text=cy,
+                                system_glossary_context_text=scy,
                                 prev_tail_text=pt,
                                 raw_text=c,
                                 is_continuation=ic,
@@ -1022,17 +1065,19 @@ class HybridTranslationPipeline:
                         subphase="chunk" if is_chunked else "translate",
                         res=res,
                     )
-                    text = res.content
-                    if is_cont:
-                        text = strip_duplicate_continuation_header(text)
-                    text = normalize_cjk_punctuation(text)
-                    text = normalize_chunk_quotes(text)
+                    text = self._postprocess_chunk_text(
+                        res.content,
+                        chapter_id=cid,
+                        is_continuation=is_cont,
+                        ctx=ctx,
+                    )
                     ver = verify_chunk_translation(
                         chunk_raw,
                         text,
                         ctx,
                         is_continuation=is_cont,
                         style_tone=style_tone,
+                        chapter_id=None if is_cont else cid,
                     )
 
                     has_bad_lines = 0 < len(ver.bad_lines) <= MAX_SURGICAL_BAD_LINES
@@ -1070,14 +1115,19 @@ class HybridTranslationPipeline:
                         )
                         if patches:
                             text = _apply_line_patches(text, patches)
-                        text = normalize_cjk_punctuation(text)
-                        text = normalize_chunk_quotes(text)
+                        text = self._postprocess_chunk_text(
+                            text,
+                            chapter_id=cid,
+                            is_continuation=is_cont,
+                            ctx=ctx,
+                        )
                         ver = verify_chunk_translation(
                             chunk_raw,
                             text,
                             ctx,
                             is_continuation=is_cont,
                             style_tone=style_tone,
+                            chapter_id=None if is_cont else cid,
                         )
                         if ver.ok or _is_adherence_acceptable(ver, after_repair=True):
                             self.hs["local_surgical_repairs"]["succeeded"] += 1
@@ -1089,12 +1139,12 @@ class HybridTranslationPipeline:
                         and len(ver.bad_lines) > MAX_SURGICAL_BAD_LINES
                         and _is_adherence_acceptable(ver, after_repair=True)
                     )
+                    chunk_missing_terms: list[dict[str, str]] = []
                     # Accept <=2 missing terms, residual modern pronouns, and residual unbalanced quotes after repair; escalate otherwise
                     if _is_adherence_acceptable(
                         ver, after_repair=repaired_attempted or skip_repair_quote_only
                     ):
-                        if ver.missing_terms:
-                            ch_adherence_warnings.extend(ver.missing_terms)
+                        chunk_missing_terms = ver.missing_terms
                     else:
                         esc_text, q_stop = self._escalate_chunk_to_agy(
                             chapter_id=cid,
@@ -1112,16 +1162,94 @@ class HybridTranslationPipeline:
                         if esc_text is None:
                             need_full_agy = True
                             break
-                        text = (
-                            strip_duplicate_continuation_header(esc_text)
-                            if is_cont
-                            else esc_text
+                        text = self._postprocess_chunk_text(
+                            esc_text,
+                            chapter_id=cid,
+                            is_continuation=is_cont,
+                            ctx=ctx,
                         )
-                        text = normalize_cjk_punctuation(text)
-                        text = normalize_chunk_quotes(text)
+                        esc_ver = verify_chunk_translation(
+                            chunk_raw,
+                            text,
+                            ctx,
+                            is_continuation=is_cont,
+                            style_tone=style_tone,
+                            chapter_id=None if is_cont else cid,
+                        )
+                        if (
+                            not esc_ver.ok
+                            and esc_ver.length_ratio_ok
+                            and 0 < len(esc_ver.bad_lines) <= MAX_SURGICAL_BAD_LINES
+                        ):
+                            self.hs["local_surgical_repairs"]["attempted"] += 1
+                            (esc_patches, esc_rep_res), stop = (
+                                self._call_local_with_crash_breaker(
+                                    lambda bl=esc_ver.bad_lines, cy=ctx_yaml, mt=esc_ver.missing_terms, tl=text.splitlines(), rt=chunk_raw: (
+                                        self.llama_runner.repair_lines(
+                                            chapter_id=cid,
+                                            bad_lines=bl,
+                                            glossary_context_text=cy,
+                                            style_data=style_data,
+                                            missing_terms=mt or None,
+                                            translated_lines=tl,
+                                            raw_text=rt,
+                                        )
+                                    )
+                                )
+                            )
+                            if stop is not None:
+                                if _is_pause_stop(stop):
+                                    self._release_attempt(cid)
+                                return stop
+                            self._record_local_invocation(
+                                chapter_id=cid,
+                                subphase="local_repair",
+                                res=esc_rep_res,
+                            )
+                            if esc_patches:
+                                text = _apply_line_patches(text, esc_patches)
+                            text = self._postprocess_chunk_text(
+                                text,
+                                chapter_id=cid,
+                                is_continuation=is_cont,
+                                ctx=ctx,
+                            )
+                            esc_ver = verify_chunk_translation(
+                                chunk_raw,
+                                text,
+                                ctx,
+                                is_continuation=is_cont,
+                                style_tone=style_tone,
+                                chapter_id=None if is_cont else cid,
+                            )
+                            if esc_ver.ok or _is_adherence_acceptable(
+                                esc_ver, after_repair=True
+                            ):
+                                self.hs["local_surgical_repairs"]["succeeded"] += 1
+                        if (
+                            not esc_ver.header_ok
+                            or not esc_ver.length_ratio_ok
+                            or esc_ver.cjk_char_count > 0
+                        ):
+                            need_full_agy = True
+                            break
+                        chunk_missing_terms = esc_ver.missing_terms
                         ch_escalated_chunks += 1
                         self.hs["local_chunks"]["escalated_to_agy"] += 1
 
+                    text, replaced_aliases = (
+                        replace_residual_multiword_rejected_aliases(text, ctx)
+                    )
+                    if replaced_aliases > 0:
+                        self.hs["residual_alias_replacements"] += replaced_aliases
+                    if chunk_missing_terms:
+                        remaining_missing = (
+                            check_glossary_adherence(chunk_raw, text, ctx).missing_terms
+                            if replaced_aliases > 0
+                            else chunk_missing_terms
+                        )
+                        if remaining_missing:
+                            ch_adherence_warnings.extend(remaining_missing)
                     translated_chunks.append(text.strip())
                     prev_chunk_tail = text[-LOCAL_CHUNK_PREV_TAIL_CHARS:]
 

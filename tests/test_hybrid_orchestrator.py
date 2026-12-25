@@ -2273,3 +2273,337 @@ def test_residual_unbalanced_multiline_quote_repairs_first_then_promotes_without
     promoted = (ws / "translations" / "0001-ch1.txt").read_text(encoding="utf-8")
     assert "“Được.”" in promoted
     assert "“Tốt”" in promoted
+
+
+def _setup_workspace_with_completed_prefix(
+    tmp_path: Path,
+    target_cid: int,
+    target_raw: str,
+    *,
+    tone: str = "archaic",
+    conflicts: list[GlossaryConflict] | None = None,
+) -> Path:
+    from dich_truyen_agent.storage import load_yaml_model
+
+    chapters = {cid: "陈平安" + "走" * 50 for cid in range(1, target_cid)}
+    chapters[target_cid] = target_raw
+    ws = _setup_workspace(tmp_path, chapters, tone=tone, conflicts=conflicts)
+    st_path = ws / "state.yaml"
+    st = load_yaml_model(st_path, BookState)
+    for entry in st.chapters:
+        if entry.chapter_id < target_cid:
+            tname = f"{entry.chapter_id:04d}-ch{entry.chapter_id}.txt"
+            tpath = ws / "translations" / tname
+            tpath.write_text(
+                f"# Chương {entry.chapter_id}: Trước\n\nTrần Bình An bước đi.\n",
+                encoding="utf-8",
+            )
+            entry.translation = StageRecord(
+                status=StageStatus.COMPLETED,
+                canonical_path=f"translations/{tname}",
+                sha256=sha256_file(tpath),
+            )
+    atomic_write_yaml(st_path, st)
+    return ws
+
+
+def test_hybrid_static_chapter_glossary_and_oversized_fallback(
+    tmp_path: Path,
+) -> None:
+    raw = "\n\n".join(
+        ["陈平安" + "甲" * 1800, "剑气" + "乙" * 1800, "青云宗" + "丙" * 1800]
+    )
+    ws = _setup_workspace_with_completed_prefix(tmp_path, 4, raw)
+    run_dir = ws / "reports" / "runs" / "11111111-1111-4111-8111-111111111111"
+    run_dir.mkdir(parents=True)
+    cfg = OrchestratorConfig(
+        run_id="11111111-1111-4111-8111-111111111111",
+        workspace_root=ws,
+        engine="hybrid",
+        seed_chapters=0,
+        hybrid_chunk_threshold_cjk=3000,
+        hybrid_chunk_target_cjk=2500,
+        hybrid_glossary_mode="off",
+        stop_after="translate",
+    )
+    summary = RunSummary(
+        run_id=cfg.run_id,
+        start_at="translate",
+        stop_after="translate",
+        selected_span=("translate", "translate"),
+        current_phase="translate",
+        requested_formats=[],
+    )
+    tracer = ActivityTracer(run_dir, summary)
+    journal = AttemptJournal(run_dir / "attempts.sqlite")
+    seen_calls: list[dict[str, Any]] = []
+
+    class _FakeMgr:
+        def start(self) -> None:
+            pass
+
+        def stop(self) -> None:
+            pass
+
+    class _FakeRunner:
+        cjk_logit_bias_tokens = 20572
+
+        def translate_text(self, **kwargs: Any) -> LocalCompletionResult:
+            seen_calls.append(kwargs)
+            idx = len(seen_calls) - 1
+            body = "Trần Bình An cầm Kiếm Khí tới Thanh Vân Tông. " * 110
+            content = f"# Chương 4: Thử\n\n{body}" if idx == 0 else body
+            return LocalCompletionResult(
+                content=content,
+                wall_seconds=1.0,
+                prompt_tokens=1000,
+                cached_tokens=0 if idx == 0 else 650,
+                completion_tokens=400,
+                decode_tok_per_s=82.0,
+            )
+
+        def repair_lines(
+            self, **kwargs: Any
+        ) -> tuple[list[dict[str, Any]], LocalCompletionResult]:
+            return [], LocalCompletionResult(content="{}", wall_seconds=0.1)
+
+    pipe = HybridTranslationPipeline(
+        config=cfg,
+        workspace_root=ws,
+        run_dir=run_dir,
+        tracer=tracer,
+        journal=journal,
+        llama_manager=_FakeMgr(),
+        llama_runner=_FakeRunner(),
+    )
+    res = pipe.run_translation_loop()
+    assert res["status"] == "completed"
+    assert len(seen_calls) >= 2
+    sys_gloss_values = [c["system_glossary_context_text"] for c in seen_calls]
+    assert sys_gloss_values[0] and len(set(sys_gloss_values)) == 1
+    assert "陈平安" in sys_gloss_values[0]
+    assert "剑气" in sys_gloss_values[0]
+    assert "青云宗" in sys_gloss_values[0]
+    assert tracer.summary.hybrid_summary["local_total_prompt_tokens"] >= 2000
+    assert tracer.summary.hybrid_summary["local_total_cached_tokens"] >= 650
+    assert tracer.summary.hybrid_summary["local_prompt_cache_hit_ratio"] > 0.0
+    assert tracer.summary.hybrid_summary["cjk_logit_bias_tokens"] == 20572
+
+
+def test_hybrid_post_escalation_repair_and_residual_alias_safety_net(
+    tmp_path: Path,
+) -> None:
+    raw = "陈平安" + "走" * 350
+    ws = _setup_workspace_with_completed_prefix(
+        tmp_path,
+        4,
+        raw,
+        conflicts=[
+            GlossaryConflict(
+                term="陈平安",
+                existing_translation="Trần Bình An",
+                existing_source="manual",
+                proposed_translation="Trần An",
+                proposed_source="chapter_1_proposal",
+                chapter_id=1,
+            )
+        ],
+    )
+    run_dir = ws / "reports" / "runs" / "22222222-2222-4222-8222-222222222222"
+    run_dir.mkdir(parents=True)
+    cfg = OrchestratorConfig(
+        run_id="22222222-2222-4222-8222-222222222222",
+        workspace_root=ws,
+        engine="hybrid",
+        seed_chapters=0,
+        hybrid_glossary_mode="off",
+        stop_after="translate",
+    )
+    summary = RunSummary(
+        run_id=cfg.run_id,
+        start_at="translate",
+        stop_after="translate",
+        selected_span=("translate", "translate"),
+        current_phase="translate",
+        requested_formats=[],
+    )
+    tracer = ActivityTracer(run_dir, summary)
+    journal = AttemptJournal(run_dir / "attempts.sqlite")
+    repairs = {"n": 0}
+
+    class _FakeMgr:
+        def start(self) -> None:
+            pass
+
+        def stop(self) -> None:
+            pass
+
+    class _FakeRunner:
+        cjk_logit_bias_tokens = 0
+
+        def translate_text(self, **kwargs: Any) -> LocalCompletionResult:
+            # Mismatched source ordinal header + persistent multi-word rejected alias
+            body = "Trần An bước đi thật nhanh giữa màn đêm. " * 25
+            return LocalCompletionResult(
+                content=f"# Chương 999: Đêm Dài\n\n{body}",
+                wall_seconds=1.0,
+                prompt_tokens=300,
+                completion_tokens=200,
+                decode_tok_per_s=80.0,
+            )
+
+        def repair_lines(
+            self, **kwargs: Any
+        ) -> tuple[list[dict[str, Any]], LocalCompletionResult]:
+            repairs["n"] += 1
+            return [], LocalCompletionResult(
+                content='{"patches": []}', wall_seconds=0.1
+            )
+
+    class _FakeEscSession:
+        def send_turn(self, prompt: str, timeout_seconds: float = 60.0) -> Any:
+            import re
+            from types import SimpleNamespace
+
+            m = re.search(r"output_txt:\s*(\S+)", prompt)
+            assert m is not None
+            body = "Trần An bước đi trong sương mù lạnh giá. " * 25
+            Path(m.group(1)).write_text(
+                f"# Chương 999: Đêm Dài\n\n{body}", encoding="utf-8"
+            )
+            return SimpleNamespace(
+                exit_code=0, timed_out=False, cancelled=False, data={}
+            )
+
+        def close(self) -> None:
+            pass
+
+    class _FakeAgy:
+        def open_translation_session(self, **kwargs: Any) -> _FakeEscSession:
+            return _FakeEscSession()
+
+    pipe = HybridTranslationPipeline(
+        config=cfg,
+        workspace_root=ws,
+        run_dir=run_dir,
+        tracer=tracer,
+        journal=journal,
+        agy_runner=_FakeAgy(),
+        llama_manager=_FakeMgr(),
+        llama_runner=_FakeRunner(),
+    )
+    res = pipe.run_translation_loop()
+    assert res["status"] == "completed"
+    # Never fell through to Step 4 chapter_escalated
+    assert (
+        tracer.summary.hybrid_summary["agy_chapters_routed"]["chapter_escalated"] == 0
+    )
+    assert tracer.summary.hybrid_summary["residual_alias_replacements"] >= 1
+    out_text = (ws / "translations" / "0004-ch4.txt").read_text(encoding="utf-8")
+    assert out_text.startswith("# Chương 4: Đêm Dài\n\n")
+    assert "Trần An" not in out_text
+    assert "Trần Bình An" in out_text
+    assert repairs["n"] == 2
+    assert not (ws / "reports" / "glossary-adherence-warnings.yaml").is_file()
+
+
+def test_hybrid_post_escalation_cjk_residue_falls_back_and_passes_llama_model(
+    tmp_path: Path,
+) -> None:
+    ws = _setup_workspace_with_completed_prefix(tmp_path, 4, "陈平安" + "走" * 350)
+    cfg_default = OrchestratorConfig(
+        run_id="33333333-3333-4333-8333-333333333333",
+        workspace_root=ws,
+        engine="hybrid",
+        seed_chapters=0,
+        hybrid_glossary_mode="off",
+        llama_model="/tmp/fake-model.gguf",
+    )
+    run_dir_def = ws / "reports" / "runs" / cfg_default.run_id
+    run_dir_def.mkdir(parents=True)
+    summary_def = RunSummary(
+        run_id=cfg_default.run_id,
+        start_at="translate",
+        stop_after="translate",
+        selected_span=("translate", "translate"),
+        current_phase="translate",
+        requested_formats=[],
+    )
+    pipe_def = HybridTranslationPipeline(
+        config=cfg_default,
+        workspace_root=ws,
+        run_dir=run_dir_def,
+        tracer=ActivityTracer(run_dir_def, summary_def),
+        journal=AttemptJournal(run_dir_def / "attempts.sqlite"),
+        llama_manager=_FakeManager(),
+    )
+    assert pipe_def.llama_runner.llama_model == Path("/tmp/fake-model.gguf")
+
+    cfg = OrchestratorConfig(
+        run_id="44444444-4444-4444-8444-444444444444",
+        workspace_root=ws,
+        engine="hybrid",
+        seed_chapters=0,
+        hybrid_glossary_mode="off",
+        stop_after="translate",
+    )
+    repairs = {"n": 0}
+    full_ch_calls = {"n": 0}
+
+    def _tr_fn(**kw: Any) -> LocalCompletionResult:
+        # Unrepairable CJK residue on line 3
+        body = "Trần Bình An 走 trong đêm. " * 25
+        return LocalCompletionResult(
+            content=f"# Chương 4: Đêm\n\n{body}",
+            wall_seconds=1.0,
+            prompt_tokens=200,
+            completion_tokens=150,
+            decode_tok_per_s=70.0,
+        )
+
+    def _rep_fn(**kw: Any) -> tuple[list[dict[str, Any]], LocalCompletionResult]:
+        repairs["n"] += 1
+        return [], LocalCompletionResult(content='{"patches": []}', wall_seconds=0.1)
+
+    class _FakeAgy:
+        def open_translation_session(self, **kw: Any) -> Any:
+            return self
+
+        def send_turn(self, prompt: str, timeout_seconds: float = 600.0) -> Any:
+            import re
+
+            m_esc = re.search(r"output_txt:\s*(\S+)", prompt)
+            if m_esc is not None:
+                body = "Trần Bình An 走 giữa sương mù. " * 25
+                Path(m_esc.group(1)).write_text(
+                    f"# Chương 4: Đêm\n\n{body}", encoding="utf-8"
+                )
+                return _make_turn_result()
+            m_full = re.search(r"staged_txt:\s*(\S+)", prompt)
+            assert m_full is not None
+            full_ch_calls["n"] += 1
+            body = "Trần Bình An bước đi giữa sương mù. " * 25
+            Path(m_full.group(1)).write_text(
+                f"# Chương 4: Đêm\n\n{body}", encoding="utf-8"
+            )
+            return _make_turn_result()
+
+        def close(self) -> None:
+            pass
+
+    pipe, tracer, _ = _make_pipeline(
+        ws,
+        cfg,
+        _FakeManager(),
+        _FakeLocalRunner(_tr_fn, repair_fn=_rep_fn),
+        agy_runner=_FakeAgy(),
+    )
+    res = pipe.run_translation_loop()
+    assert res["status"] == "completed"
+    assert repairs["n"] == 2
+    assert full_ch_calls["n"] == 1
+    assert (
+        tracer.summary.hybrid_summary["agy_chapters_routed"]["chapter_escalated"] == 1
+    )
+    out_text = (ws / "translations" / "0004-ch4.txt").read_text(encoding="utf-8")
+    assert "走" not in out_text
