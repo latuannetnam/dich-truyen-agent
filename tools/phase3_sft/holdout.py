@@ -82,13 +82,12 @@ def split_train_val_by_chapter(
         groups[key].append(rec)
     for key in sorted(groups):
         tasks = [str(r.get("task") or "translate_single") for r in groups[key]]
-        primary = max(set(tasks), key=tasks.count)
+        primary = max(sorted(set(tasks)), key=tasks.count)
         by_primary_task[primary].append(key)
 
     rng = random.Random(seed)
     total = len(records)
     val_keys: set[tuple[str, int]] = set()
-    val_count = 0
     for task_name in sorted(by_primary_task):
         keys = list(by_primary_task[task_name])
         rng.shuffle(keys)
@@ -102,7 +101,6 @@ def split_train_val_by_chapter(
                 break
             val_keys.add(key)
             picked += len(groups[key])
-            val_count += len(groups[key])
 
     train_out: list[dict[str, Any]] = []
     val_out: list[dict[str, Any]] = []

@@ -100,3 +100,30 @@ def test_split_train_val_by_chapter_keeps_chunks_together() -> None:
     train_groups = {(r["book"], r["chapter_id"]) for r in train}
     val_groups = {(r["book"], r["chapter_id"]) for r in val}
     assert train_groups.isdisjoint(val_groups)
+
+
+def test_split_train_val_by_chapter_deterministic_on_tied_tasks() -> None:
+    records = []
+    for ch in range(100, 120):
+        records.append(
+            {
+                "id": f"kiem-lai:ch{ch:04d}:c0",
+                "task": "translate_chunk0",
+                "book": "kiem-lai",
+                "chapter_id": ch,
+                "chunk_idx": 0,
+            }
+        )
+        records.append(
+            {
+                "id": f"kiem-lai:ch{ch:04d}:c1",
+                "task": "translate_cont",
+                "book": "kiem-lai",
+                "chapter_id": ch,
+                "chunk_idx": 1,
+            }
+        )
+    train1, val1 = split_train_val_by_chapter(records, val_target=8, seed=20261225)
+    train2, val2 = split_train_val_by_chapter(records, val_target=8, seed=20261225)
+    assert [r["id"] for r in train1] == [r["id"] for r in train2]
+    assert [r["id"] for r in val1] == [r["id"] for r in val2]
