@@ -1446,6 +1446,32 @@ def build_orchestrator_graph(
         run_id = state["run_id"]
         run_dir = Path(state["run_dir"])
 
+        if config is not None and config.engine == "hybrid":
+            from dich_truyen_agent.orchestrator.hybrid import HybridTranslationPipeline
+
+            active_j = journal or AttemptJournal(run_dir / "attempts.json")
+            hybrid_pipe = HybridTranslationPipeline(
+                config=config,
+                workspace_root=workspace_root,
+                run_dir=run_dir,
+                tracer=tracer
+                or ActivityTracer(
+                    run_dir,
+                    RunSummary(
+                        run_id=run_id,
+                        start_at=config.start_at,
+                        stop_after=config.stop_after,
+                        selected_span=(config.start_at, config.stop_after),
+                        current_phase="translate",
+                        requested_formats=config.formats,
+                    ),
+                ),
+                journal=active_j,
+                agy_runner=runner,
+                quota_guard=active_quota_guard,
+            )
+            return hybrid_pipe.run_translation_loop()
+
         if journal is None:
             active_journal = AttemptJournal(run_dir / "attempts.json")
         else:

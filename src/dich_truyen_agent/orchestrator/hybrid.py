@@ -1,0 +1,1063 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from dich_truyen_agent.glossary import (
+    _load_glossary,
+    build_chapter_glossary_context,
+    clear_glossary_caches,
+    prepare_glossary_merge,
+    validate_staged_glossary_consistency,
+    write_chapter_glossary_context,
+)
+from dich_truyen_agent.models import (
+    BookState,
+    ChapterCatalog,
+    OperationStatus,
+    StageStatus,
+    TranslationSettings,
+)
+from dich_truyen_agent.orchestrator.attempts import AttemptJournal
+from dich_truyen_agent.orchestrator.hybrid_glossary import (
+    PreWindowGlossaryMiner,
+    append_rejected_candidates,
+    extract_window_glossary_candidates,
+    is_chapter_in_mined_window,
+    load_rejected_candidates,
+    record_mined_window,
+)
+from dich_truyen_agent.orchestrator.hybrid_quality import (
+    ChunkVerificationResult,
+    record_adherence_warning,
+    split_chapter_into_semantic_chunks,
+    strip_duplicate_continuation_header,
+    verify_chunk_translation,
+)
+from dich_truyen_agent.orchestrator.models import OrchestratorConfig
+from dich_truyen_agent.orchestrator.quota import UltraQuotaGuard
+from dich_truyen_agent.orchestrator.runners import resolve_model_for_phase
+from dich_truyen_agent.orchestrator.runners.llama_server import (
+    LlamaServerCrashError,
+    LlamaServerManager,
+    LlamaServerRunner,
+    LlamaServerUnavailableError,
+)
+from dich_truyen_agent.orchestrator.session_budget import count_cjk_chars
+from dich_truyen_agent.orchestrator.tracer import ActivityTracer
+from dich_truyen_agent.paths import find_project_root, workspace_paths
+from dich_truyen_agent.storage import (
+    atomic_write_text,
+    atomic_write_yaml,
+    load_yaml_model,
+)
+from dich_truyen_agent.text_norm import (
+    normalize_cjk_punctuation,
+    normalize_staged_chapter_header,
+)
+from dich_truyen_agent.workspace import (
+    get_staging_paths,
+    next_translation_work_item,
+    promote_chapter_translation,
+    recover_chapter_promotion,
+    verify_staged_chapter,
+)
+
+MAX_CONSECUTIVE_LOCAL_CRASHES = 3
+MAX_SURGICAL_BAD_LINES = 15
+LOCAL_CHUNK_PREV_TAIL_CHARS = 1500
+CHAPTER_PREV_TAIL_CHARS = 2500
+ESCALATION_ROTATE_TOKENS = 120_000
+_PAUSE_STATUSES = frozenset({"paused", "quota_wait_5h"})
+
+
+def _ensure_hybrid_summary(summary: Any, engine: str) -> dict[str, Any]:
+    hs = summary.hybrid_summary
+    if not isinstance(hs, dict):
+        hs = {}
+        summary.hybrid_summary = hs
+    hs.setdefault("engine", engine)
+    hs.setdefault("engine_switches", [])
+    hs.setdefault("local_chapters_promoted", {"single_shot": 0, "chunked": 0})
+    hs.setdefault("local_chunks", {"total": 0, "repaired": 0, "escalated_to_agy": 0})
+    hs.setdefault("local_surgical_repairs", {"attempted": 0, "succeeded": 0})
+    hs.setdefault("glossary_adherence_warnings", 0)
+    hs.setdefault(
+        "agy_chapters_routed",
+        {
+            "seed": 0,
+            "extreme_length": 0,
+            "chunk_escalated": 0,
+            "chapter_escalated": 0,
+        },
+    )
+    hs.setdefault(
+        "glossary_windows_mined",
+        {
+            "windows": 0,
+            "candidates_sent": 0,
+            "terms_accepted": 0,
+            "candidates_rejected": 0,
+            "warnings": 0,
+        },
+    )
+    hs.setdefault("local_avg_decode_tok_per_s", 0.0)
+    hs.setdefault("local_avg_wall_seconds", 0.0)
+    hs.setdefault("local_total_completion_tokens", 0)
+    return hs
+
+
+def _format_glossary_yaml(ctx: Any) -> str:
+    if not getattr(ctx, "terms", None):
+        return ""
+    payload = {
+        term: {
+            k: v
+            for k, v in entry.model_dump(mode="json").items()
+            if k != "source"
+            and v is not None
+            and v != []
+            and not (k == "is_canonical" and v is False)
+        }
+        for term, entry in ctx.terms.items()
+    }
+    return yaml.safe_dump(payload, allow_unicode=True, sort_keys=False)
+
+
+def _apply_line_patches(text: str, patches: list[dict[str, Any]]) -> str:
+    lines = text.splitlines()
+    for p in patches:
+        idx = int(p["line"]) - 1
+        if 0 <= idx < len(lines):
+            lines[idx] = str(p["text"])
+    return "\n".join(lines)
+
+
+def _is_adherence_acceptable(ver: ChunkVerificationResult) -> bool:
+    """Accept <=2 missing glossary terms and residual modern pronouns after repair, never rejected aliases."""
+    return (
+        ver.length_ratio_ok
+        and ver.cjk_char_count == 0
+        and not ver.quote_unbalanced
+        and ver.rejected_alias_count == 0
+        and len(ver.missing_terms) <= 2
+    )
+
+
+def _is_pause_stop(stop: dict[str, Any] | None) -> bool:
+    return stop is not None and stop.get("status") in _PAUSE_STATUSES
+
+
+class HybridTranslationPipeline:
+    """Orchestrates hybrid translation combining loopback llama-server and agy."""
+
+    def __init__(
+        self,
+        *,
+        config: OrchestratorConfig,
+        workspace_root: Path,
+        run_dir: Path,
+        tracer: ActivityTracer,
+        journal: AttemptJournal,
+        agy_runner: Any = None,
+        quota_guard: UltraQuotaGuard | None = None,
+        llama_manager: Any = None,
+        llama_runner: Any = None,
+    ) -> None:
+        self.config = config
+        self.workspace_root = Path(workspace_root)
+        self.paths = workspace_paths(
+            self.workspace_root.parent, self.workspace_root.name
+        )
+        self.run_dir = Path(run_dir)
+        self.tracer = tracer
+        self.journal = journal
+        self.agy_runner = agy_runner
+        self.quota_guard = quota_guard
+        self.llama_manager = llama_manager or LlamaServerManager(
+            base_url=config.llama_url,
+            llama_bin=config.llama_bin,
+            llama_model=config.llama_model,
+            llama_mtp_model=config.llama_mtp_model,
+            n_cpu_moe=config.llama_n_cpu_moe,
+            autostart=config.llama_autostart,
+            log_path=self.run_dir / "harness" / "llama_server.log",
+        )
+        self.llama_runner = llama_runner or LlamaServerRunner(
+            base_url=config.llama_url,
+            timeout_seconds=float(config.translation_timeout_seconds),
+        )
+        self._llama_started = False
+        self._consecutive_crashes = 0
+        self._esc_session: Any = None
+        self._esc_context_tokens = 0
+        self._mining_session_owner: PreWindowGlossaryMiner | None = None
+        self._decode_samples: list[float] = []
+        self._wall_samples: list[float] = []
+        self._chapters_log = self.run_dir / "hybrid-chapters.jsonl"
+        self.hs = _ensure_hybrid_summary(self.tracer.summary, "hybrid")
+        self.hs["engine"] = "hybrid"
+
+    def _load_style_data(self) -> dict[str, Any]:
+        if not self.paths.style.is_file():
+            return {"name": "general", "tone": "neutral"}
+        loaded = yaml.safe_load(self.paths.style.read_text(encoding="utf-8"))
+        return loaded if isinstance(loaded, dict) else {"name": "general", "tone": ""}
+
+    def _attempt_limit(self) -> int:
+        return max(self.config.max_chapter_attempts, 3) + 1
+
+    def _reserve_attempt(self, chapter_id: int) -> dict[str, Any] | None:
+        try:
+            self.journal.reserve(
+                self.config.run_id, chapter_id, limit=self._attempt_limit()
+            )
+            return None
+        except RuntimeError as exc:
+            return {
+                "status": "blocked",
+                "phase": "translate",
+                "error_message": str(exc),
+            }
+
+    def _release_attempt(self, chapter_id: int) -> None:
+        self.journal.release(self.config.run_id, chapter_id)
+
+    def _ensure_llama_started(self) -> dict[str, Any] | None:
+        if self._llama_started:
+            return None
+        try:
+            self.llama_manager.start()
+            self._llama_started = True
+            return None
+        except LlamaServerUnavailableError as exc:
+            return {
+                "status": "blocked",
+                "phase": "translate",
+                "error_code": "llama_server_unavailable",
+                "error_message": str(exc),
+            }
+        except LlamaServerCrashError as exc:
+            return {
+                "status": "paused",
+                "phase": "translate",
+                "error_code": "llama_server_repeated_crash",
+                "error_message": str(exc),
+            }
+
+    def _check_agy_quota(self, phase: str, model: str | None) -> dict[str, Any] | None:
+        if self.quota_guard is None:
+            return None
+        snapshot = self.quota_guard.probe()
+        self.tracer.record_quota_snapshot(snapshot)
+        decision = self.quota_guard.evaluate(snapshot, model=model)
+        if decision.action == "proceed":
+            return None
+        reset_iso = decision.reset_time.isoformat() if decision.reset_time else None
+        status = "quota_wait_5h" if decision.action == "wait_5h" else "paused"
+        return {
+            "status": status,
+            "phase": phase,
+            "error_code": decision.error_code,
+            "error_message": decision.reason,
+            "quota_reset_at": reset_iso,
+            "quota_pause_reason": decision.reason,
+        }
+
+    def _close_aux_sessions(self) -> None:
+        if self._esc_session is not None:
+            try:
+                self._esc_session.close()
+            except Exception:
+                pass
+            self._esc_session = None
+            self._esc_context_tokens = 0
+        if self._mining_session_owner is not None:
+            self._mining_session_owner.close()
+            self._mining_session_owner = None
+
+    def _record_local_invocation(
+        self,
+        *,
+        chapter_id: int,
+        subphase: str,
+        res: Any,
+        status: str = "completed",
+        failure_reason: str | None = None,
+    ) -> None:
+        if res is not None:
+            if res.decode_tok_per_s > 0:
+                self._decode_samples.append(res.decode_tok_per_s)
+            if res.wall_seconds > 0:
+                self._wall_samples.append(res.wall_seconds)
+            self.hs["local_total_completion_tokens"] += int(res.completion_tokens or 0)
+            if self._decode_samples:
+                self.hs["local_avg_decode_tok_per_s"] = round(
+                    sum(self._decode_samples) / len(self._decode_samples), 2
+                )
+            if self._wall_samples:
+                self.hs["local_avg_wall_seconds"] = round(
+                    sum(self._wall_samples) / len(self._wall_samples), 2
+                )
+        inv: dict[str, Any] = {
+            "phase": "chapter_translation",
+            "subphase": subphase,
+            "backend": "llama_server",
+            "chapter_id": chapter_id,
+            "status": status,
+        }
+        if res is not None:
+            inv["duration_seconds"] = res.wall_seconds
+            inv["usage"] = {
+                "input_tokens": res.prompt_tokens,
+                "output_tokens": res.completion_tokens,
+                "total_tokens": res.prompt_tokens + res.completion_tokens,
+            }
+        if failure_reason:
+            inv["failure_reason"] = failure_reason
+        self.tracer.record_invocation(inv)
+
+    def _record_agy_invocation(
+        self,
+        phase: str,
+        res: Any,
+        *,
+        model: str | None = None,
+        chapter_id: int | None = None,
+        attempt: int | None = None,
+        status: str | None = None,
+        failure_reason: str | None = None,
+    ) -> None:
+        if res is None:
+            return
+        res_data = res.data if isinstance(getattr(res, "data", None), dict) else {}
+        is_failed = (
+            getattr(res, "timed_out", False)
+            or getattr(res, "cancelled", False)
+            or getattr(res, "exit_code", 0) not in (None, 0)
+            or res_data.get("status") == "ERROR"
+        )
+        inv: dict[str, Any] = {
+            "phase": phase,
+            "backend": "agy",
+            "status": status or ("failed" if is_failed else "completed"),
+        }
+        if chapter_id is not None:
+            inv["chapter_id"] = chapter_id
+        if attempt is not None:
+            inv["attempt"] = attempt
+        if model is not None:
+            inv["model"] = model
+        reason = failure_reason
+        if reason is None and is_failed:
+            reason = getattr(res, "failure_detail", None) or res_data.get("error")
+        if isinstance(reason, str) and reason.strip():
+            inv["failure_reason"] = reason
+        if res_data.get("conversation_id"):
+            inv["conversation_id"] = res_data["conversation_id"]
+        if isinstance(res_data.get("usage"), dict) and res_data["usage"]:
+            inv["usage"] = res_data["usage"]
+        if "step_count" in res_data:
+            inv["step_count"] = res_data["step_count"]
+        if (
+            isinstance(res_data.get("llm_call_count"), int)
+            and not isinstance(res_data.get("llm_call_count"), bool)
+            and res_data["llm_call_count"] > 0
+        ):
+            inv["llm_call_count"] = res_data["llm_call_count"]
+        if isinstance(res_data.get("context_tokens"), int) and not isinstance(
+            res_data.get("context_tokens"), bool
+        ):
+            inv["context_tokens"] = res_data["context_tokens"]
+        if "delta_duration_seconds" in res_data:
+            inv["duration_seconds"] = res_data["delta_duration_seconds"]
+        elif getattr(res, "started_at", None) and getattr(res, "ended_at", None):
+            inv["duration_seconds"] = round(
+                max(0.0, (res.ended_at - res.started_at).total_seconds()), 3
+            )
+        self.tracer.record_invocation(inv)
+
+    def _append_chapter_log(self, entry: dict[str, Any]) -> None:
+        self._chapters_log.parent.mkdir(parents=True, exist_ok=True)
+        with self._chapters_log.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
+    def _call_local_with_crash_breaker(
+        self, fn: Any
+    ) -> tuple[Any, dict[str, Any] | None]:
+        restarted = False
+        while True:
+            try:
+                out = fn()
+                self._consecutive_crashes = 0
+                return out, None
+            except LlamaServerCrashError as exc:
+                self._consecutive_crashes += 1
+                if self._consecutive_crashes >= MAX_CONSECUTIVE_LOCAL_CRASHES:
+                    return None, {
+                        "status": "paused",
+                        "phase": "translate",
+                        "error_code": "llama_server_repeated_crash",
+                        "error_message": (
+                            f"llama-server crashed {self._consecutive_crashes} consecutive times: {exc}"
+                        ),
+                    }
+                if restarted:
+                    return None, {
+                        "status": "paused",
+                        "phase": "translate",
+                        "error_code": "llama_server_repeated_crash",
+                        "error_message": f"llama-server crashed again after restart: {exc}",
+                    }
+                restarted = True
+                try:
+                    self.llama_manager.restart()
+                except LlamaServerCrashError as r_exc:
+                    self._consecutive_crashes += 1
+                    if self._consecutive_crashes >= MAX_CONSECUTIVE_LOCAL_CRASHES:
+                        return None, {
+                            "status": "paused",
+                            "phase": "translate",
+                            "error_code": "llama_server_repeated_crash",
+                            "error_message": f"llama-server restart failed repeatedly: {r_exc}",
+                        }
+
+    def _get_escalation_session(self) -> Any:
+        if (
+            self._esc_session is not None
+            and self._esc_context_tokens >= ESCALATION_ROTATE_TOKENS
+        ):
+            self._esc_session.close()
+            self._esc_session = None
+            self._esc_context_tokens = 0
+        if self._esc_session is None:
+            model = self.config.translation_model or "gemini-4-hydrogen-medium"
+            self._esc_session = self.agy_runner.open_translation_session(
+                workspace=self.workspace_root,
+                model=model,
+                run_id=self.config.run_id,
+                timeout_seconds=self.config.translation_timeout_seconds,
+            )
+            self._esc_context_tokens = 0
+        return self._esc_session
+
+    def _escalate_chunk_to_agy(
+        self,
+        *,
+        chapter_id: int,
+        chunk_idx: int,
+        raw_chunk: str,
+        glossary_yaml: str,
+        prev_tail_text: str,
+        is_continuation: bool,
+    ) -> tuple[str | None, dict[str, Any] | None]:
+        if self.agy_runner is None or not hasattr(
+            self.agy_runner, "open_translation_session"
+        ):
+            return None, None
+        model = self.config.translation_model or "gemini-4-hydrogen-medium"
+        q_stop = self._check_agy_quota("translate", self.config.translation_model)
+        if q_stop is not None:
+            return None, q_stop
+        out_txt = (
+            self.run_dir
+            / "staging"
+            / f"chuong-{chapter_id:04d}-chunk-{chunk_idx:02d}-staged.txt"
+        )
+        out_txt.parent.mkdir(parents=True, exist_ok=True)
+        heading_rule = (
+            "Không lặp lại tiêu đề chương."
+            if is_continuation
+            else f"Dòng 1 bắt buộc `# Chương {chapter_id}: <Tiêu đề Hán-Việt>`, dòng 2 để trống."
+        )
+        prompt = (
+            "[CHUNK ESCALATION]\n"
+            f"Dịch đoạn {chunk_idx + 1} của chương {chapter_id}. {heading_rule}\n"
+            f"Ghi bản dịch thuần tiếng Việt vào:\noutput_txt: {out_txt.resolve()}\n\n"
+            f"Glossary:\n```yaml\n{glossary_yaml}\n```\n\n"
+            f"Prev tail:\n{prev_tail_text}\n\n"
+            f"Raw chunk:\n{raw_chunk}\n"
+        )
+        session = self._get_escalation_session()
+        res = session.send_turn(
+            prompt, timeout_seconds=self.config.translation_timeout_seconds
+        )
+        res_data = res.data if isinstance(getattr(res, "data", None), dict) else {}
+        ctx = res_data.get("context_tokens")
+        if isinstance(ctx, int) and not isinstance(ctx, bool):
+            self._esc_context_tokens = ctx
+        failed = (
+            getattr(res, "exit_code", 0) not in (None, 0)
+            or getattr(res, "timed_out", False)
+            or getattr(res, "cancelled", False)
+            or not out_txt.is_file()
+        )
+        self._record_agy_invocation(
+            "chunk_escalation",
+            res,
+            model=model,
+            chapter_id=chapter_id,
+            status="failed" if failed else "completed",
+        )
+        if failed:
+            return None, None
+        text = out_txt.read_text(encoding="utf-8")
+        out_txt.unlink(missing_ok=True)
+        return text, None
+
+    def _translate_full_chapter_via_agy(
+        self,
+        *,
+        chapter_id: int,
+        work_data: dict[str, Any],
+        is_seed: bool,
+        is_extreme: bool,
+    ) -> tuple[bool, dict[str, Any] | None]:
+        if self.agy_runner is None:
+            return False, {
+                "status": "blocked",
+                "phase": "translate",
+                "error_message": f"agy runner unavailable for chapter {chapter_id} escalation",
+            }
+        glossary_ctx_path = work_data.get("glossary_context_path")
+        raw_path_str = work_data.get("raw_path")
+        if not glossary_ctx_path and raw_path_str and Path(raw_path_str).is_file():
+            glossary_ctx_path = str(
+                write_chapter_glossary_context(
+                    self.workspace_root, chapter_id, Path(raw_path_str)
+                )
+            )
+        start_attempt = 1 if (is_seed or is_extreme) else 2
+        for attempt in range(start_attempt, self.config.max_chapter_attempts + 1):
+            model = resolve_model_for_phase(
+                "chapter_translation",
+                global_model=self.config.global_model,
+                translation_model=self.config.translation_model,
+                escalation_model=self.config.escalation_model,
+                fallback_model=self.config.fallback_model,
+                chapter_id=chapter_id,
+                attempt=attempt,
+                seed_chapters=self.config.seed_chapters,
+            )
+            q_stop = self._check_agy_quota("translate", model)
+            if q_stop is not None:
+                return False, q_stop
+            reserve_err = self._reserve_attempt(chapter_id)
+            if reserve_err is not None:
+                return False, reserve_err
+            staged_txt, staged_yaml = get_staging_paths(
+                self.paths, chapter_id, run_id=self.config.run_id, attempt=attempt
+            )
+            staged_txt.parent.mkdir(parents=True, exist_ok=True)
+            prompt = (
+                f"Translate chapter {chapter_id}: {work_data.get('original_title', '')}\n"
+                f"raw_path: {work_data.get('raw_path')}\n"
+                f"style_path: {work_data.get('style_path')}\n"
+                f"glossary_context_path: {glossary_ctx_path or 'null'}\n"
+                f"prev_tail_path: {work_data.get('prev_tail_path') or 'null'}\n"
+                f"staged_txt: {staged_txt}\n"
+                f"staged_yaml: {staged_yaml}\n"
+            )
+            if hasattr(self.agy_runner, "open_translation_session"):
+                sess = self.agy_runner.open_translation_session(
+                    workspace=self.workspace_root,
+                    model=model,
+                    run_id=self.config.run_id,
+                    timeout_seconds=self.config.translation_timeout_seconds,
+                )
+                try:
+                    res = sess.send_turn(
+                        prompt, timeout_seconds=self.config.translation_timeout_seconds
+                    )
+                finally:
+                    sess.close()
+            else:
+                res = self.agy_runner.run_phase(
+                    phase="chapter_translation",
+                    workspace=self.workspace_root,
+                    prompt=prompt,
+                    model=model,
+                    timeout_seconds=self.config.translation_timeout_seconds,
+                )
+            if getattr(res, "exit_code", 0) == 0 and staged_txt.is_file():
+                prom = promote_chapter_translation(
+                    self.workspace_root,
+                    chapter_id,
+                    run_id=self.config.run_id,
+                    attempt=attempt,
+                    staged_txt_path=staged_txt,
+                    staged_yaml_path=staged_yaml,
+                )
+                if prom.status is OperationStatus.OK:
+                    self._record_agy_invocation(
+                        "chapter_translation",
+                        res,
+                        model=model,
+                        chapter_id=chapter_id,
+                        attempt=attempt,
+                        status="promoted",
+                    )
+                    return True, None
+                self._record_agy_invocation(
+                    "chapter_translation",
+                    res,
+                    model=model,
+                    chapter_id=chapter_id,
+                    attempt=attempt,
+                    status="promote_failed",
+                    failure_reason=prom.reason,
+                )
+            else:
+                self._record_agy_invocation(
+                    "chapter_translation",
+                    res,
+                    model=model,
+                    chapter_id=chapter_id,
+                    attempt=attempt,
+                    status="failed",
+                )
+        return False, {
+            "status": "blocked",
+            "phase": "translate",
+            "error_message": f"chapter {chapter_id} failed all agy fallback attempts",
+        }
+
+    def _maybe_mine_window(
+        self, catalog: ChapterCatalog, bstate: BookState, current_cid: int
+    ) -> dict[str, Any] | None:
+        if self.config.hybrid_glossary_mode != "agy":
+            return None
+        if is_chapter_in_mined_window(self.run_dir, current_cid):
+            return None
+        q_stop = self._check_agy_quota("translate", self.config.translation_model)
+        if q_stop is not None:
+            return q_stop
+        if self.agy_runner is None or not hasattr(
+            self.agy_runner, "open_translation_session"
+        ):
+            return None
+
+        state_by_id = {c.chapter_id: c for c in bstate.chapters}
+        window_ids: list[int] = []
+        window_paths: list[Path] = []
+        for ch in catalog.chapters:
+            if ch.chapter_id < current_cid:
+                continue
+            if (
+                self.config.seed_chapters > 0
+                and ch.chapter_id <= self.config.seed_chapters
+            ):
+                continue
+            st = state_by_id.get(ch.chapter_id)
+            if st and st.translation.status is StageStatus.COMPLETED:
+                continue
+            raw_p = self.paths.raw / ch.raw_filename
+            if not raw_p.is_file():
+                break
+            try:
+                if (
+                    self.config.hybrid_max_local_cjk > 0
+                    and count_cjk_chars(raw_p.read_text(encoding="utf-8"))
+                    > self.config.hybrid_max_local_cjk
+                ):
+                    continue
+            except OSError:
+                break
+            window_ids.append(ch.chapter_id)
+            window_paths.append(raw_p)
+            if len(window_ids) >= self.config.hybrid_glossary_window_chapters:
+                break
+
+        if not window_ids:
+            return None
+        model = self.config.translation_model or "gemini-4-hydrogen-medium"
+        if self._mining_session_owner is None:
+            self._mining_session_owner = PreWindowGlossaryMiner(
+                workspace_root=self.workspace_root,
+                run_dir=self.run_dir,
+                model=model,
+                session_factory=lambda: self.agy_runner.open_translation_session(
+                    workspace=self.workspace_root,
+                    model=model,
+                    run_id=self.config.run_id,
+                    timeout_seconds=min(600, self.config.translation_timeout_seconds),
+                ),
+                batch_size=self.config.hybrid_glossary_batch_candidates,
+                on_turn_result=lambda res, m=model: self._record_agy_invocation(
+                    "glossary_mining", res, model=m
+                ),
+            )
+        stats = self._mining_session_owner.mine_window(
+            chapter_ids=window_ids, raw_paths=window_paths
+        )
+        record_mined_window(self.run_dir, window_ids[0], window_ids[-1], stats)
+        gm = self.hs["glossary_windows_mined"]
+        gm["windows"] += 1
+        gm["candidates_sent"] += stats["candidates_sent"]
+        gm["terms_accepted"] += stats["terms_accepted"]
+        gm["candidates_rejected"] += stats["candidates_rejected"]
+        gm["warnings"] += stats["warnings"]
+        return None
+
+    def run_translation_loop(self) -> dict[str, Any]:
+        project_root = find_project_root(self.workspace_root)
+        try:
+            snapshot_interval = TranslationSettings(
+                _env_file=project_root / ".env"
+            ).glossary_snapshot_interval
+        except Exception:
+            snapshot_interval = 50
+        style_data = self._load_style_data()
+        style_tone = str(style_data.get("tone") or "")
+
+        try:
+            while True:
+                catalog = load_yaml_model(self.paths.chapters, ChapterCatalog)
+                for ch in catalog.chapters:
+                    if (
+                        self.paths.reports / f"promotion-journal-{ch.chapter_id}.yaml"
+                    ).is_file():
+                        rec = recover_chapter_promotion(
+                            self.workspace_root, ch.chapter_id
+                        )
+                        if rec.status is not OperationStatus.OK:
+                            return {
+                                "status": "blocked",
+                                "phase": "translate",
+                                "error_message": rec.reason,
+                            }
+
+                work_res = next_translation_work_item(
+                    self.workspace_root,
+                    run_id=self.config.run_id,
+                    attempt=1,
+                    include_glossary_context=False,
+                )
+                if work_res.status is not OperationStatus.OK:
+                    return {
+                        "status": "blocked",
+                        "phase": "translate",
+                        "error_message": work_res.reason,
+                    }
+                work_data = work_res.data
+                if work_data.get("state") == "completed":
+                    return {
+                        "status": (
+                            "completed"
+                            if self.config.stop_after == "translate"
+                            else "running"
+                        ),
+                        "phase": (
+                            "translate"
+                            if self.config.stop_after == "translate"
+                            else "qa"
+                        ),
+                    }
+
+                cid = int(work_data["chapter_id"])
+                bstate = load_yaml_model(self.paths.state, BookState)
+                raw_path = Path(work_data["raw_path"])
+                raw_text = raw_path.read_text(encoding="utf-8")
+                raw_cjk = count_cjk_chars(raw_text)
+
+                is_seed = (
+                    self.config.seed_chapters > 0 and cid <= self.config.seed_chapters
+                )
+                is_extreme = (
+                    self.config.hybrid_max_local_cjk > 0
+                    and raw_cjk > self.config.hybrid_max_local_cjk
+                )
+                if is_seed or is_extreme:
+                    key = "seed" if is_seed else "extreme_length"
+                    self.hs["agy_chapters_routed"][key] += 1
+                    ok, stop = self._translate_full_chapter_via_agy(
+                        chapter_id=cid,
+                        work_data=work_data,
+                        is_seed=is_seed,
+                        is_extreme=is_extreme,
+                    )
+                    if stop is not None:
+                        return stop
+                    if ok:
+                        self._append_chapter_log(
+                            {"chapter_id": cid, "route": key, "raw_cjk": raw_cjk}
+                        )
+                        self.tracer.write_summary()
+                        continue
+                    return {
+                        "status": "blocked",
+                        "phase": "translate",
+                        "error_message": f"chapter {cid} failed",
+                    }
+
+                mine_stop = self._maybe_mine_window(catalog, bstate, cid)
+                if mine_stop is not None:
+                    return mine_stop
+
+                start_stop = self._ensure_llama_started()
+                if start_stop is not None:
+                    return start_stop
+
+                reserve_err = self._reserve_attempt(cid)
+                if reserve_err is not None:
+                    return reserve_err
+
+                # Single-shot vs balanced semantic chunking
+                is_chunked = raw_cjk > self.config.hybrid_chunk_threshold_cjk
+                chunks = (
+                    split_chapter_into_semantic_chunks(
+                        raw_text, target_cjk=self.config.hybrid_chunk_target_cjk
+                    )
+                    if is_chunked
+                    else [raw_text]
+                )
+                prev_tail_chapter = ""
+                prev_path_str = work_data.get("prev_translation_path")
+                if prev_path_str and Path(prev_path_str).is_file():
+                    prev_tail_chapter = Path(prev_path_str).read_text(encoding="utf-8")[
+                        -CHAPTER_PREV_TAIL_CHARS:
+                    ]
+
+                translated_chunks: list[str] = []
+                ch_adherence_warnings: list[dict[str, str]] = []
+                ch_escalated_chunks = 0
+                ch_repaired_chunks = 0
+                need_full_agy = False
+                prev_chunk_tail = prev_tail_chapter
+
+                for idx, chunk_raw in enumerate(chunks):
+                    self.hs["local_chunks"]["total"] += 1
+                    ctx = build_chapter_glossary_context(
+                        self.workspace_root, cid, chunk_raw
+                    )
+                    ctx_yaml = _format_glossary_yaml(ctx)
+                    is_cont = idx > 0
+                    res, stop = self._call_local_with_crash_breaker(
+                        lambda c=chunk_raw, cy=ctx_yaml, pt=prev_chunk_tail, ic=is_cont: (
+                            self.llama_runner.translate_text(
+                                chapter_id=cid,
+                                style_data=style_data,
+                                glossary_context_text=cy,
+                                prev_tail_text=pt,
+                                raw_text=c,
+                                is_continuation=ic,
+                            )
+                        )
+                    )
+                    if stop is not None:
+                        if _is_pause_stop(stop):
+                            self._release_attempt(cid)
+                        return stop
+                    self._record_local_invocation(
+                        chapter_id=cid,
+                        subphase="chunk" if is_chunked else "translate",
+                        res=res,
+                    )
+                    text = res.content
+                    if is_cont:
+                        text = strip_duplicate_continuation_header(text)
+                    text = normalize_cjk_punctuation(text)
+                    ver = verify_chunk_translation(
+                        chunk_raw,
+                        text,
+                        ctx,
+                        is_continuation=is_cont,
+                        style_tone=style_tone,
+                    )
+
+                    if (
+                        not ver.ok
+                        and ver.length_ratio_ok
+                        and 0 < len(ver.bad_lines) <= MAX_SURGICAL_BAD_LINES
+                    ):
+                        self.hs["local_surgical_repairs"]["attempted"] += 1
+                        (patches, rep_res), stop = self._call_local_with_crash_breaker(
+                            lambda bl=ver.bad_lines, cy=ctx_yaml: (
+                                self.llama_runner.repair_lines(
+                                    chapter_id=cid,
+                                    bad_lines=bl,
+                                    glossary_context_text=cy,
+                                    style_data=style_data,
+                                )
+                            )
+                        )
+                        if stop is not None:
+                            if _is_pause_stop(stop):
+                                self._release_attempt(cid)
+                            return stop
+                        self._record_local_invocation(
+                            chapter_id=cid, subphase="local_repair", res=rep_res
+                        )
+                        if patches:
+                            text = _apply_line_patches(text, patches)
+                        text = normalize_cjk_punctuation(text)
+                        ver = verify_chunk_translation(
+                            chunk_raw,
+                            text,
+                            ctx,
+                            is_continuation=is_cont,
+                            style_tone=style_tone,
+                        )
+                        if ver.ok or _is_adherence_acceptable(ver):
+                            self.hs["local_surgical_repairs"]["succeeded"] += 1
+                            self.hs["local_chunks"]["repaired"] += 1
+                            ch_repaired_chunks += 1
+
+                    # Accept <=2 missing terms and residual modern pronouns after repair; escalate otherwise
+                    if _is_adherence_acceptable(ver):
+                        if ver.missing_terms:
+                            ch_adherence_warnings.extend(ver.missing_terms)
+                    else:
+                        esc_text, q_stop = self._escalate_chunk_to_agy(
+                            chapter_id=cid,
+                            chunk_idx=idx,
+                            raw_chunk=chunk_raw,
+                            glossary_yaml=ctx_yaml,
+                            prev_tail_text=prev_chunk_tail,
+                            is_continuation=is_cont,
+                        )
+                        if q_stop is not None:
+                            if _is_pause_stop(q_stop):
+                                self._release_attempt(cid)
+                            return q_stop
+                        if esc_text is None:
+                            need_full_agy = True
+                            break
+                        text = (
+                            strip_duplicate_continuation_header(esc_text)
+                            if is_cont
+                            else esc_text
+                        )
+                        text = normalize_cjk_punctuation(text)
+                        ch_escalated_chunks += 1
+                        self.hs["local_chunks"]["escalated_to_agy"] += 1
+
+                    translated_chunks.append(text.strip())
+                    prev_chunk_tail = text[-LOCAL_CHUNK_PREV_TAIL_CHARS:]
+
+                if not need_full_agy:
+                    joined = "\n\n".join(translated_chunks)
+                    joined = normalize_cjk_punctuation(joined)
+                    joined = normalize_staged_chapter_header(joined, cid)
+                    staged_txt, staged_yaml = get_staging_paths(
+                        self.paths, cid, run_id=self.config.run_id, attempt=1
+                    )
+                    staged_txt.parent.mkdir(parents=True, exist_ok=True)
+                    atomic_write_text(staged_txt, joined)
+                    v_res = verify_staged_chapter(
+                        self.workspace_root,
+                        cid,
+                        run_id=self.config.run_id,
+                        attempt=1,
+                        staged_txt_path=staged_txt,
+                    )
+                    g_res = validate_staged_glossary_consistency(
+                        self.workspace_root, cid, {}, joined, raw_path
+                    )
+                    if (
+                        v_res.status is OperationStatus.OK
+                        and g_res.status is OperationStatus.OK
+                    ):
+                        prom = promote_chapter_translation(
+                            self.workspace_root,
+                            cid,
+                            run_id=self.config.run_id,
+                            attempt=1,
+                            staged_txt_path=staged_txt,
+                            staged_yaml_path=staged_yaml,
+                            snapshot_interval=snapshot_interval,
+                        )
+                        if prom.status is OperationStatus.OK:
+                            if ch_adherence_warnings:
+                                self.hs["glossary_adherence_warnings"] += 1
+                                record_adherence_warning(
+                                    self.workspace_root, cid, ch_adherence_warnings
+                                )
+                            if ch_escalated_chunks > 0:
+                                self.hs["agy_chapters_routed"]["chunk_escalated"] += 1
+                            bucket = "chunked" if is_chunked else "single_shot"
+                            self.hs["local_chapters_promoted"][bucket] += 1
+                            self._append_chapter_log(
+                                {
+                                    "chapter_id": cid,
+                                    "route": bucket,
+                                    "raw_cjk": raw_cjk,
+                                    "chunks": len(chunks),
+                                    "repaired_chunks": ch_repaired_chunks,
+                                    "escalated_chunks": ch_escalated_chunks,
+                                    "adherence_warnings": len(ch_adherence_warnings),
+                                }
+                            )
+                            if self.config.hybrid_glossary_mode == "local":
+                                self._mine_local_chapter_glossary(cid, raw_text)
+                            self.tracer.write_summary()
+                            continue
+                    need_full_agy = True
+
+                # Step 4: full-chapter agy retry ladder
+                self.hs["agy_chapters_routed"]["chapter_escalated"] += 1
+                ok, stop = self._translate_full_chapter_via_agy(
+                    chapter_id=cid,
+                    work_data=work_data,
+                    is_seed=False,
+                    is_extreme=False,
+                )
+                if stop is not None:
+                    if _is_pause_stop(stop):
+                        self._release_attempt(cid)
+                    return stop
+                if not ok:
+                    return {
+                        "status": "blocked",
+                        "phase": "translate",
+                        "error_message": f"chapter {cid} failed hybrid pipeline and agy fallback",
+                    }
+                self._append_chapter_log(
+                    {
+                        "chapter_id": cid,
+                        "route": "chapter_escalated",
+                        "raw_cjk": raw_cjk,
+                    }
+                )
+                self.tracer.write_summary()
+        finally:
+            self._close_aux_sessions()
+            self.llama_manager.stop()
+            self.tracer.write_summary()
+
+    def _mine_local_chapter_glossary(self, chapter_id: int, raw_text: str) -> None:
+        try:
+            glossary = _load_glossary(self.paths)
+            rejected = load_rejected_candidates(self.workspace_root)
+            cands = extract_window_glossary_candidates(
+                [raw_text],
+                existing_terms=set(glossary.terms.keys()),
+                rejected_terms=rejected,
+            )
+            if not cands:
+                return
+            terms, new_rej, res = self.llama_runner.extract_glossary_local(
+                chapter_id=chapter_id,
+                candidates=[
+                    c.to_dict()
+                    for c in cands[: self.config.hybrid_glossary_batch_candidates]
+                ],
+                existing_glossary_text="",
+            )
+            self._record_local_invocation(
+                chapter_id=chapter_id, subphase="local_glossary", res=res
+            )
+            new_only = {k: v for k, v in terms.items() if k not in glossary.terms}
+            if new_only:
+                merged, _ = prepare_glossary_merge(
+                    self.workspace_root, chapter_id, new_only
+                )
+                atomic_write_yaml(self.paths.glossary, merged)
+                clear_glossary_caches()
+            if new_rej:
+                append_rejected_candidates(self.workspace_root, new_rej)
+        except Exception:
+            self.hs["glossary_windows_mined"]["warnings"] += 1
