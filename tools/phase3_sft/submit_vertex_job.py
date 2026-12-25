@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 from collections.abc import Callable, Sequence
 import json
+import math
 import os
 from pathlib import Path
 import subprocess
@@ -109,7 +110,12 @@ def build_vertex_custom_job_spec(
     boot_disk_gb: int = DEFAULT_BOOT_DISK_GB,
     model_gcs_subpath: str = DEFAULT_MODEL_GCS_SUBPATH,
 ) -> dict[str, Any]:
-    """Build Vertex AI CustomJob JSON spec pinned to a2-highgpu-1g SPOT + pd-ssd."""
+    """Build Vertex AI CustomJobSpec JSON pinned to a2-highgpu-1g SPOT + pd-ssd.
+
+    `display_name` is accepted for call-site compatibility but intentionally excluded
+    from the returned CustomJobSpec because gcloud receives it via --display-name.
+    """
+    del display_name
     run_fuse = _gcs_to_fuse_path(f"{bucket_uri.rstrip('/')}/phase3_sft/{run_id}")
     model_fuse = _gcs_to_fuse_path(f"{bucket_uri.rstrip('/')}/{model_gcs_subpath}")
     args = [
@@ -129,7 +135,6 @@ def build_vertex_custom_job_spec(
         str(max_seq_length),
     ]
     return {
-        "displayName": display_name,
         "scheduling": {
             "strategy": "SPOT",
             "timeout": f"{int(timeout_s)}s",
@@ -170,6 +175,67 @@ def _require_bucket(bucket: str) -> str | None:
 def _is_already_exists_error(stdout: str, stderr: str) -> bool:
     combined = f"{stdout}\n{stderr}".lower()
     return "already_exists" in combined or "already exists" in combined
+
+
+def _is_positive_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool) and val > 0
+
+
+def _validate_canary_report(path: Path | None) -> tuple[int, int, float] | None:
+    if path is None or not path.is_file():
+        print(
+            "Refusing --mode full: valid canary_report JSON is required (--canary-report).",
+            file=sys.stderr,
+        )
+        return None
+    try:
+        cr = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        print(
+            f"Refusing --mode full: failed reading canary_report JSON: {exc}",
+            file=sys.stderr,
+        )
+        return None
+    if not isinstance(cr, dict):
+        print(
+            "Refusing --mode full: canary_report JSON must be an object.",
+            file=sys.stderr,
+        )
+        return None
+    if cr.get("passed") is not True:
+        print(
+            "Refusing --mode full: canary_report.passed must be boolean true.",
+            file=sys.stderr,
+        )
+        return None
+    chosen = cr.get("chosen")
+    if not isinstance(chosen, dict):
+        print(
+            "Refusing --mode full: canary_report.chosen must be an object.",
+            file=sys.stderr,
+        )
+        return None
+    rank = chosen.get("rank")
+    max_seq = chosen.get("max_seq_length")
+    if not _is_positive_int(rank) or not _is_positive_int(max_seq):
+        print(
+            "Refusing --mode full: canary_report.chosen requires positive integer rank and max_seq_length.",
+            file=sys.stderr,
+        )
+        return None
+    sec_per_step = cr.get("sec_per_step")
+    if (
+        not isinstance(sec_per_step, (int, float))
+        or isinstance(sec_per_step, bool)
+        or not math.isfinite(float(sec_per_step))
+        or float(sec_per_step) <= 0.0
+    ):
+        print(
+            "Refusing --mode full: canary_report.sec_per_step must be a finite positive number.",
+            file=sys.stderr,
+        )
+        return None
+    return rank, max_seq, float(sec_per_step)
 
 
 def _run_preflight(project: str, cmd_runner: CmdRunner) -> int:
@@ -354,25 +420,11 @@ def main(
         if cap is None:
             cap = CANARY_MAX_USD_CAP if args.mode == "canary" else FULL_MAX_USD_CAP
         if args.mode == "full":
-            if args.canary_report is None or not args.canary_report.is_file():
-                print(
-                    "Refusing --mode full: valid canary_report JSON is required (--canary-report).",
-                    file=sys.stderr,
-                )
+            validated = _validate_canary_report(args.canary_report)
+            if validated is None:
                 return 2
-            cr = json.loads(args.canary_report.read_text(encoding="utf-8"))
-            if not cr.get("passed"):
-                print(
-                    "Refusing --mode full: canary_report.passed is not true.",
-                    file=sys.stderr,
-                )
-                return 2
-            chosen = cr["chosen"]
-            rank = int(chosen["rank"])
-            max_seq = int(chosen["max_seq_length"])
-            timeout_s = compute_dynamic_full_timeout_s(
-                float(cr["sec_per_step"]), args.total_steps
-            )
+            rank, max_seq, sec_per_step = validated
+            timeout_s = compute_dynamic_full_timeout_s(sec_per_step, args.total_steps)
         else:
             rank, max_seq, timeout_s = 64, 8192, CANARY_TIMEOUT_S
 
@@ -460,6 +512,7 @@ def main(
         local_art = DEFAULT_DATASET_DIR / "artifacts" / args.run_id
         local_art.mkdir(parents=True, exist_ok=True)
         gcs_full = f"{bucket.rstrip('/')}/phase3_sft/{args.run_id}/outputs/full"
+        converted = 0
         for sub in ("epoch1_adapter", "best_adapter"):
             rc, _o, e = cmd_runner(
                 ["gcloud", "storage", "cp", "-r", f"{gcs_full}/{sub}", str(local_art)]
@@ -467,21 +520,34 @@ def main(
             if rc != 0:
                 print(f"Warning: could not fetch {sub}: {e}", file=sys.stderr)
                 continue
+            cfg_path = local_art / sub / "adapter_config.json"
+            st_path = local_art / sub / "adapter_model.safetensors"
+            if not cfg_path.is_file() or not st_path.is_file():
+                print(
+                    f"Warning: missing adapter files for {sub} in {local_art / sub}",
+                    file=sys.stderr,
+                )
+                continue
             tag = "epoch1" if sub == "epoch1_adapter" else "best"
             gguf_out = (
                 out_dir / f"gemma-4-26B-A4B-tien-hiep-sft-{args.run_id}-{tag}.lora.gguf"
             )
-            cfg = json.loads(
-                (local_art / sub / "adapter_config.json").read_text(encoding="utf-8")
-            )
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
             alpha = float(cfg.get("lora_alpha", cfg.get("r", 64)))
             convert_peft_to_gguf_lora(
                 base_gguf_path=base_gguf,
-                safetensors_path=local_art / sub / "adapter_model.safetensors",
+                safetensors_path=st_path,
                 out_path=gguf_out,
                 alpha=alpha,
             )
+            converted += 1
             print(f"Converted {sub} -> {gguf_out}")
+        if converted == 0:
+            print(
+                f"Error: no adapters were pulled and converted for run {args.run_id}.",
+                file=sys.stderr,
+            )
+            return 1
         return 0
     if args.cleanup_cloud:
         bucket = _require_bucket(args.bucket)

@@ -11,6 +11,7 @@ from tools.phase3_sft.submit_vertex_job import (
     estimate_job_cost_usd,
     main,
 )
+from tools.phase3_sft.train_sft import compute_dynamic_full_timeout_s
 
 
 def test_bucket_lifecycle_and_cost_estimate_guard() -> None:
@@ -41,6 +42,7 @@ def test_vertex_custom_job_spec_uses_spot_pd_ssd_and_hard_timeout() -> None:
         max_seq_length=8192,
         boot_disk_gb=150,
     )
+    assert "displayName" not in spec
     pool = spec["workerPoolSpecs"][0]
     assert pool["machineSpec"]["machineType"] == "a2-highgpu-1g"
     assert pool["machineSpec"]["acceleratorType"] == "NVIDIA_TESLA_A100"
@@ -191,3 +193,234 @@ def test_build_image_tolerates_already_exists_and_fails_on_other_repo_errors(
     assert rc_err == 1
     assert len(calls_err) == 1
     assert "PERMISSION_DENIED" in capsys.readouterr().err
+
+
+def test_submit_full_happy_path_uses_dynamic_timeout_and_custom_job_spec(
+    tmp_path: Path,
+) -> None:
+    canary_report = tmp_path / "canary_report.json"
+    canary_report.write_text(
+        json.dumps(
+            {
+                "passed": True,
+                "chosen": {"rank": 32, "max_seq_length": 4096, "peak_vram_gib": 29.4},
+                "sec_per_step": 10.0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    calls: list[list[str]] = []
+    captured_spec: dict[str, object] = {}
+
+    def fake_runner(
+        cmd: list[str], *, input_text: str | None = None
+    ) -> tuple[int, str, str]:
+        calls.append(cmd)
+        for arg in cmd:
+            if arg.startswith("--config="):
+                cfg_path = Path(arg.removeprefix("--config="))
+                captured_spec.update(json.loads(cfg_path.read_text(encoding="utf-8")))
+        return 0, "job-created", ""
+
+    rc = main(
+        [
+            "--submit",
+            "--mode",
+            "full",
+            "--project",
+            "demo-proj",
+            "--region",
+            "us-central1",
+            "--bucket",
+            "gs://demo-bucket",
+            "--run-id",
+            "run01",
+            "--dataset-dir",
+            str(tmp_path),
+            "--canary-report",
+            str(canary_report),
+            "--total-steps",
+            "200",
+            "--yes",
+        ],
+        cmd_runner=fake_runner,
+    )
+    assert rc == 0
+    assert len(calls) == 2
+    assert calls[0][:3] == ["gcloud", "storage", "cp"]
+    assert calls[1][:4] == ["gcloud", "ai", "custom-jobs", "create"]
+    assert "--display-name=phase3-full-run01" in calls[1]
+    assert "displayName" not in captured_spec
+    expected_timeout = compute_dynamic_full_timeout_s(10.0, 200)
+    assert captured_spec["scheduling"] == {
+        "strategy": "SPOT",
+        "timeout": f"{expected_timeout}s",
+    }
+    container_args = captured_spec["workerPoolSpecs"][0]["containerSpec"]["args"]
+    assert container_args[container_args.index("--rank") + 1] == "32"
+    assert container_args[container_args.index("--max-seq-length") + 1] == "4096"
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        "{not-json",
+        "[]",
+        json.dumps(
+            {
+                "passed": "false",
+                "chosen": {"rank": 64, "max_seq_length": 8192},
+                "sec_per_step": 10.0,
+            }
+        ),
+        json.dumps(
+            {
+                "passed": False,
+                "chosen": {"rank": 64, "max_seq_length": 8192},
+                "sec_per_step": 10.0,
+            }
+        ),
+        json.dumps(
+            {
+                "passed": 1,
+                "chosen": {"rank": 64, "max_seq_length": 8192},
+                "sec_per_step": 10.0,
+            }
+        ),
+        json.dumps({"passed": True, "sec_per_step": 10.0}),
+        json.dumps(
+            {
+                "passed": True,
+                "chosen": {"rank": True, "max_seq_length": 8192},
+                "sec_per_step": 10.0,
+            }
+        ),
+        json.dumps(
+            {
+                "passed": True,
+                "chosen": {"rank": 0, "max_seq_length": 8192},
+                "sec_per_step": 10.0,
+            }
+        ),
+        json.dumps(
+            {
+                "passed": True,
+                "chosen": {"rank": 64, "max_seq_length": -1},
+                "sec_per_step": 10.0,
+            }
+        ),
+        json.dumps(
+            {
+                "passed": True,
+                "chosen": {"rank": 64, "max_seq_length": 8192},
+                "sec_per_step": 0,
+            }
+        ),
+        json.dumps(
+            {
+                "passed": True,
+                "chosen": {"rank": 64, "max_seq_length": 8192},
+                "sec_per_step": True,
+            }
+        ),
+        '{"passed": true, "chosen": {"rank": 64, "max_seq_length": 8192}, "sec_per_step": NaN}',
+        json.dumps(
+            {
+                "passed": True,
+                "chosen": {"rank": 64, "max_seq_length": 8192},
+                "sec_per_step": "10.0",
+            }
+        ),
+    ],
+)
+def test_submit_full_rejects_invalid_canary_report(
+    payload: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    report = tmp_path / "canary_report.json"
+    report.write_text(payload, encoding="utf-8")
+    calls: list[list[str]] = []
+
+    def fake_runner(
+        cmd: list[str], *, input_text: str | None = None
+    ) -> tuple[int, str, str]:
+        calls.append(cmd)
+        return 0, "", ""
+
+    rc = main(
+        [
+            "--submit",
+            "--mode",
+            "full",
+            "--project",
+            "demo-proj",
+            "--region",
+            "us-central1",
+            "--bucket",
+            "gs://demo-bucket",
+            "--run-id",
+            "run01",
+            "--canary-report",
+            str(report),
+            "--yes",
+        ],
+        cmd_runner=fake_runner,
+    )
+    assert rc == 2
+    assert "canary_report" in capsys.readouterr().err
+    assert calls == []
+
+
+def test_pull_and_convert_returns_1_when_no_adapters_converted(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import tools.phase3_sft.submit_vertex_job as mod
+
+    monkeypatch.setattr(mod, "DEFAULT_DATASET_DIR", tmp_path)
+    calls: list[list[str]] = []
+
+    def fake_fail_download(
+        cmd: list[str], *, input_text: str | None = None
+    ) -> tuple[int, str, str]:
+        calls.append(cmd)
+        return 1, "", "NOT_FOUND"
+
+    rc = main(
+        [
+            "--pull-and-convert",
+            "--project",
+            "demo-proj",
+            "--bucket",
+            "gs://demo-bucket",
+            "--run-id",
+            "run-missing",
+            "--out-dir",
+            str(tmp_path / "out"),
+            "--base-gguf",
+            str(tmp_path / "base.gguf"),
+        ],
+        cmd_runner=fake_fail_download,
+    )
+    assert rc == 1
+    assert len(calls) == 2
+    assert "no adapters" in capsys.readouterr().err.lower()
+
+    # Also returns 1 if download succeeds but expected adapter files are missing.
+    rc_empty = main(
+        [
+            "--pull-and-convert",
+            "--project",
+            "demo-proj",
+            "--bucket",
+            "gs://demo-bucket",
+            "--run-id",
+            "run-empty",
+            "--out-dir",
+            str(tmp_path / "out"),
+            "--base-gguf",
+            str(tmp_path / "base.gguf"),
+        ],
+        cmd_runner=lambda cmd, *, input_text=None: (0, "", ""),
+    )
+    assert rc_empty == 1
