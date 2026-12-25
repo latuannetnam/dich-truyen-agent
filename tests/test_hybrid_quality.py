@@ -375,7 +375,7 @@ def test_glossary_adherence_skips_2char_noncanonical_common_words_and_shadowed_s
                 is_canonical=False,
             ),
             "绣花": GlossaryContextTerm(
-                translation="Tú Hoa",
+                translation="Thêu Hoa",
                 category="technique",
                 is_canonical=True,
             ),
