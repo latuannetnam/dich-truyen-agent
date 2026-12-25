@@ -64,6 +64,30 @@ def test_slice_sft_glossary_requires_raw_and_folded_vi_match() -> None:
     assert set(ctx_iy.terms.keys()) == {"陈平安", "剑气", "李宝瓶"}
 
 
+def test_slice_sft_glossary_drops_case_and_iy_only_rejected_aliases() -> None:
+    terms = {
+        "金桥": _term("cầu kim"),
+        "地火": _term("Tị Hỏa"),
+        "陈平安": _term("Trần Bình An", category="character"),
+    }
+    raw = "金桥横空，地火翻涌，陈平安立于桥头。"
+    vi = "Cầu kim vắt ngang trời, Tị Hỏa cuộn trào, Trần Bình An đứng đầu cầu."
+    ctx = slice_sft_glossary(
+        chapter_id=12,
+        raw_text=raw,
+        vi_text=vi,
+        glossary_terms=terms,
+        rejected_aliases={
+            "金桥": ["cầu Kim", "  Cầu Kim  "],
+            "地火": ["Tỵ Hỏa", "tị hỏa"],
+            "陈平安": ["trần bình an", "Trần Bình cũ"],
+        },
+    )
+    assert ctx.terms["金桥"].rejected_aliases == []
+    assert ctx.terms["地火"].rejected_aliases == []
+    assert ctx.terms["陈平安"].rejected_aliases == ["Trần Bình cũ"]
+
+
 def test_apply_leaf_glossary_dropout_protects_constrained_and_frequent_terms() -> None:
     raw = "核心" * 6 + " " + " ".join(f"辅{i}" for i in range(40))
     terms = {

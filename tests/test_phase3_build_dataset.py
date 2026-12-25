@@ -245,3 +245,169 @@ def test_evenly_subsample_zero_limit_returns_empty() -> None:
     assert _evenly_subsample(items, -1) == []
     assert _evenly_subsample(items, 1) == [{"id": 0}]
     assert _evenly_subsample(items, 3) == [{"id": 0}, {"id": 2}, {"id": 4}]
+
+
+def _write_multi_para_book(
+    books_dir: Path,
+    slug: str,
+    chapter_ids: list[int],
+    *,
+    num_paras: int = 12,
+    para_cjk: int = 250,
+) -> None:
+    b = books_dir / slug
+    (b / "raw").mkdir(parents=True)
+    (b / "translations").mkdir(parents=True)
+    chapters = []
+    state_chapters = []
+    for cid in chapter_ids:
+        raw_fn = f"{cid:04d}-ch.txt"
+        tr_fn = f"{cid:04d}-ch.txt"
+        raw_paras = [f"第{cid}章 测试"] + [
+            "陈平安挥出剑气。" + ("星" * (para_cjk - 8)) for _ in range(num_paras)
+        ]
+        vi_paras = [f"# Chương {cid}: Thử Nghiệm"] + [
+            "Trần Bình An vung ra kiếm khí. " + ("Ánh trăng sáng rọi. " * 45)
+            for _ in range(num_paras)
+        ]
+        raw_body = "\n\n".join(raw_paras)
+        tr_body = "\n\n".join(vi_paras)
+        (b / "raw" / raw_fn).write_text(raw_body, encoding="utf-8")
+        (b / "translations" / tr_fn).write_text(tr_body, encoding="utf-8")
+        chapters.append(
+            {
+                "chapter_id": cid,
+                "slug": f"ch-{cid}",
+                "source_url": f"https://example.test/{slug}/{cid}",
+                "original_title": f"第{cid}章 测试",
+                "raw_filename": raw_fn,
+                "translation_filename": tr_fn,
+            }
+        )
+        state_chapters.append(
+            {
+                "chapter_id": cid,
+                "raw": {
+                    "status": "completed",
+                    "canonical_path": f"raw/{raw_fn}",
+                    "sha256": _sha256_text(raw_body),
+                },
+                "translation": {
+                    "status": "completed",
+                    "canonical_path": f"translations/{tr_fn}",
+                    "sha256": _sha256_text(tr_body),
+                },
+            }
+        )
+    (b / "chapters.yaml").write_text(
+        yaml.safe_dump({"schema_version": 1, "chapters": chapters}, allow_unicode=True),
+        encoding="utf-8",
+    )
+    (b / "state.yaml").write_text(
+        yaml.safe_dump(
+            {"schema_version": 1, "chapters": state_chapters}, allow_unicode=True
+        ),
+        encoding="utf-8",
+    )
+    (b / "style.yaml").write_text(
+        yaml.safe_dump(
+            {"name": "tien_hiep", "tone": "cổ phong", "guidelines": ["Giữ Hán-Việt"]},
+            allow_unicode=True,
+        ),
+        encoding="utf-8",
+    )
+    (b / "glossary.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "schema_version": 1,
+                "terms": {
+                    "陈平安": {
+                        "translation": "Trần Bình An",
+                        "category": "character",
+                        "narrator_pronoun": "hắn",
+                        "source": "manual",
+                    },
+                    "剑气": {
+                        "translation": "kiếm khí",
+                        "category": "term",
+                        "source": "manual",
+                    },
+                },
+            },
+            allow_unicode=True,
+        ),
+        encoding="utf-8",
+    )
+
+
+def test_build_phase3_dataset_short_book_token_limit_falls_back_to_chunking(
+    tmp_path: Path,
+) -> None:
+    books_dir = tmp_path / "books"
+    out_dir = tmp_path / "out"
+    # 12 paras * 250 CJK = ~3000 CJK, ~10800 VI chars -> full chapter > 4500 est tokens
+    _write_multi_para_book(
+        books_dir, "kiem-dao-de-nhat-tien", [10, 11], num_paras=12, para_cjk=250
+    )
+    _write_multi_para_book(books_dir, "kiem-lai", [100], num_paras=12, para_cjk=250)
+    # First check with a low max_est_tokens so full short-book chapters exceed it,
+    # while ~1200 CJK aligned chunks stay comfortably underneath.
+    manifest = build_phase3_dataset(
+        books_dir=books_dir,
+        out_dir=out_dir,
+        single_shot_target=20,
+        kiem_lai_target=20,
+        repair_target=2,
+        val_target=0,
+        max_est_tokens=4200,
+        sft_chunk_target_cjk=1200,
+        seed=20261225,
+    )
+    assert manifest["sft_chunk_target_cjk"] == 1200
+    assert manifest["rejected"].get("token_limit", 0) == 0
+    assert manifest["rejected"].get("single_fallback_alignment_failed", 0) == 0
+    train_rows = [
+        json.loads(line)
+        for line in (out_dir / "train.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    short_rows = [r for r in train_rows if r["book"] == "kiem-dao-de-nhat-tien"]
+    short_tr = [r for r in short_rows if r["task"] != "repair_json"]
+    kl_rows = [r for r in train_rows if r["book"] == "kiem-lai"]
+    assert any(r["task"] == "translate_chunk0" for r in short_tr)
+    assert any(r["task"] == "translate_cont" for r in short_tr)
+    assert all(r["task"] != "translate_single" for r in short_rows)
+    assert any(r["task"] == "translate_cont" for r in kl_rows)
+    assert all(r["est_total_tokens"] <= 4200 for r in train_rows)
+    # ch11 follows ch10 so chunk0 uses ch10 or None; cont chunks use own chapter_id
+    for r in short_tr:
+        if r["chunk_idx"] > 0:
+            assert r["prev_tail_source_chapter_id"] == r["chapter_id"]
+        else:
+            assert r["prev_tail_source_chapter_id"] in {None, r["chapter_id"] - 1}
+
+    # Verify CLI flag --sft-chunk-target-cjk is accepted and wired.
+    from tools.phase3_sft.build_dataset import main
+
+    cli_out = tmp_path / "cli_out"
+    rc = main(
+        [
+            "--books-dir",
+            str(books_dir),
+            "--out-dir",
+            str(cli_out),
+            "--single-shot-target",
+            "10",
+            "--kiem-lai-target",
+            "10",
+            "--repair-target",
+            "0",
+            "--val-target",
+            "0",
+            "--sft-chunk-target-cjk",
+            "1800",
+        ]
+    )
+    assert rc == 0
+    cli_manifest = json.loads((cli_out / "manifest.json").read_text(encoding="utf-8"))
+    assert cli_manifest["sft_chunk_target_cjk"] == 1800

@@ -156,6 +156,7 @@ def build_phase3_dataset(
     dropout_rate: float = 0.15,
     empty_prev_tail_prob: float = 0.20,
     max_est_tokens: int = MAX_SAMPLE_EST_TOKENS,
+    sft_chunk_target_cjk: int = 2000,
     seed: int = PHASE3_SEED,
 ) -> dict[str, Any]:
     """Build train.jsonl, val.jsonl, and manifest.json strictly read-only from books_dir."""
@@ -254,7 +255,91 @@ def build_phase3_dataset(
                 msgs[0]["content"] + "\n" + msgs[1]["content"] + "\n" + vi_text
             )
             if est > max_est_tokens:
-                reject_counts["token_limit"] += 1
+                raw_chunks = split_chapter_into_semantic_chunks(
+                    raw_text, target_cjk=sft_chunk_target_cjk
+                )
+                aligned = align_chunks_to_vi_paragraphs(
+                    chapter_id=ch.chapter_id,
+                    raw_chunks=raw_chunks,
+                    vi_full_text=vi_text,
+                    glossary_terms=terms,
+                    prev_chapter_tail=prev_tail,
+                )
+                if not aligned:
+                    reject_counts["single_fallback_alignment_failed"] += 1
+                    continue
+                target_bucket = (
+                    single_main
+                    if slug == "gou-zai-chu-sheng-mo-men-dang-ren-cai"
+                    else single_short
+                )
+                for ac in aligned:
+                    chunk_ctx_full = slice_sft_glossary(
+                        chapter_id=ch.chapter_id,
+                        raw_text=ac.raw_text,
+                        vi_text=ac.vi_text,
+                        glossary_terms=terms,
+                        rejected_aliases=aliases,
+                    )
+                    ok, reason = filter_aligned_chunk(ac, chunk_ctx_full)
+                    if not ok:
+                        reject_counts[f"single_fallback_{reason}"] += 1
+                        continue
+                    chunk_ctx_drop, _ = apply_leaf_glossary_dropout(
+                        chunk_ctx_full, ac.raw_text, dropout_rate=dropout_rate, rng=rng
+                    )
+                    chunk_gloss_compact = _format_local_glossary_compact(chunk_ctx_drop)
+                    chunk_msgs = build_v2112_translate_messages(
+                        chapter_id=ch.chapter_id,
+                        style_data=style_data,
+                        glossary_context_text=chunk_gloss_compact,
+                        system_glossary_context_text=chunk_gloss_compact,
+                        prev_tail_text=ac.prev_tail_text,
+                        raw_text=ac.raw_text,
+                        is_continuation=ac.is_continuation,
+                    )
+                    chunk_est = _estimate_prompt_tokens(
+                        chunk_msgs[0]["content"]
+                        + "\n"
+                        + chunk_msgs[1]["content"]
+                        + "\n"
+                        + ac.vi_text
+                    )
+                    if chunk_est > max_est_tokens:
+                        reject_counts["token_limit"] += 1
+                        continue
+                    task_name = (
+                        "translate_cont" if ac.is_continuation else "translate_chunk0"
+                    )
+                    target_bucket.append(
+                        {
+                            "id": f"{slug}:ch{ch.chapter_id:04d}:c{ac.chunk_idx}",
+                            "task": task_name,
+                            "book": slug,
+                            "chapter_id": ch.chapter_id,
+                            "chunk_idx": ac.chunk_idx,
+                            "prev_tail_source_chapter_id": (
+                                prev_src_cid if ac.chunk_idx == 0 else ch.chapter_id
+                            ),
+                            "est_total_tokens": chunk_est,
+                            "messages": [
+                                *chunk_msgs,
+                                {"role": "assistant", "content": ac.vi_text},
+                            ],
+                        }
+                    )
+                    repair_pool.append(
+                        {
+                            "book": slug,
+                            "chapter_id": ch.chapter_id,
+                            "chunk_idx": ac.chunk_idx,
+                            "is_continuation": ac.is_continuation,
+                            "raw_text": ac.raw_text,
+                            "vi_text": ac.vi_text,
+                            "glossary_ctx": chunk_ctx_full,
+                            "style_data": style_data,
+                        }
+                    )
                 continue
             rec = {
                 "id": f"{slug}:ch{ch.chapter_id:04d}:s0",
@@ -307,7 +392,9 @@ def build_phase3_dataset(
                 continue
             raw_text = raw_path.read_text(encoding="utf-8")
             vi_text = tr_path.read_text(encoding="utf-8").strip()
-            raw_chunks = split_chapter_into_semantic_chunks(raw_text, target_cjk=3500)
+            raw_chunks = split_chapter_into_semantic_chunks(
+                raw_text, target_cjk=sft_chunk_target_cjk
+            )
             prev_ch_tail = ""
             prev_src_cid: int | None = None
             prev_entry = by_id.get(ch.chapter_id - 1)
@@ -439,6 +526,7 @@ def build_phase3_dataset(
         "seed": seed,
         "dropout_rate": dropout_rate,
         "max_est_tokens": max_est_tokens,
+        "sft_chunk_target_cjk": sft_chunk_target_cjk,
         "holdout_ranges": {
             k: [list(rng_t) for rng_t in v] for k, v in HOLDOUT_RANGES.items()
         },
@@ -479,6 +567,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--repair-target", type=int, default=120)
     parser.add_argument("--val-target", type=int, default=100)
     parser.add_argument("--dropout-rate", type=float, default=0.15)
+    parser.add_argument("--sft-chunk-target-cjk", type=int, default=2000)
     parser.add_argument("--seed", type=int, default=PHASE3_SEED)
     args = parser.parse_args(argv)
     manifest = build_phase3_dataset(
@@ -489,6 +578,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         repair_target=args.repair_target,
         val_target=args.val_target,
         dropout_rate=args.dropout_rate,
+        sft_chunk_target_cjk=args.sft_chunk_target_cjk,
         seed=args.seed,
     )
     print(json.dumps(manifest, indent=2, ensure_ascii=False))

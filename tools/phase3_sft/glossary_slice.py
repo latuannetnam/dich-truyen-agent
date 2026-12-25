@@ -72,7 +72,12 @@ def slice_sft_glossary(
         target_folded = fold_vi_lookup(entry.translation)
         if not target_folded or target_folded not in vi_folded:
             continue
-        relevant[term] = _to_glossary_context_term(entry, aliases_map.get(term, []))
+        filtered_aliases = [
+            a
+            for a in aliases_map.get(term, [])
+            if fold_vi_lookup(a.strip()) != target_folded
+        ]
+        relevant[term] = _to_glossary_context_term(entry, filtered_aliases)
     return GlossaryContext(chapter_id=chapter_id, terms=relevant)
 
 
