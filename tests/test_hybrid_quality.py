@@ -88,7 +88,11 @@ def test_glossary_adherence_gate_filters_and_diacritics() -> None:
             ),
             "山": GlossaryContextTerm(translation="Sơn", category="location"),
             "东西": GlossaryContextTerm(translation="đồ vật", category="other"),
-            "剑气": GlossaryContextTerm(translation="Kiếm Khí", category="cultivation"),
+            "剑气": GlossaryContextTerm(
+                translation="Kiếm Khí",
+                category="cultivation",
+                is_canonical=True,
+            ),
         },
     )
     res_ok = check_glossary_adherence(
@@ -290,6 +294,7 @@ def test_verify_chunk_translation_missing_term_has_snippet_and_no_bogus_bad_line
             "飞剑": GlossaryContextTerm(
                 translation="Phi Kiếm",
                 category="item",
+                is_canonical=True,
             )
         },
     )
@@ -331,3 +336,74 @@ def test_clear_adherence_warning_removes_entry_and_unlinks_when_empty(
     clear_adherence_warning(ws, 2)
     assert load_adherence_warnings(ws) == {}
     assert not warn_file.exists()
+
+
+def test_glossary_adherence_skips_2char_noncanonical_common_words_and_shadowed_substrings() -> (
+    None
+):
+    ctx = GlossaryContext(
+        chapter_id=1075,
+        terms={
+            "辛苦": GlossaryContextTerm(
+                translation="Tân Khổ",
+                category="cultivation",
+                is_canonical=False,
+            ),
+            "美酒": GlossaryContextTerm(
+                translation="Mỹ Tửu",
+                category="item",
+                is_canonical=False,
+            ),
+            "电掣": GlossaryContextTerm(
+                translation="Điện Xiết",
+                category="technique",
+                is_canonical=False,
+            ),
+            "剑气": GlossaryContextTerm(
+                translation="Kiếm Khí",
+                category="cultivation",
+                is_canonical=True,
+            ),
+            "陈国": GlossaryContextTerm(
+                translation="Trần Quốc",
+                category="location",
+                is_canonical=False,
+            ),
+            "绣花江": GlossaryContextTerm(
+                translation="sông Tú Hoa",
+                category="location",
+                is_canonical=False,
+            ),
+            "绣花": GlossaryContextTerm(
+                translation="Tú Hoa",
+                category="technique",
+                is_canonical=True,
+            ),
+        },
+    )
+
+    # Common 2-char non-canonical words/idioms and shadowed substring must not false-fire
+    raw_ok = "他这一路辛苦了，喝点美酒，速度风驰电掣，来到绣花江边。"
+    vi_ok = (
+        "Hắn cả chặng đường vất vả rồi, uống chút rượu ngon, "
+        "tốc độ nhanh như gió chớp, đi tới bên sông Tú Hoa."
+    )
+    res_ok = check_glossary_adherence(raw_ok, vi_ok, ctx)
+    assert res_ok.ok is True
+    assert res_ok.missing_terms == []
+
+    # Canonical 2-char term, jieba-tagged 2-char proper noun, and unsatisfied longer compound DO fire
+    raw_miss = "他这一路辛苦了，喝点美酒，速度风驰电掣，剑气斩向陈国绣花江。"
+    vi_miss = (
+        "Hắn cả chặng đường vất vả rồi, uống chút rượu ngon, "
+        "tốc độ nhanh như gió chớp, luồng sáng chém về phía bờ sông kia."
+    )
+    res_miss = check_glossary_adherence(raw_miss, vi_miss, ctx)
+    assert res_miss.ok is False
+    missing_terms = [m["term"] for m in res_miss.missing_terms]
+    assert "剑气" in missing_terms
+    assert "陈国" in missing_terms
+    assert "绣花江" in missing_terms
+    assert "辛苦" not in missing_terms
+    assert "美酒" not in missing_terms
+    assert "电掣" not in missing_terms

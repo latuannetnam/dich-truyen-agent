@@ -81,13 +81,19 @@ def _setup_workspace(
                     is_canonical=True,
                 ),
                 "剑气": GlossaryTerm(
-                    translation="Kiếm Khí", category="cultivation", source="manual"
+                    translation="Kiếm Khí",
+                    category="cultivation",
+                    source="manual",
+                    is_canonical=True,
                 ),
                 "青云宗": GlossaryTerm(
                     translation="Thanh Vân Tông", category="sect", source="manual"
                 ),
                 "长生": GlossaryTerm(
-                    translation="Trường Sinh", category="cultivation", source="manual"
+                    translation="Trường Sinh",
+                    category="cultivation",
+                    source="manual",
+                    is_canonical=True,
                 ),
             }
         ),

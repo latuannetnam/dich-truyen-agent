@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import logging
 import math
 from pathlib import Path
 import re
 from typing import Any
 
+import jieba
+import jieba.posseg as pseg
 import yaml
 
 from dich_truyen_agent.glossary import _find_phrase_lines, find_rejected_alias_usages
@@ -14,8 +17,11 @@ from dich_truyen_agent.qa import _find_archaic_modern_pronoun_hits
 from dich_truyen_agent.storage import atomic_write_text
 from dich_truyen_agent.text_norm import CJK_IDEOGRAPH_RE
 
+jieba.setLogLevel(logging.WARNING)
+
 _DUP_HEADER_RE = re.compile(r"^\s*#\s*(?:Chương|Chuong)\b[^\n]*\r?\n+", re.IGNORECASE)
 _QUOTE_PAIRS = (("“", "”"), ("「", "」"), ("『", "』"))
+_PROPER_NOUN_POS = frozenset({"nr", "ns", "nz", "nt"})
 ADHERENCE_WARNINGS_REL = Path("reports") / "glossary-adherence-warnings.yaml"
 
 
@@ -141,21 +147,45 @@ def check_glossary_adherence(
 ) -> GlossaryAdherenceResult:
     """Check that multi-char non-'other' glossary terms present in raw appear in translation."""
     vi_folded = translated_text.casefold()
-    missing: list[dict[str, str]] = []
-    for src_term, ctx_term in glossary_context.terms.items():
-        if len(src_term) <= 1 or ctx_term.category == "other":
+    candidates = [
+        (src_term, ctx_term)
+        for src_term, ctx_term in glossary_context.terms.items()
+        if len(src_term) > 1 and ctx_term.category != "other" and src_term in raw_text
+    ]
+    masked_raw = raw_text
+    active_terms: set[str] = set()
+    for src_term, ctx_term in sorted(
+        candidates, key=lambda item: (-len(item[0]), item[0])
+    ):
+        if src_term not in masked_raw:
             continue
-        if src_term not in raw_text:
+        active_terms.add(src_term)
+        expected = ctx_term.translation
+        if expected and expected.casefold() in vi_folded:
+            masked_raw = masked_raw.replace(src_term, "□" * len(src_term))
+
+    proper_2char: set[str] | None = None
+    missing: list[dict[str, str]] = []
+    for src_term, ctx_term in candidates:
+        if src_term not in active_terms:
             continue
         expected = ctx_term.translation
-        if not expected:
+        if not expected or expected.casefold() in vi_folded:
             continue
-        if expected.casefold() not in vi_folded:
-            idx = raw_text.find(src_term)
-            start = max(0, idx - 40)
-            end = min(len(raw_text), idx + len(src_term) + 40)
-            snippet = raw_text[start:end].replace("\n", " ").strip()
-            missing.append({"term": src_term, "expected": expected, "snippet": snippet})
+        if len(src_term) == 2 and not ctx_term.is_canonical:
+            if proper_2char is None:
+                proper_2char = {
+                    pair.word
+                    for pair in pseg.cut(masked_raw)
+                    if len(pair.word) == 2 and pair.flag in _PROPER_NOUN_POS
+                }
+            if src_term not in proper_2char:
+                continue
+        idx = raw_text.find(src_term)
+        start = max(0, idx - 40)
+        end = min(len(raw_text), idx + len(src_term) + 40)
+        snippet = raw_text[start:end].replace("\n", " ").strip()
+        missing.append({"term": src_term, "expected": expected, "snippet": snippet})
     return GlossaryAdherenceResult(ok=not missing, missing_terms=missing)
 
 
