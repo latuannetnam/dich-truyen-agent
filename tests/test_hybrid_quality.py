@@ -636,3 +636,59 @@ def test_replace_residual_multiword_rejected_aliases() -> None:
     )
     assert count == 1
     assert fixed == "Trần Bình An gọi An đi cùng Trần Bình An."
+
+
+def test_verify_chunk_flags_hangul_and_kana_residue() -> None:
+    ctx = GlossaryContext(chapter_id=1077, terms={})
+    raw = "星" * 300
+    vi = "Vị danh 숙 (túc) và あいう bước đi trong đêm dài. " * 22
+    ver = verify_chunk_translation(raw, vi, ctx, is_continuation=True)
+    assert ver.ok is False
+    assert ver.cjk_char_count >= 4
+    assert any("cjk_residue:숙" in bl["reason"] for bl in ver.bad_lines)
+
+
+def test_normalize_scene_dividers_rewrites_stars_when_raw_uses_emdash() -> None:
+    from dich_truyen_agent.orchestrator.hybrid_quality import normalize_scene_dividers
+
+    raw = "甲段。\n\n————\n\n乙段。"
+    vi = "Đoạn A.\n\n***\n\nĐoạn B.\n\n---\n\nĐoạn C."
+    assert (
+        normalize_scene_dividers(raw, vi)
+        == "Đoạn A.\n\n————\n\nĐoạn B.\n\n————\n\nĐoạn C."
+    )
+    # Do not rewrite when raw itself uses ***
+    raw_stars = "甲段。\n\n***\n\n乙段。"
+    assert normalize_scene_dividers(raw_stars, vi) == vi
+
+
+def test_verify_chunk_dropped_content_gate_and_missing_dividers() -> None:
+    ctx = GlossaryContext(chapter_id=85, terms={})
+    raw_paras = ["甲" * 120] * 10 + ["————"] + ["乙" * 120] * 2
+    raw = "\n\n".join(raw_paras)  # 1,440 CJK, 12 prose paras, 1 divider
+
+    # Summarized short output (< 2.20 chars/CJK) -> dropped_content=True, length_ratio_ok=False
+    too_short = "\n\n".join(["Đoạn văn ngắn ngủi tóm tắt."] * 12)
+    ver_short = verify_chunk_translation(raw, too_short, ctx, is_continuation=True)
+    assert ver_short.ok is False
+    assert ver_short.dropped_content is True
+    assert ver_short.length_ratio_ok is False
+    assert "dropped_content" in ver_short.reasons
+    assert ver_short.missing_scene_dividers == 1
+
+    # Merged/dropped paragraphs (< 50% of 12 prose paras = < 6) even with enough chars -> dropped_content=True
+    few_paras = "\n\n".join(["Một đoạn rất dài kể lại chuyện xưa. " * 35] * 4)
+    ver_paras = verify_chunk_translation(raw, few_paras, ctx, is_continuation=True)
+    assert ver_paras.ok is False
+    assert ver_paras.dropped_content is True
+    assert ver_paras.length_ratio_ok is False
+    assert "dropped_content" in ver_paras.reasons
+
+    # Healthy output passes while missing_scene_dividers stays diagnostic-only
+    healthy = "\n\n".join(
+        ["Trần Bình An chậm rãi bước qua con ngõ nhỏ vắng lặng này. " * 7] * 12
+    )
+    ver_ok = verify_chunk_translation(raw, healthy, ctx, is_continuation=True)
+    assert ver_ok.ok is True
+    assert ver_ok.dropped_content is False
+    assert ver_ok.missing_scene_dividers == 1

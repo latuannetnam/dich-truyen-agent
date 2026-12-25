@@ -13,12 +13,15 @@ import yaml
 
 from dich_truyen_agent.glossary import _find_phrase_lines, find_rejected_alias_usages
 from dich_truyen_agent.models import GlossaryContext
+from dich_truyen_agent.orchestrator.runners.gguf_vocab import EAST_ASIAN_SCRIPT_RE
 from dich_truyen_agent.qa import _find_archaic_modern_pronoun_hits
 from dich_truyen_agent.storage import atomic_write_text
 from dich_truyen_agent.text_norm import (
     CJK_IDEOGRAPH_RE,
     normalize_staged_chapter_header,
 )
+
+FOREIGN_EAST_ASIAN_RE = EAST_ASIAN_SCRIPT_RE
 
 jieba.setLogLevel(logging.WARNING)
 
@@ -136,6 +139,8 @@ _CLASSIFIER_TOKENS = frozenset(
     }
 )
 ADHERENCE_WARNINGS_REL = Path("reports") / "glossary-adherence-warnings.yaml"
+_EMDASH_DIVIDER_RE = re.compile(r"^[ \t]*[—─]{3,}[ \t]*$")
+_ALT_DIVIDER_RE = re.compile(r"^[ \t]*(?:[*＊]{3,}|-{3,})[ \t]*$")
 
 
 @dataclass
@@ -160,6 +165,8 @@ class ChunkVerificationResult:
     bad_lines: list[dict[str, Any]] = field(default_factory=list)
     missing_terms: list[dict[str, str]] = field(default_factory=list)
     reasons: list[str] = field(default_factory=list)
+    dropped_content: bool = False
+    missing_scene_dividers: int = 0
 
 
 def _cjk_count(text: str) -> int:
@@ -252,6 +259,47 @@ def split_chapter_into_semantic_chunks(
 def strip_duplicate_continuation_header(text: str) -> str:
     """Strip an accidentally repeated '# Chương ...' heading from continuation chunks."""
     return _DUP_HEADER_RE.sub("", text, count=1)
+
+
+def _is_divider_line(line: str) -> bool:
+    return bool(_EMDASH_DIVIDER_RE.match(line) or _ALT_DIVIDER_RE.match(line))
+
+
+def _count_prose_paragraphs(text: str) -> int:
+    return sum(
+        1
+        for line in re.split(r"\r?\n+", text)
+        if line.strip() and not _is_divider_line(line)
+    )
+
+
+def _count_scene_dividers(text: str) -> int:
+    return sum(1 for line in text.splitlines() if _is_divider_line(line))
+
+
+def normalize_scene_dividers(raw_text: str, translated_text: str) -> str:
+    """Rewrite standalone *** / --- dividers to ———— when raw_text exclusively uses em-dash dividers."""
+    if not raw_text or not translated_text:
+        return translated_text
+    raw_lines = raw_text.splitlines()
+    has_emdash = any(_EMDASH_DIVIDER_RE.match(ln) for ln in raw_lines)
+    has_alt = any(_ALT_DIVIDER_RE.match(ln) for ln in raw_lines)
+    if not has_emdash or has_alt:
+        return translated_text
+    out_lines: list[str] = []
+    for line in translated_text.splitlines(keepends=True):
+        ending = ""
+        if line.endswith("\r\n"):
+            core, ending = line[:-2], "\r\n"
+        elif line.endswith(("\n", "\r")):
+            core, ending = line[:-1], line[-1]
+        else:
+            core = line
+        if _ALT_DIVIDER_RE.match(core):
+            out_lines.append("————" + ending)
+        else:
+            out_lines.append(line)
+    return "".join(out_lines)
 
 
 def normalize_hybrid_chunk0_header(text: str, chapter_id: int) -> str:
@@ -508,7 +556,7 @@ def verify_chunk_translation(
         bad_lines.append(entry)
 
     cjk_count = 0
-    for match in CJK_IDEOGRAPH_RE.finditer(translated_text):
+    for match in FOREIGN_EAST_ASIAN_RE.finditer(translated_text):
         cjk_count += 1
         line_no = translated_text[: match.start()].count("\n") + 1
         if line_no not in bad_by_no:
@@ -538,6 +586,26 @@ def verify_chunk_translation(
         if ratio < 1.5 or ratio > 6.0:
             length_ratio_ok = False
             reasons.append(f"length_ratio:{ratio:.2f}")
+
+    missing_scene_dividers = max(
+        0, _count_scene_dividers(raw_text) - _count_scene_dividers(translated_text)
+    )
+    dropped_content = False
+    if raw_cjk >= 1000 and translated_text.strip():
+        vi_body = translated_text
+        if not is_continuation and lines and lines[0].lstrip().startswith("# "):
+            body_start = 2 if len(lines) >= 2 and lines[1] == "" else 1
+            vi_body = "\n".join(lines[body_start:])
+        raw_prose_paras = _count_prose_paragraphs(raw_text)
+        vi_prose_paras = _count_prose_paragraphs(vi_body)
+        vi_body_len = len(vi_body.strip())
+        if (vi_body_len / raw_cjk < 2.20) or (
+            raw_prose_paras >= 8
+            and vi_prose_paras < max(2, math.floor(raw_prose_paras * 0.50))
+        ):
+            dropped_content = True
+            length_ratio_ok = False
+            reasons.append("dropped_content")
 
     curly_unbalanced = translated_text.count("“") != translated_text.count("”")
     straight_unbalanced = translated_text.count('"') % 2 != 0
@@ -603,6 +671,8 @@ def verify_chunk_translation(
         bad_lines=bad_lines,
         missing_terms=adherence.missing_terms,
         reasons=reasons,
+        dropped_content=dropped_content,
+        missing_scene_dividers=missing_scene_dividers,
     )
 
 

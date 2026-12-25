@@ -119,3 +119,23 @@ def test_gguf_vocab_rejects_invalid_headers(tmp_path: Path) -> None:
     )
     with pytest.raises(ValueError, match="tokenizer.ggml.tokens"):
         extract_cjk_token_ids(missing_toks)
+
+
+def test_extract_cjk_token_ids_blocks_hangul_and_kana() -> None:
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as td:
+        clear_cjk_logit_bias_cache()
+        tokens = [
+            "Trần",  # 0: Vietnamese
+            "숙",  # 1: Hangul syllable
+            "ㄱ",  # 2: Hangul compat jamo
+            "あ",  # 3: Hiragana
+            "ア",  # 4: Katakana
+            "剑",  # 5: CJK Unified
+            "<0xEC>",  # 6: raw byte token (excluded)
+            "。",  # 7: fullwidth punctuation (excluded)
+            "————",  # 8: em-dash divider (excluded)
+        ]
+        gguf = _write_synthetic_gguf_v3(Path(td) / "ea.gguf", tokens)
+        assert extract_cjk_token_ids(gguf) == (1, 2, 3, 4, 5)

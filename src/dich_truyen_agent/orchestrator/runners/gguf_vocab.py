@@ -38,7 +38,12 @@ _FIXED_SCALAR_SIZES: dict[int, int] = {
     _GGUF_TYPE_FLOAT64: 8,
 }
 
-_CJK_VOCAB_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
+EAST_ASIAN_SCRIPT_RE = re.compile(
+    r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff"  # CJK Unified + Ext A + Compat
+    r"\u1100-\u11ff\u3130-\u318f\ua960-\ua97f\uac00-\ud7af\ud7b0-\ud7ff"  # Hangul
+    r"\u3040-\u309f\u30a0-\u30ff\u31f0-\u31ff]"  # Hiragana + Katakana
+)
+_CJK_VOCAB_RE = EAST_ASIAN_SCRIPT_RE
 _RAW_BYTE_TOKEN_RE = re.compile(r"^<0x[0-9A-Fa-f]{2}>$")
 
 _CJK_BIAS_CACHE: dict[
