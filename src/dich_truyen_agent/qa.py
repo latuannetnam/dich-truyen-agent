@@ -494,6 +494,26 @@ def run_qa_check(workspace_root: Path) -> QAReport:
                 )
             )
 
+    # 4b. Optional Hybrid Glossary Adherence Warnings
+    from dich_truyen_agent.orchestrator.hybrid_quality import load_adherence_warnings
+
+    for cid, missing_terms in sorted(load_adherence_warnings(workspace_root).items()):
+        summary_terms = ", ".join(
+            f"{m.get('term')}->{m.get('expected')}" for m in missing_terms[:5]
+        )
+        findings.append(
+            QAFinding(
+                chapter_id=cid,
+                finding_type=QAFindingType.GLOSSARY,
+                severity="warning",
+                message=(
+                    f"Glossary adherence warning: {len(missing_terms)} term(s) "
+                    f"missing after local repair ({summary_terms})."
+                ),
+                details={"missing_terms": missing_terms},
+            )
+        )
+
     # 5. Compile summary statistics
     error_count = sum(1 for f in findings if f.severity == "error")
     warning_count = sum(1 for f in findings if f.severity == "warning")

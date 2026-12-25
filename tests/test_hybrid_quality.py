@@ -1,0 +1,280 @@
+from __future__ import annotations
+
+from pathlib import Path
+
+from dich_truyen_agent.models import (
+    BookGlossary,
+    BookState,
+    ChapterCatalog,
+    ChapterCatalogEntry,
+    ChapterState,
+    GlossaryContext,
+    GlossaryContextTerm,
+    GlossaryTerm,
+    StageRecord,
+    StageStatus,
+)
+from dich_truyen_agent.orchestrator.hybrid_quality import (
+    check_glossary_adherence,
+    load_adherence_warnings,
+    record_adherence_warning,
+    split_chapter_into_semantic_chunks,
+    strip_duplicate_continuation_header,
+    verify_chunk_translation,
+)
+from dich_truyen_agent.qa import run_qa_check
+from dich_truyen_agent.storage import (
+    atomic_write_yaml,
+    find_orphan_temp_files,
+    sha256_file,
+)
+from dich_truyen_agent.text_norm import CJK_IDEOGRAPH_RE
+
+
+def test_chunker_balances_and_protects_open_dialogue_quotes() -> None:
+    paras = [
+        "甲" * 1800,
+        "乙" * 1800 + "“这句话",
+        "还在继续说着。”" + "丙" * 1800,
+        "丁" * 1800,
+        "戊" * 1800,
+    ]
+    raw = "\n\n".join(paras)
+    chunks = split_chapter_into_semantic_chunks(raw, target_cjk=4000)
+    assert len(chunks) == 3  # ceil(9000 / 4000) = 3
+    for ch in chunks[:-1]:
+        assert ch.count("“") == ch.count("”")
+    assert "\n\n".join(chunks) == raw
+
+
+def test_chunker_single_chunk_and_unbalanced_source_fallback() -> None:
+    short = "甲" * 1000
+    assert split_chapter_into_semantic_chunks(short, target_cjk=4000) == [short]
+    assert split_chapter_into_semantic_chunks("", target_cjk=4000) == []
+
+    broken = "\n\n".join(["“" + "甲" * 2500, "乙" * 2500, "丙" * 2500])
+    chunks = split_chapter_into_semantic_chunks(broken, target_cjk=4000)
+    assert len(chunks) >= 2
+    assert sum(len(CJK_IDEOGRAPH_RE.findall(c)) for c in chunks) == 7500
+
+
+def test_chunker_splits_oversized_single_newline_paragraph() -> None:
+    raw = "\n".join(["甲" * 3000, "乙" * 3000, "丙" * 3000])
+    chunks = split_chapter_into_semantic_chunks(raw, target_cjk=4000)
+    assert len(chunks) == 3
+    assert "\n".join(chunks) == raw
+
+
+def test_strip_duplicate_continuation_header() -> None:
+    assert (
+        strip_duplicate_continuation_header("# Chương 84: Tiêu Đề\n\nNội dung.")
+        == "Nội dung."
+    )
+    assert (
+        strip_duplicate_continuation_header("Nội dung bình thường.")
+        == "Nội dung bình thường."
+    )
+
+
+def test_glossary_adherence_gate_filters_and_diacritics() -> None:
+    ctx = GlossaryContext(
+        chapter_id=4,
+        terms={
+            "陈平安": GlossaryContextTerm(
+                translation="Trần Bình An",
+                category="character",
+                rejected_aliases=["Trần An"],
+            ),
+            "山": GlossaryContextTerm(translation="Sơn", category="location"),
+            "东西": GlossaryContextTerm(translation="đồ vật", category="other"),
+            "剑气": GlossaryContextTerm(translation="Kiếm Khí", category="cultivation"),
+        },
+    )
+    res_ok = check_glossary_adherence(
+        "陈平安带着山里的东西释放剑气。",
+        "trần bình an phóng ra kiếm khí.",
+        ctx,
+    )
+    assert res_ok.ok is True
+    assert res_ok.missing_terms == []
+
+    # Accent-sensitive: "Tran Binh An" does NOT satisfy "Trần Bình An"
+    res_miss = check_glossary_adherence(
+        "陈平安释放剑气。",
+        "Tran Binh An dùng sức.",
+        ctx,
+    )
+    assert res_miss.ok is False
+    assert [m["term"] for m in res_miss.missing_terms] == ["陈平安", "剑气"]
+
+    # Rejected aliases are forbidden and must NOT satisfy adherence
+    res_rejected = check_glossary_adherence(
+        "陈平安释放剑气。",
+        "Trần An phóng ra kiếm khí.",
+        ctx,
+    )
+    assert res_rejected.ok is False
+    assert [m["term"] for m in res_rejected.missing_terms] == ["陈平安"]
+
+
+def test_verify_chunk_translation_checks_cjk_ratio_quotes_and_adherence() -> None:
+    ctx = GlossaryContext(
+        chapter_id=4,
+        terms={
+            "陈平安": GlossaryContextTerm(
+                translation="Trần Bình An",
+                category="character",
+                rejected_aliases=["Trần An"],
+            )
+        },
+    )
+    raw = "陈平安" + "走" * 300
+    good = "Trần Bình An bước đi " * 40
+    assert verify_chunk_translation(raw, good, ctx, is_continuation=True).ok is True
+
+    bad = "“Trần Bình An 走." + "a" * 800
+    ver = verify_chunk_translation(raw, bad, ctx, is_continuation=True)
+    assert ver.ok is False
+    assert ver.cjk_char_count == 1
+    assert ver.quote_unbalanced is True
+    assert ver.rejected_alias_count == 0
+    assert ver.modern_pronoun_hits == 0
+
+    # Rejected alias is a hard failure and records line + reason even with CJK on same line
+    bad_alias = "Trần An 走 cùng Trần Bình An.\n" + ("Hắn bước đi rất nhanh. " * 35)
+    ver_alias = verify_chunk_translation(raw, bad_alias, ctx, is_continuation=True)
+    assert ver_alias.ok is False
+    assert ver_alias.rejected_alias_count == 1
+    assert "rejected_alias:Trần An" in ver_alias.reasons
+    assert len(ver_alias.bad_lines) == 1
+    assert ver_alias.bad_lines[0]["line"] == 1
+    assert "rejected_alias:Trần An" in ver_alias.bad_lines[0]["reason"]
+    assert "cjk_residue:走" in ver_alias.bad_lines[0]["reason"]
+
+
+def test_verify_chunk_translation_archaic_modern_pronouns() -> None:
+    ctx = GlossaryContext(
+        chapter_id=4,
+        terms={
+            "陈平安": GlossaryContextTerm(
+                translation="Trần Bình An",
+                category="character",
+            )
+        },
+    )
+    raw = "陈平安" + "走" * 300
+    filler = "Hắn chậm rãi bước qua ngõ nhỏ vắng lặng. " * 20
+
+    # Continuation chunk: line 1 must also be checked (no chapter header on line 1)
+    cont_vi = f"Anh ấy nhìn Trần Bình An.\n{filler}"
+    assert verify_chunk_translation(raw, cont_vi, ctx, is_continuation=True).ok is True
+    assert (
+        verify_chunk_translation(
+            raw, cont_vi, ctx, is_continuation=True, style_tone="modern-natural"
+        ).ok
+        is True
+    )
+
+    ver_cont = verify_chunk_translation(
+        raw, cont_vi, ctx, is_continuation=True, style_tone="archaic"
+    )
+    assert ver_cont.ok is False
+    assert ver_cont.modern_pronoun_hits == 1
+    assert ver_cont.length_ratio_ok is True
+    assert ver_cont.cjk_char_count == 0
+    assert ver_cont.quote_unbalanced is False
+    assert ver_cont.rejected_alias_count == 0
+    assert ver_cont.missing_terms == []
+    assert "modern_pronoun:Anh ấy" in ver_cont.reasons
+    assert ver_cont.bad_lines[0]["line"] == 1
+    assert "modern_pronoun:Anh ấy" in ver_cont.bad_lines[0]["reason"]
+
+    # Non-continuation chunk: line 1 header is skipped, body line numbers remain 1-based
+    first_vi = f"# Chương 4: Tôi đi\n\nCô ấy nhìn Trần Bình An.\n{filler}"
+    ver_first = verify_chunk_translation(
+        raw, first_vi, ctx, is_continuation=False, style_tone="archaic"
+    )
+    assert ver_first.ok is False
+    assert ver_first.modern_pronoun_hits == 1
+    assert "modern_pronoun:Cô ấy" in ver_first.reasons
+    assert ver_first.bad_lines[0]["line"] == 3
+    assert "modern_pronoun:Cô ấy" in ver_first.bad_lines[0]["reason"]
+
+
+def test_adherence_warnings_atomic_persistence_and_qa_hook(tmp_path: Path) -> None:
+    ws = tmp_path / "book"
+    (ws / "raw").mkdir(parents=True)
+    (ws / "translations").mkdir(parents=True)
+    (ws / "reports").mkdir(parents=True)
+    assert load_adherence_warnings(ws) == {}
+
+    raw_file = ws / "raw" / "0001-ch1.txt"
+    vi_file = ws / "translations" / "0001-ch1.txt"
+    raw_file.write_text("陈平安" + "走" * 120, encoding="utf-8")
+    vi_file.write_text("# Chương 1: Mở\n\n" + "Hắn bước đi. " * 25, encoding="utf-8")
+    atomic_write_yaml(
+        ws / "chapters.yaml",
+        ChapterCatalog(
+            chapters=[
+                ChapterCatalogEntry(
+                    chapter_id=1,
+                    slug="ch1",
+                    source_url="https://example.com/1",
+                    original_title="一",
+                    raw_filename="0001-ch1.txt",
+                    translation_filename="0001-ch1.txt",
+                )
+            ]
+        ),
+    )
+    atomic_write_yaml(
+        ws / "state.yaml",
+        BookState(
+            chapters=[
+                ChapterState(
+                    chapter_id=1,
+                    raw=StageRecord(
+                        status=StageStatus.COMPLETED,
+                        canonical_path="raw/0001-ch1.txt",
+                        sha256=sha256_file(raw_file),
+                    ),
+                    translation=StageRecord(
+                        status=StageStatus.COMPLETED,
+                        canonical_path="translations/0001-ch1.txt",
+                        sha256=sha256_file(vi_file),
+                    ),
+                )
+            ]
+        ),
+    )
+    atomic_write_yaml(
+        ws / "glossary.yaml",
+        BookGlossary(
+            terms={
+                "陈平安": GlossaryTerm(
+                    translation="Trần Bình An",
+                    category="character",
+                    source="manual",
+                )
+            }
+        ),
+    )
+
+    # Empty list is a no-op
+    record_adherence_warning(ws, 1, [])
+    assert load_adherence_warnings(ws) == {}
+
+    record_adherence_warning(ws, 1, [{"term": "陈平安", "expected": "Trần Bình An"}])
+    record_adherence_warning(ws, 2, [{"term": "剑气", "expected": "Kiếm Khí"}])
+    assert find_orphan_temp_files(ws) == []
+    assert load_adherence_warnings(ws) == {
+        1: [{"term": "陈平安", "expected": "Trần Bình An"}],
+        2: [{"term": "剑气", "expected": "Kiếm Khí"}],
+    }
+
+    report = run_qa_check(ws)
+    assert report.summary["error_count"] == 0
+    assert any(
+        f.severity == "warning" and "adherence" in f.message.lower()
+        for f in report.findings
+    )
