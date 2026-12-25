@@ -650,3 +650,60 @@ def test_translate_prompt_includes_register_four_examples_and_vietnamese_craft()
     assert "Sắc thái thể loại: hiện đại, thành thị" in seen_system[1]
     assert "Ví dụ Việt 2" in seen_system[1]
     assert "Ví dụ Việt 3" not in seen_system[1]
+
+
+def test_manager_auto_moe_cache_fit_and_ram_fallback(tmp_path: Path) -> None:
+    exe = tmp_path / "llama-server.exe"
+    model = tmp_path / "model.gguf"
+    exe.write_bytes(b"bin")
+    model.write_bytes(b"mod")
+
+    mgr_high = LlamaServerManager(
+        base_url="http://127.0.0.1:1235",
+        llama_bin=exe,
+        llama_model=model,
+        n_cpu_moe=None,
+        ram_gib_detector=lambda: 64.0,
+    )
+    cmd_high = mgr_high.build_command()
+    assert "--moe-cache-fit" in cmd_high
+    assert "--moe-cache-cpu-share" in cmd_high
+    assert "0.90" in cmd_high
+    assert "--n-cpu-moe" not in cmd_high
+    assert "--swa-full" not in cmd_high
+
+    mgr_low = LlamaServerManager(
+        base_url="http://127.0.0.1:1235",
+        llama_bin=exe,
+        llama_model=model,
+        n_cpu_moe=None,
+        ram_gib_detector=lambda: 32.0,
+    )
+    cmd_low = mgr_low.build_command()
+    assert "--moe-cache-fit" not in cmd_low
+    idx = cmd_low.index("--n-cpu-moe")
+    assert cmd_low[idx + 1] == "13"
+
+    mgr_unknown = LlamaServerManager(
+        base_url="http://127.0.0.1:1235",
+        llama_bin=exe,
+        llama_model=model,
+        n_cpu_moe=None,
+        ram_gib_detector=lambda: None,
+    )
+    cmd_unknown = mgr_unknown.build_command()
+    assert "--moe-cache-fit" not in cmd_unknown
+    idx_u = cmd_unknown.index("--n-cpu-moe")
+    assert cmd_unknown[idx_u + 1] == "13"
+
+    mgr_explicit = LlamaServerManager(
+        base_url="http://127.0.0.1:1235",
+        llama_bin=exe,
+        llama_model=model,
+        n_cpu_moe=11,
+        ram_gib_detector=lambda: 64.0,
+    )
+    cmd_explicit = mgr_explicit.build_command()
+    assert "--moe-cache-fit" not in cmd_explicit
+    idx_e = cmd_explicit.index("--n-cpu-moe")
+    assert cmd_explicit[idx_e + 1] == "11"

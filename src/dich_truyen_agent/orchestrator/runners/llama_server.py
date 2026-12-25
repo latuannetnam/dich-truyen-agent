@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import atexit
 from collections.abc import Callable
+import ctypes
 from dataclasses import dataclass, field
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -22,6 +24,52 @@ _JSON_FENCE_RE = re.compile(
     r"```(?:json)?\s*\r?\n?(.*?)\r?\n?```", re.DOTALL | re.IGNORECASE
 )
 _SHARED_CRAFT_HEADER = "## Universal Craft (shared with ag_translator)"
+
+MIN_RAM_GIB_FOR_MOE_CACHE_FIT = 48.0
+DEFAULT_FALLBACK_N_CPU_MOE = 13
+DEFAULT_MOE_CACHE_CPU_SHARE = 0.90
+
+
+def detect_total_ram_gib() -> float | None:
+    """Return total installed physical RAM in GiB using stdlib APIs, or None if unavailable."""
+    try:
+        if os.name == "nt":
+
+            class _MemoryStatusEx(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            status = _MemoryStatusEx()
+            status.dwLength = ctypes.sizeof(_MemoryStatusEx)
+            if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+                return None
+            return float(status.ullTotalPhys) / (1024**3)
+        if hasattr(os, "sysconf"):
+            page_size = os.sysconf("SC_PAGE_SIZE")
+            phys_pages = os.sysconf("SC_PHYS_PAGES")
+            if page_size > 0 and phys_pages > 0:
+                return float(page_size * phys_pages) / (1024**3)
+        meminfo = Path("/proc/meminfo")
+        if meminfo.is_file():
+            for line in meminfo.read_text(
+                encoding="utf-8", errors="ignore"
+            ).splitlines():
+                if line.startswith("MemTotal:"):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        return float(parts[1]) / (1024**2)
+    except Exception:
+        return None
+    return None
 
 
 class LlamaServerError(RuntimeError):
@@ -182,7 +230,9 @@ class LlamaServerManager:
         llama_bin: Path | str | None = None,
         llama_model: Path | str | None = None,
         llama_mtp_model: Path | str | None = None,
-        n_cpu_moe: int = 13,
+        n_cpu_moe: int | None = None,
+        moe_cache_cpu_share: float = DEFAULT_MOE_CACHE_CPU_SHARE,
+        ram_gib_detector: Callable[[], float | None] = detect_total_ram_gib,
         ctx_size: int = 16384,
         autostart: bool = True,
         log_path: Path | None = None,
@@ -199,6 +249,8 @@ class LlamaServerManager:
         self.llama_model = Path(llama_model) if llama_model else None
         self.llama_mtp_model = Path(llama_mtp_model) if llama_mtp_model else None
         self.n_cpu_moe = n_cpu_moe
+        self.moe_cache_cpu_share = moe_cache_cpu_share
+        self._ram_gib_detector = ram_gib_detector
         self.ctx_size = ctx_size
         self.autostart = autostart
         self.log_path = Path(log_path) if log_path else None
@@ -252,11 +304,22 @@ class LlamaServerManager:
             "0",
             "--load-mode",
             "none",
-            "--n-cpu-moe",
-            str(self.n_cpu_moe),
-            "--alias",
-            "local-translator",
         ]
+        if self.n_cpu_moe is not None:
+            cmd.extend(["--n-cpu-moe", str(self.n_cpu_moe)])
+        else:
+            ram_gib = self._ram_gib_detector()
+            if ram_gib is not None and ram_gib >= MIN_RAM_GIB_FOR_MOE_CACHE_FIT:
+                cmd.extend(
+                    [
+                        "--moe-cache-fit",
+                        "--moe-cache-cpu-share",
+                        f"{self.moe_cache_cpu_share:.2f}",
+                    ]
+                )
+            else:
+                cmd.extend(["--n-cpu-moe", str(DEFAULT_FALLBACK_N_CPU_MOE)])
+        cmd.extend(["--alias", "local-translator"])
         if self.llama_mtp_model is not None and self.llama_mtp_model.is_file():
             cmd.extend(["-md", str(self.llama_mtp_model), "--spec-type", "draft-mtp"])
         return cmd

@@ -824,7 +824,13 @@ class BookOrchestrator:
                 env_hybrid = OrchestratorConfig.resolve_hybrid_settings(
                     env_file=env_file
                 )
-                for k in ("llama_bin", "llama_model", "llama_mtp_model", "llama_url"):
+                for k in (
+                    "llama_bin",
+                    "llama_model",
+                    "llama_mtp_model",
+                    "llama_url",
+                    "llama_n_cpu_moe",
+                ):
                     if k == "llama_url":
                         url_explicit = bool(
                             hybrid_overrides and "llama_url" in hybrid_overrides
@@ -839,6 +845,19 @@ class BookOrchestrator:
                             not config_kwargs.get("llama_url") or is_default_on_switch
                         ) and env_hybrid.get("llama_url"):
                             config_kwargs["llama_url"] = env_hybrid["llama_url"]
+                    elif k == "llama_n_cpu_moe":
+                        ncmoe_explicit = bool(
+                            hybrid_overrides and "llama_n_cpu_moe" in hybrid_overrides
+                        )
+                        if (
+                            prev_engine != "hybrid"
+                            and not ncmoe_explicit
+                            and config_kwargs.get("llama_n_cpu_moe") is None
+                            and env_hybrid.get("llama_n_cpu_moe") is not None
+                        ):
+                            config_kwargs["llama_n_cpu_moe"] = env_hybrid[
+                                "llama_n_cpu_moe"
+                            ]
                     elif not config_kwargs.get(k) and env_hybrid.get(k):
                         config_kwargs[k] = env_hybrid[k]
 

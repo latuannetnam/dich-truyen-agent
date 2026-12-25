@@ -285,7 +285,7 @@ def test_hybrid_config_defaults_and_backward_compat(tmp_path: Path) -> None:
     cfg = OrchestratorConfig(workspace_root=tmp_path)
     assert cfg.engine == "agy"
     assert cfg.llama_url == "http://127.0.0.1:1235"
-    assert cfg.llama_n_cpu_moe == 13
+    assert cfg.llama_n_cpu_moe is None
     assert cfg.llama_autostart is True
     assert cfg.hybrid_chunk_threshold_cjk == 6500
     assert cfg.hybrid_chunk_target_cjk == 4000
@@ -296,12 +296,18 @@ def test_hybrid_config_defaults_and_backward_compat(tmp_path: Path) -> None:
 
     policy = RunPolicy.from_config(cfg)
     assert policy.engine == "agy"
+    assert policy.llama_n_cpu_moe is None
     assert policy.hybrid_max_local_cjk == 0
 
     # Legacy v2.10 RunPolicy dict without hybrid keys parses cleanly
     legacy = RunPolicy.model_validate({"scope_limit": 5})
     assert legacy.engine == "agy"
+    assert legacy.llama_n_cpu_moe is None
     assert legacy.hybrid_glossary_window_chapters == 10
+
+    # Legacy v2.11.0 RunPolicy dict with integer llama_n_cpu_moe stays pinned
+    legacy_v2110 = RunPolicy.model_validate({"engine": "hybrid", "llama_n_cpu_moe": 13})
+    assert legacy_v2110.llama_n_cpu_moe == 13
 
     summary = RunSummary(
         run_id=cfg.run_id,

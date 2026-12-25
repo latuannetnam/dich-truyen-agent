@@ -76,7 +76,7 @@ class OrchestratorConfig(BaseModel):
     llama_bin: str | None = None
     llama_model: str | None = None
     llama_mtp_model: str | None = None
-    llama_n_cpu_moe: int = Field(default=13, ge=0)
+    llama_n_cpu_moe: int | None = Field(default=None, ge=0)
     llama_autostart: bool = True
     hybrid_chunk_threshold_cjk: int = Field(default=6500, gt=0)
     hybrid_chunk_target_cjk: int = Field(default=4000, gt=0)
@@ -335,7 +335,16 @@ class OrchestratorConfig(BaseModel):
             "llama_n_cpu_moe": (
                 explicit_llama_n_cpu_moe
                 if explicit_llama_n_cpu_moe is not None
-                else _parse_int("DICH_TRUYEN_LLAMA_N_CPU_MOE", 13)
+                else (
+                    int(raw_ncmoe)
+                    if (
+                        raw_ncmoe := _read_env_value(
+                            "DICH_TRUYEN_LLAMA_N_CPU_MOE", env_file
+                        )
+                    )
+                    is not None
+                    else None
+                )
             ),
             "llama_autostart": (
                 explicit_llama_autostart
@@ -407,7 +416,7 @@ class RunPolicy(BaseModel):
     llama_bin: str | None = None
     llama_model: str | None = None
     llama_mtp_model: str | None = None
-    llama_n_cpu_moe: int = 13
+    llama_n_cpu_moe: int | None = None
     llama_autostart: bool = True
     hybrid_chunk_threshold_cjk: int = 6500
     hybrid_chunk_target_cjk: int = 4000
