@@ -436,3 +436,78 @@ def test_activity_tracer_retry_summary_attempt2_and_quota_exhausted(
         "timeout": 1,
         "quota": 1,
     }
+
+
+def test_activity_tracer_excludes_llama_server_from_usage_cache_and_retry_summary(
+    tmp_path: Path,
+) -> None:
+    run_dir = tmp_path / "reports" / "runs" / "test-run-llama-exclusion"
+    summary = RunSummary(
+        run_id="test-run-llama-exclusion",
+        status="running",
+        start_at="translate",
+        stop_after="translate",
+        selected_span=("translate", "translate"),
+        current_phase="translate",
+        requested_formats=["epub"],
+    )
+    tracer = ActivityTracer(run_dir, summary)
+    # Local llama_server invocation BEFORE any agy invocation must not leak via backfill
+    tracer.record_invocation(
+        {
+            "phase": "chapter_translation",
+            "subphase": "chunk",
+            "backend": "llama_server",
+            "chapter_id": 1,
+            "status": "completed",
+            "usage": {
+                "input_tokens": 5000,
+                "output_tokens": 2000,
+                "cache_read_tokens": 0,
+                "total_tokens": 7000,
+            },
+        }
+    )
+    assert len(tracer.summary.invocations) == 1
+    assert tracer.summary.total_usage == {}
+    assert tracer.summary.cache_hit_ratio == 0.0
+    assert tracer.summary.retry_summary == {}
+
+    tracer.record_invocation(
+        {
+            "phase": "chapter_translation",
+            "backend": "agy",
+            "chapter_id": 2,
+            "attempt": 1,
+            "status": "promoted",
+            "usage": {
+                "input_tokens": 100,
+                "output_tokens": 50,
+                "cache_read_tokens": 300,
+                "total_tokens": 450,
+            },
+        }
+    )
+    tracer.record_invocation(
+        {
+            "phase": "chapter_translation",
+            "subphase": "local_repair",
+            "backend": "llama_server",
+            "chapter_id": 3,
+            "status": "failed",
+            "failure_reason": "local boom",
+            "usage": {"input_tokens": 900, "output_tokens": 400, "total_tokens": 1300},
+        }
+    )
+    assert len(tracer.summary.invocations) == 3
+    assert tracer.summary.total_usage == {
+        "input_tokens": 100,
+        "output_tokens": 50,
+        "thinking_tokens": 0,
+        "cache_read_tokens": 300,
+        "total_tokens": 450,
+    }
+    assert tracer.summary.cache_hit_ratio == 0.75
+    assert tracer.summary.retry_summary["promoted_count"] == 1
+    assert tracer.summary.retry_summary["failed_invocations"] == 0
+    assert tracer.summary.retry_summary["by_status"] == {"promoted": 1}

@@ -244,12 +244,15 @@ class ActivityTracer:
                     sanitized.pop("failure_reason", None)
             self.summary.invocations.append(sanitized)
 
-            if sanitized.get("phase") == "chapter_translation":
+            is_local_backend = sanitized.get("backend") == "llama_server"
+
+            if not is_local_backend and sanitized.get("phase") == "chapter_translation":
                 if not self.summary.retry_summary:
                     retry_summary = _empty_retry_summary()
                     for prev in self.summary.invocations[:-1]:
                         if (
                             isinstance(prev, dict)
+                            and prev.get("backend") != "llama_server"
                             and prev.get("phase") == "chapter_translation"
                         ):
                             _apply_retry_summary_invocation(retry_summary, prev)
@@ -261,7 +264,7 @@ class ActivityTracer:
                 )
 
             usage = sanitized.get("usage")
-            if isinstance(usage, dict):
+            if not is_local_backend and isinstance(usage, dict):
                 for key in _USAGE_KEYS:
                     delta = int(usage.get(key, 0) or 0)
                     self.summary.total_usage[key] = (

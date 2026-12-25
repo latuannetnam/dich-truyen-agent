@@ -1599,3 +1599,609 @@ def test_execute_start_skips_agy_preflight_when_purely_local(
             f"engine={engine} gmode={gmode} expected {expected_calls} preflight calls, "
             f"got {preflight_calls['n']}"
         )
+
+
+def test_translate_full_chapter_via_agy_uses_persona_prompt_retry_err_and_clears_warning(
+    tmp_path: Path,
+) -> None:
+    from dich_truyen_agent.orchestrator.hybrid_quality import (
+        load_adherence_warnings,
+        record_adherence_warning,
+    )
+
+    ws = _setup_workspace(tmp_path, {1: "陈平安" + "走" * 250})
+    record_adherence_warning(ws, 1, [{"term": "陈平安", "expected": "Trần Bình An"}])
+    # max_chapter_attempts=1 with is_seed=False, is_extreme=False must clamp start_attempt=1
+    cfg1 = OrchestratorConfig(
+        workspace_root=ws,
+        engine="hybrid",
+        seed_chapters=0,
+        max_chapter_attempts=1,
+        hybrid_glossary_mode="off",
+        stop_after="translate",
+    )
+    seen_prompts: list[str] = []
+
+    class _SeedOkAgy:
+        def open_translation_session(self, **kw: Any) -> Any:
+            return self
+
+        def send_turn(self, prompt: str, timeout_seconds: float = 600.0) -> Any:
+            seen_prompts.append(prompt)
+            for line in prompt.splitlines():
+                if line.startswith("staged_txt:"):
+                    p = Path(line.split(":", 1)[1].strip())
+                    p.parent.mkdir(parents=True, exist_ok=True)
+                    p.write_text(
+                        "# Chương 1: Mở\n\n" + "Trần Bình An bước đi. " * 40,
+                        encoding="utf-8",
+                    )
+            return _make_turn_result()
+
+        def close(self) -> None:
+            pass
+
+    pipe1, _, _ = _make_pipeline(
+        ws,
+        cfg1,
+        _FakeManager(),
+        _FakeLocalRunner(
+            lambda **kw: LocalCompletionResult(content="", wall_seconds=0.1)
+        ),
+        agy_runner=_SeedOkAgy(),
+    )
+    ok, stop = pipe1._translate_full_chapter_via_agy(
+        chapter_id=1,
+        work_data={
+            "original_title": "第1章",
+            "raw_path": str(ws / "raw" / "0001-ch1.txt"),
+            "style_path": str(ws / "style.yaml"),
+        },
+        is_seed=False,
+        is_extreme=False,
+    )
+    assert ok is True
+    assert stop is None
+    assert len(seen_prompts) == 1
+    assert "## Chapter Task" in seen_prompts[0]
+    assert "style_path:" in seen_prompts[0]
+    assert load_adherence_warnings(ws) == {}
+
+    # Retry forwards last_err from failed prior attempt
+    ws2 = _setup_workspace(tmp_path / "retry", {1: "陈平安" + "走" * 250})
+    cfg2 = OrchestratorConfig(
+        workspace_root=ws2,
+        engine="hybrid",
+        seed_chapters=1,
+        max_chapter_attempts=2,
+        hybrid_glossary_mode="off",
+        stop_after="translate",
+    )
+    retry_prompts: list[str] = []
+
+    class _FailThenOkAgy:
+        def open_translation_session(self, **kw: Any) -> Any:
+            return self
+
+        def send_turn(self, prompt: str, timeout_seconds: float = 600.0) -> Any:
+            retry_prompts.append(prompt)
+            if len(retry_prompts) == 1:
+                now = datetime.now(UTC)
+                return type(
+                    "Res",
+                    (),
+                    {
+                        "exit_code": 1,
+                        "timed_out": False,
+                        "cancelled": False,
+                        "started_at": now,
+                        "ended_at": now,
+                        "failure_detail": "bad output format",
+                        "data": {"status": "ERROR"},
+                    },
+                )()
+            for line in prompt.splitlines():
+                if line.startswith("staged_txt:"):
+                    p = Path(line.split(":", 1)[1].strip())
+                    p.parent.mkdir(parents=True, exist_ok=True)
+                    p.write_text(
+                        "# Chương 1: Mở\n\n" + "Trần Bình An bước đi. " * 40,
+                        encoding="utf-8",
+                    )
+            return _make_turn_result()
+
+        def close(self) -> None:
+            pass
+
+    pipe2, _, _ = _make_pipeline(
+        ws2,
+        cfg2,
+        _FakeManager(),
+        _FakeLocalRunner(
+            lambda **kw: LocalCompletionResult(content="", wall_seconds=0.1)
+        ),
+        agy_runner=_FailThenOkAgy(),
+    )
+    ok2, stop2 = pipe2._translate_full_chapter_via_agy(
+        chapter_id=1,
+        work_data={
+            "original_title": "第1章",
+            "raw_path": str(ws2 / "raw" / "0001-ch1.txt"),
+            "style_path": str(ws2 / "style.yaml"),
+        },
+        is_seed=True,
+        is_extreme=False,
+    )
+    assert ok2 is True
+    assert stop2 is None
+    assert len(retry_prompts) == 2
+    assert (
+        "[PREVIOUS ATTEMPT FAILED — FIX THIS ISSUE]: bad output format"
+        in retry_prompts[1]
+    )
+
+
+def test_escalate_chunk_to_agy_full_style_turn1_and_concise_warm_turn2(
+    tmp_path: Path,
+) -> None:
+    ws = _setup_workspace(tmp_path, {1: "陈平安" + "走" * 250})
+    cfg = OrchestratorConfig(
+        workspace_root=ws,
+        engine="hybrid",
+        seed_chapters=0,
+        hybrid_glossary_mode="off",
+        stop_after="translate",
+    )
+    prompts: list[str] = []
+
+    class _WarmEscSession:
+        def send_turn(self, prompt: str, timeout_seconds: float = 600.0) -> Any:
+            prompts.append(prompt)
+            for line in prompt.splitlines():
+                if line.startswith("output_txt:"):
+                    p = Path(line.split(":", 1)[1].strip())
+                    p.parent.mkdir(parents=True, exist_ok=True)
+                    p.write_text("Trần Bình An bước đi.", encoding="utf-8")
+            return _make_turn_result(context_tokens=5000)
+
+        def close(self) -> None:
+            pass
+
+    class _WarmAgy:
+        def open_translation_session(self, **kw: Any) -> _WarmEscSession:
+            return _WarmEscSession()
+
+    pipe, _, _ = _make_pipeline(
+        ws,
+        cfg,
+        _FakeManager(),
+        _FakeLocalRunner(
+            lambda **kw: LocalCompletionResult(content="", wall_seconds=0.1)
+        ),
+        agy_runner=_WarmAgy(),
+    )
+    style = {
+        "name": "tien_hiep",
+        "tone": "archaic",
+        "guidelines": ["Giữ cổ phong"],
+    }
+    t1, s1 = pipe._escalate_chunk_to_agy(
+        chapter_id=1,
+        chunk_idx=0,
+        raw_chunk="陈平安",
+        glossary_yaml="陈平安: Trần Bình An",
+        prev_tail_text="",
+        is_continuation=False,
+        style_data=style,
+    )
+    t2, s2 = pipe._escalate_chunk_to_agy(
+        chapter_id=1,
+        chunk_idx=1,
+        raw_chunk="陈平安",
+        glossary_yaml="陈平安: Trần Bình An",
+        prev_tail_text="Trần Bình An bước đi.",
+        is_continuation=True,
+        style_data=style,
+    )
+    assert t1 and t2 and s1 is None and s2 is None
+    assert "Profile: tien_hiep (tone: archaic)" in prompts[0]
+    assert "Giữ cổ phong" in prompts[0]
+    assert "QUY TẮC TYPOGRAPHY & CHẤT LƯỢNG BẮT BUỘC:" in prompts[0]
+    assert "“...”" in prompts[0]
+    assert "Nhắc nhanh (warm turn):" in prompts[1]
+    assert "Profile: tien_hiep" not in prompts[1]
+    pipe._close_aux_sessions()
+    assert pipe._esc_session_turns == 0
+
+
+def test_missing_terms_only_triggers_surgical_repair_and_clears_warning(
+    tmp_path: Path,
+) -> None:
+    from dich_truyen_agent.orchestrator.hybrid_quality import (
+        load_adherence_warnings,
+        record_adherence_warning,
+    )
+
+    ws = _setup_workspace(tmp_path, {1: "陈平安" + "走" * 250})
+    record_adherence_warning(ws, 1, [{"term": "剑气", "expected": "Kiếm Khí"}])
+    cfg = OrchestratorConfig(
+        workspace_root=ws,
+        engine="hybrid",
+        seed_chapters=0,
+        hybrid_glossary_mode="off",
+        stop_after="translate",
+    )
+    repair_kwargs: list[dict[str, Any]] = []
+
+    def rep_fn(**kw: Any) -> tuple[list[dict[str, Any]], LocalCompletionResult]:
+        repair_kwargs.append(kw)
+        return (
+            [{"line": 3, "text": "Trần Bình An bước đi. " + "Hắn đi. " * 50}],
+            LocalCompletionResult(content="{}", wall_seconds=0.2),
+        )
+
+    local = _FakeLocalRunner(
+        translate_fn=lambda **kw: LocalCompletionResult(
+            content="# Chương 1: Mở\n\n" + "Hắn bước đi. " * 50,
+            wall_seconds=1.0,
+        ),
+        repair_fn=rep_fn,
+    )
+    pipe, tracer, _ = _make_pipeline(ws, cfg, _FakeManager(), local)
+    out = pipe.run_translation_loop()
+    assert out["status"] == "completed"
+    assert len(repair_kwargs) == 1
+    assert repair_kwargs[0]["bad_lines"] == []
+    assert repair_kwargs[0]["missing_terms"][0]["term"] == "陈平安"
+    assert "陈平安" in repair_kwargs[0]["missing_terms"][0]["snippet"]
+    assert repair_kwargs[0]["translated_lines"] is not None
+    assert repair_kwargs[0]["raw_text"] is not None
+    assert tracer.summary.hybrid_summary["local_surgical_repairs"]["succeeded"] == 1
+    assert load_adherence_warnings(ws) == {}
+
+
+def test_crash_breaker_pauses_at_3_across_chunks_and_resets_on_local_promote(
+    tmp_path: Path,
+) -> None:
+    # 3 chunks: crash on chunk 1 (recovers), crash on chunk 2 (recovers), crash on chunk 3 -> pause at 3 without 3rd restart
+    raw = "\n\n".join(
+        ["陈平安" + "甲" * 3500, "陈平安" + "乙" * 3500, "陈平安" + "丙" * 3500]
+    )
+    ws = _setup_workspace(tmp_path, {1: raw})
+    cfg = OrchestratorConfig(
+        workspace_root=ws,
+        engine="hybrid",
+        seed_chapters=0,
+        hybrid_glossary_mode="off",
+        stop_after="translate",
+    )
+    calls = {"n": 0}
+    crashed_indices = {1, 3, 5}
+
+    def tr_fn(**kw: Any) -> LocalCompletionResult:
+        calls["n"] += 1
+        if calls["n"] in crashed_indices:
+            raise LlamaServerCrashError(f"crash #{calls['n']}")
+        prefix = "# Chương 1: Dài\n\n" if not kw["is_continuation"] else ""
+        return LocalCompletionResult(
+            content=prefix + "Trần Bình An bước đi. " * 250,
+            wall_seconds=1.0,
+        )
+
+    mgr = _FakeManager()
+    pipe, _, journal = _make_pipeline(ws, cfg, mgr, _FakeLocalRunner(tr_fn))
+    out = pipe.run_translation_loop()
+    assert out["status"] == "paused"
+    assert out["error_code"] == "llama_server_repeated_crash"
+    assert "3 consecutive" in out["error_message"]
+    assert mgr.restarted == 2
+    assert journal.get_attempts(cfg.run_id, "chapter_1") == 0
+
+    # Crash on ch1 recovers -> ch1 promotes cleanly -> resets counter -> 2 crashes across ch2/ch3 still recover
+    ws2 = _setup_workspace(
+        tmp_path / "reset",
+        {
+            1: "陈平安" + "走" * 250,
+            2: "陈平安" + "跑" * 250,
+            3: "陈平安" + "跳" * 250,
+        },
+    )
+    cfg2 = OrchestratorConfig(
+        workspace_root=ws2,
+        engine="hybrid",
+        seed_chapters=0,
+        hybrid_glossary_mode="off",
+        stop_after="translate",
+    )
+    c2 = {"n": 0}
+
+    def tr_fn2(**kw: Any) -> LocalCompletionResult:
+        c2["n"] += 1
+        if c2["n"] in {1, 3, 5}:
+            raise LlamaServerCrashError(f"transient #{c2['n']}")
+        cid = kw["chapter_id"]
+        return LocalCompletionResult(
+            content=f"# Chương {cid}: OK\n\n" + "Trần Bình An bước đi. " * 40,
+            wall_seconds=1.0,
+        )
+
+    mgr2 = _FakeManager()
+    pipe2, _, _ = _make_pipeline(ws2, cfg2, mgr2, _FakeLocalRunner(tr_fn2))
+    out2 = pipe2.run_translation_loop()
+    assert out2["status"] == "completed"
+    assert mgr2.restarted == 3
+    assert pipe2._consecutive_crashes == 0
+
+
+def test_resume_llama_url_env_fallback_and_validation_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sqlite3
+    from dich_truyen_agent import cli
+    from dich_truyen_agent.orchestrator.orchestrator import BookOrchestrator
+
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / "pyproject.toml").write_text("[project]\nname='t'\n", encoding="utf-8")
+    (proj / ".env").write_text(
+        "DICH_TRUYEN_LLAMA_URL=http://127.0.0.1:4321\n"
+        "DICH_TRUYEN_LLAMA_BIN=/ssd/llama-server\n",
+        encoding="utf-8",
+    )
+    monkeypatch.delenv("DICH_TRUYEN_LLAMA_URL", raising=False)
+    monkeypatch.delenv("DICH_TRUYEN_LLAMA_BIN", raising=False)
+    monkeypatch.setattr(cli, "PROJECT_ROOT", proj)
+
+    ws = _setup_workspace(proj, {1: "陈平安" + "走" * 250})
+    orch = BookOrchestrator()
+    run_id = "33333333-3333-3333-3333-333333333333"
+    run_dir = ws / "reports" / "runs" / run_id
+    run_dir.mkdir(parents=True, exist_ok=True)
+    orch._save_manifest(
+        ws,
+        {
+            "current_run_id": run_id,
+            "status": "paused",
+            "start_at": "translate",
+            "stop_after": "translate",
+            "selected_span": ["translate", "translate"],
+        },
+    )
+    summary = RunSummary(
+        run_id=run_id,
+        status="paused",
+        start_at="translate",
+        stop_after="translate",
+        selected_span=("translate", "translate"),
+        current_phase="translate",
+        requested_formats=["epub"],
+        run_policy={"engine": "agy", "llama_url": "http://127.0.0.1:1235"},
+    )
+    (run_dir / "run_summary.json").write_text(
+        summary.model_dump_json(indent=2), encoding="utf-8"
+    )
+    sqlite3.connect(str(run_dir / "checkpoint.sqlite")).close()
+
+    # Invalid loopback URL on resume returns blocked config_validation_error (exit 3)
+    bad_res = orch.resume(
+        ws,
+        engine_override="hybrid",
+        hybrid_overrides={"llama_url": "http://evil.example.com:1235"},
+    )
+    assert bad_res.status == "blocked"
+    assert bad_res.error_code == "config_validation_error"
+    assert bad_res.exit_code == 3
+
+    # Invalid loopback URL on CLI start returns blocked config_validation_error (exit 3)
+    bad_cli_args = cli.build_parser().parse_args(
+        [
+            "orchestrate",
+            "--workspace",
+            str(ws),
+            "--engine",
+            "hybrid",
+            "--llama-url",
+            "http://evil.example.com:1235",
+        ]
+    )
+    bad_cli = cli.run_orchestrate(bad_cli_args)
+    assert bad_cli.status == "blocked"
+    assert bad_cli.error_code == "config_validation_error"
+    assert bad_cli.exit_code == 3
+
+    # Switching agy -> hybrid without explicit llama_url picks up .env URL via atomic_write_text
+    import dich_truyen_agent.orchestrator.orchestrator as orch_mod
+
+    atomic_writes: list[Path] = []
+    real_atomic = orch_mod.atomic_write_text
+
+    def _spy_atomic(path: Path, content: str) -> Any:
+        atomic_writes.append(Path(path))
+        return real_atomic(path, content)
+
+    monkeypatch.setattr(orch_mod, "atomic_write_text", _spy_atomic)
+    captured_cfg: dict[str, Any] = {}
+    monkeypatch.setattr(
+        "dich_truyen_agent.orchestrator.orchestrator.GraphRunner",
+        lambda **kw: (
+            captured_cfg.__setitem__("config", kw["config"])
+            or type(
+                "GR",
+                (),
+                {
+                    "graph": type(
+                        "G",
+                        (),
+                        {"get_state": lambda self, cfg: type("S", (), {"tasks": []})()},
+                    )(),
+                    "run": lambda self, resume_decision=None: type(
+                        "RO",
+                        (),
+                        {
+                            "status": "paused",
+                            "run_id": run_id,
+                            "selected_span": ("translate", "translate"),
+                            "current_phase": "translate",
+                            "exit_code": 2,
+                        },
+                    )(),
+                },
+            )()
+        ),
+    )
+    orch.resume(ws, engine_override="hybrid")
+    assert captured_cfg["config"].llama_url == "http://127.0.0.1:4321"
+    assert (run_dir / "run_summary.json") in atomic_writes
+    saved = json.loads((run_dir / "run_summary.json").read_text(encoding="utf-8"))
+    assert saved["run_policy"]["llama_url"] == "http://127.0.0.1:4321"
+
+
+def test_reactive_quota_exhaustion_in_escalation_full_chapter_and_mining(
+    tmp_path: Path,
+) -> None:
+    def _quota_res() -> Any:
+        now = datetime.now(UTC)
+        return type(
+            "Res",
+            (),
+            {
+                "exit_code": 1,
+                "timed_out": False,
+                "cancelled": False,
+                "started_at": now,
+                "ended_at": now,
+                "failure_detail": "HTTP 429 quota exceeded",
+                "data": {"status": "ERROR"},
+            },
+        )()
+
+    class _QuotaAgy:
+        def open_translation_session(self, **kw: Any) -> Any:
+            return self
+
+        def send_turn(self, prompt: str, timeout_seconds: float = 600.0) -> Any:
+            return _quota_res()
+
+        def close(self) -> None:
+            pass
+
+    ws = _setup_workspace(
+        tmp_path, {1: "李青云来到青云山，李青云拜入青云山。" + "走" * 250}
+    )
+    cfg = OrchestratorConfig(
+        workspace_root=ws,
+        engine="hybrid",
+        seed_chapters=0,
+        hybrid_glossary_mode="agy",
+        quota_auto_wait_5h=True,
+        stop_after="translate",
+    )
+    pipe, tracer, journal = _make_pipeline(
+        ws,
+        cfg,
+        _FakeManager(),
+        _FakeLocalRunner(
+            lambda **kw: LocalCompletionResult(content="", wall_seconds=0.1)
+        ),
+        agy_runner=_QuotaAgy(),
+    )
+
+    # 1. Chunk escalation reactive quota stop
+    t_esc, s_esc = pipe._escalate_chunk_to_agy(
+        chapter_id=1,
+        chunk_idx=0,
+        raw_chunk="陈平安",
+        glossary_yaml="",
+        prev_tail_text="",
+        is_continuation=False,
+    )
+    assert t_esc is None
+    assert s_esc is not None and s_esc["status"] == "quota_wait_5h"
+
+    # 2. Full chapter agy reactive quota stop releases attempt
+    ok_ch, s_ch = pipe._translate_full_chapter_via_agy(
+        chapter_id=1,
+        work_data={
+            "original_title": "第1章",
+            "raw_path": str(ws / "raw" / "0001-ch1.txt"),
+            "style_path": str(ws / "style.yaml"),
+        },
+        is_seed=True,
+        is_extreme=False,
+    )
+    assert ok_ch is False
+    assert s_ch is not None and s_ch["status"] == "quota_wait_5h"
+    assert journal.get_attempts(cfg.run_id, "chapter_1") == 0
+
+    # 3. Mining reactive quota stop does not mark window as mined
+    from dich_truyen_agent.orchestrator.hybrid_glossary import (
+        is_chapter_in_mined_window,
+    )
+    from dich_truyen_agent.storage import load_yaml_model
+
+    paths = workspace_paths(ws.parent, ws.name)
+    s_mine = pipe._maybe_mine_window(
+        load_yaml_model(paths.chapters, ChapterCatalog),
+        load_yaml_model(paths.state, BookState),
+        1,
+    )
+    assert s_mine is not None and s_mine["status"] == "quota_wait_5h"
+    assert not is_chapter_in_mined_window(ws / "reports" / "runs" / cfg.run_id, 1)
+    assert any(
+        inv.get("status") == "quota_exhausted" for inv in tracer.summary.invocations
+    )
+
+
+def test_hybrid_glossary_mode_local_end_to_end_in_run_translation_loop(
+    tmp_path: Path,
+) -> None:
+    ws = _setup_workspace(
+        tmp_path, {1: "李青云来到青云山，李青云拜入青云山。" + "走" * 250}
+    )
+    cfg = OrchestratorConfig(
+        workspace_root=ws,
+        engine="hybrid",
+        seed_chapters=0,
+        hybrid_glossary_mode="local",
+        stop_after="translate",
+    )
+    glossary_calls = {"n": 0}
+
+    def gl_fn(
+        **kw: Any,
+    ) -> tuple[dict[str, Any], list[str], LocalCompletionResult]:
+        glossary_calls["n"] += 1
+        return (
+            {
+                "李青云": GlossaryTerm(
+                    translation="Lý Thanh Vân",
+                    category="character",
+                    source="chapter_1_proposal",
+                    is_canonical=False,
+                )
+            },
+            [],
+            LocalCompletionResult(content="{}", wall_seconds=0.2, completion_tokens=40),
+        )
+
+    local = _FakeLocalRunner(
+        translate_fn=lambda **kw: LocalCompletionResult(
+            content="# Chương 1: Nhập Môn\n\n"
+            + "Lý Thanh Vân bước vào Thanh Vân Sơn. " * 40,
+            wall_seconds=1.0,
+            completion_tokens=200,
+            decode_tok_per_s=62.0,
+        ),
+        glossary_fn=gl_fn,
+    )
+    pipe, tracer, _ = _make_pipeline(ws, cfg, _FakeManager(), local)
+    out = pipe.run_translation_loop()
+    assert out["status"] == "completed"
+    assert glossary_calls["n"] == 1
+    assert "李青云" in _load_glossary(workspace_paths(ws.parent, ws.name)).terms
+    assert tracer.summary.total_usage == {}
+    assert tracer.summary.retry_summary == {}
+    assert any(
+        inv.get("backend") == "llama_server" and inv.get("subphase") == "local_glossary"
+        for inv in tracer.summary.invocations
+    )

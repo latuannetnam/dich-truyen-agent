@@ -430,3 +430,72 @@ def test_extract_candidates_counts_proper_suffix_term_once_per_occurrence() -> N
     assert "玄铁剑" in by_term
     assert by_term["玄铁剑"].matched_suffix is True
     assert by_term["玄铁剑"].frequency == 3
+
+
+def test_miner_breaks_immediately_on_reactive_quota_exhaustion(
+    tmp_path: Path,
+) -> None:
+    ws = tmp_path / "book"
+    run_dir = ws / "reports" / "runs" / "r1"
+    (ws / "raw").mkdir(parents=True)
+    run_dir.mkdir(parents=True)
+    atomic_write_yaml(ws / "glossary.yaml", BookGlossary(terms={}))
+
+    raw1 = ws / "raw" / "0007-ch7.txt"
+    raw1.write_text("青云宗。玄铁剑。李长生。李长生。", encoding="utf-8")
+
+    turns = {"n": 0}
+
+    class _QuotaSession:
+        def __init__(self) -> None:
+            self.closed = False
+
+        def send_turn(self, prompt: str, timeout_seconds: float = 600.0) -> Any:
+            turns["n"] += 1
+            if turns["n"] == 1:
+                for line in prompt.splitlines():
+                    if line.startswith("output_yaml:"):
+                        out_p = Path(line.split(":", 1)[1].strip())
+                        out_p.parent.mkdir(parents=True, exist_ok=True)
+                        out_p.write_text(
+                            "accepted:\n"
+                            "  玄铁剑:\n"
+                            "    translation: Huyền Thiết Kiếm\n"
+                            "    category: item\n"
+                            "rejected: []\n",
+                            encoding="utf-8",
+                        )
+                return _make_turn_result(exit_code=0)
+            now = datetime.now(UTC)
+            return type(
+                "Res",
+                (),
+                {
+                    "exit_code": 1,
+                    "timed_out": False,
+                    "cancelled": False,
+                    "started_at": now,
+                    "ended_at": now,
+                    "failure_detail": "HTTP 429 RESOURCE_EXHAUSTED quota",
+                    "data": {"status": "ERROR"},
+                },
+            )()
+
+        def close(self) -> None:
+            self.closed = True
+
+    miner = PreWindowGlossaryMiner(
+        workspace_root=ws,
+        run_dir=run_dir,
+        model="gemini-4-hydrogen-medium",
+        session_factory=lambda: _QuotaSession(),
+        batch_size=1,
+    )
+    stats = miner.mine_window(chapter_ids=[7], raw_paths=[raw1])
+    assert turns["n"] == 2
+    assert miner.last_quota_error is not None
+    assert "429" in miner.last_quota_error
+    assert stats["warnings"] == 1
+    assert stats["terms_accepted"] == 1
+    gl = yaml.safe_load((ws / "glossary.yaml").read_text(encoding="utf-8"))
+    assert "玄铁剑" in gl["terms"]

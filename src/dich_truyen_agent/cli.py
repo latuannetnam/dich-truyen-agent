@@ -22,6 +22,7 @@ from dich_truyen_agent.models import (
 )
 from dich_truyen_agent.orchestrator.models import OrchestratorConfig, RunOutcome
 from dich_truyen_agent.orchestrator.orchestrator import BookOrchestrator
+from dich_truyen_agent.orchestrator.runners.llama_server import validate_loopback_url
 from dich_truyen_agent.paths import workspace_paths
 from dich_truyen_agent.storage import atomic_write_yaml, load_yaml_model
 from dich_truyen_agent.styles import load_selected_style, load_style, resolve_style_path
@@ -1240,6 +1241,8 @@ def run_orchestrate(args: argparse.Namespace) -> Any:
                 quota_auto_wait_5h=effective_auto_wait_5h,
                 **hybrid_cfg,
             )
+            if config.engine == "hybrid":
+                validate_loopback_url(config.llama_url)
         except Exception as e:
             return RunOutcome(
                 status="blocked",

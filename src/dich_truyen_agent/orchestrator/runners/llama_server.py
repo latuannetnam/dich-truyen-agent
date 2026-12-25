@@ -209,11 +209,15 @@ class LlamaServerManager:
         self._atexit_registered: bool = False
 
     def build_command(self) -> list[str]:
-        exe = (
-            str(self.llama_bin)
-            if self.llama_bin is not None
-            else (shutil.which("llama-server") or "llama-server")
-        )
+        if self.llama_bin is not None:
+            exe = str(self.llama_bin)
+        else:
+            found = shutil.which("llama-server")
+            if found is None:
+                raise LlamaServerUnavailableError(
+                    "llama-server binary not found on PATH"
+                )
+            exe = found
         if self.llama_model is None:
             raise LlamaServerUnavailableError(
                 "llama_model must be configured when autostarting llama-server"
@@ -268,6 +272,13 @@ class LlamaServerManager:
             return False
 
     def start(self) -> None:
+        if (
+            self._proc is not None
+            and self.owned_process
+            and self._proc.poll() is None
+            and self.is_healthy()
+        ):
+            return
         if self.is_healthy():
             self.owned_process = False
             return
@@ -300,6 +311,11 @@ class LlamaServerManager:
                 stderr=stderr_target,
                 shell=False,
             )
+        except FileNotFoundError as exc:
+            self.stop()
+            raise LlamaServerUnavailableError(
+                f"llama-server executable not found: {cmd[0]}"
+            ) from exc
         except Exception:
             self.stop()
             raise
@@ -490,6 +506,9 @@ class LlamaServerRunner:
         bad_lines: list[dict[str, Any]],
         glossary_context_text: str,
         style_data: dict[str, Any],
+        missing_terms: list[dict[str, str]] | None = None,
+        translated_lines: list[str] | None = None,
+        raw_text: str | None = None,
         max_tokens: int = 2048,
     ) -> tuple[list[dict[str, Any]], LocalCompletionResult]:
         allowed = {
@@ -498,6 +517,45 @@ class LlamaServerRunner:
             if isinstance(item.get("line"), int)
             and not isinstance(item.get("line"), bool)
         }
+        candidate_line_nos: list[int] = []
+        if missing_terms and translated_lines:
+            body_indices = [
+                idx + 1
+                for idx, line in enumerate(translated_lines)
+                if line.strip() and not (idx == 0 and line.lstrip().startswith("#"))
+            ]
+            if not body_indices:
+                body_indices = [
+                    idx + 1 for idx, line in enumerate(translated_lines) if line.strip()
+                ]
+            selected: set[int] = set()
+            if raw_text and body_indices:
+                raw_paras = [p for p in re.split(r"\n+", raw_text) if p.strip()]
+                for miss in missing_terms:
+                    term = str(miss.get("term") or "")
+                    if not term:
+                        continue
+                    p_idx = next(
+                        (i for i, p in enumerate(raw_paras) if term in p),
+                        None,
+                    )
+                    if len(raw_paras) > 1 and p_idx is not None:
+                        ratio = p_idx / (len(raw_paras) - 1)
+                    else:
+                        pos = raw_text.find(term)
+                        ratio = pos / max(1, len(raw_text) - 1) if pos >= 0 else -1.0
+                    if ratio < 0:
+                        selected.update(body_indices)
+                    else:
+                        center = round(ratio * (len(body_indices) - 1))
+                        lo = max(0, center - 2)
+                        hi = min(len(body_indices), center + 3)
+                        selected.update(body_indices[lo:hi])
+            else:
+                selected.update(body_indices)
+            candidate_line_nos = sorted(ln for ln in selected if ln not in allowed)
+            allowed.update(candidate_line_nos)
+
         system_prompt = (
             "Bạn là biên tập viên sửa lỗi bản dịch Trung-Việt. "
             f"Profile: {style_data.get('name', 'general')} (tone: {style_data.get('tone', '')}). "
@@ -509,15 +567,36 @@ class LlamaServerRunner:
             f"Glossary:\n{glossary_context_text.strip()}"
             if glossary_context_text.strip()
             else "",
-            "Các dòng cần sửa:",
         ]
-        for item in bad_lines:
+        if bad_lines:
+            user_lines.append("Các dòng cần sửa:")
+            for item in bad_lines:
+                user_lines.append(
+                    f"- Dòng {item['line']} (lỗi: {item.get('reason', '')})\n"
+                    f"  Trước: {item.get('before', '')}\n"
+                    f"  Lỗi: {item.get('text', '')}\n"
+                    f"  Sau: {item.get('after', '')}"
+                )
+        if missing_terms:
             user_lines.append(
-                f"- Dòng {item['line']} (lỗi: {item.get('reason', '')})\n"
-                f"  Trước: {item.get('before', '')}\n"
-                f"  Lỗi: {item.get('text', '')}\n"
-                f"  Sau: {item.get('after', '')}"
+                "Thuật ngữ glossary còn thiếu cần bổ sung/sửa đúng bản dịch:"
             )
+            for miss in missing_terms:
+                term = miss.get("term", "")
+                expected = miss.get("expected", "")
+                snippet = str(miss.get("snippet") or "").strip()
+                if snippet:
+                    user_lines.append(
+                        f"- {term} => {expected} (ngữ cảnh gốc: {snippet})"
+                    )
+                else:
+                    user_lines.append(f"- {term} => {expected}")
+            if candidate_line_nos and translated_lines:
+                user_lines.append(
+                    "Các dòng ứng viên có thể sửa (chọn đúng dòng tương ứng ngữ cảnh gốc):"
+                )
+                for ln in candidate_line_nos:
+                    user_lines.append(f"- Dòng {ln}: {translated_lines[ln - 1]}")
         res = self._chat_complete(
             [
                 {"role": "system", "content": system_prompt},

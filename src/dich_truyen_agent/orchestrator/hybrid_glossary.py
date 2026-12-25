@@ -19,6 +19,7 @@ from dich_truyen_agent.glossary import (
     prepare_glossary_merge,
 )
 from dich_truyen_agent.models import GlossaryTerm
+from dich_truyen_agent.orchestrator.quota import is_quota_exhaustion_error
 from dich_truyen_agent.paths import workspace_paths
 from dich_truyen_agent.storage import atomic_write_text, atomic_write_yaml
 
@@ -304,6 +305,7 @@ class PreWindowGlossaryMiner:
         self._on_turn_result = on_turn_result
         self._session: Any = None
         self._last_context_tokens = 0
+        self.last_quota_error: str | None = None
 
     def _ensure_session(self) -> Any:
         if (
@@ -338,6 +340,7 @@ class PreWindowGlossaryMiner:
             "candidates_rejected": 0,
             "warnings": 0,
         }
+        self.last_quota_error = None
         if not chapter_ids or not raw_paths:
             return stats
         paths = workspace_paths(self.workspace_root.parent, self.workspace_root.name)
@@ -392,6 +395,18 @@ class PreWindowGlossaryMiner:
             ):
                 stats["warnings"] += 1
                 self.close()
+                err_parts = [
+                    str(part).strip()
+                    for part in (
+                        getattr(res, "failure_detail", None),
+                        res_data.get("error"),
+                    )
+                    if part is not None and str(part).strip()
+                ]
+                err_detail = "\n".join(err_parts)
+                if is_quota_exhaustion_error(err_detail):
+                    self.last_quota_error = err_detail
+                    break
                 continue
             accepted, rejected, had_err = _parse_mining_yaml(out_yaml, start_ch)
             out_yaml.unlink(missing_ok=True)

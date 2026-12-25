@@ -151,7 +151,11 @@ def check_glossary_adherence(
         if not expected:
             continue
         if expected.casefold() not in vi_folded:
-            missing.append({"term": src_term, "expected": expected})
+            idx = raw_text.find(src_term)
+            start = max(0, idx - 40)
+            end = min(len(raw_text), idx + len(src_term) + 40)
+            snippet = raw_text[start:end].replace("\n", " ").strip()
+            missing.append({"term": src_term, "expected": expected, "snippet": snippet})
     return GlossaryAdherenceResult(ok=not missing, missing_terms=missing)
 
 
@@ -236,12 +240,6 @@ def verify_chunk_translation(
     adherence = check_glossary_adherence(raw_text, translated_text, glossary_context)
     if not adherence.ok:
         reasons.append(f"glossary_adherence_missing:{len(adherence.missing_terms)}")
-        hint_line = 3 if (not is_continuation and len(lines) >= 3) else 1
-        for miss in adherence.missing_terms:
-            _queue_bad_line(
-                hint_line,
-                f"missing_glossary_term:{miss['term']}=>{miss['expected']}",
-            )
 
     ok = (
         length_ratio_ok
@@ -285,6 +283,33 @@ def record_adherence_warning(
         path,
         yaml.safe_dump(data, allow_unicode=True, sort_keys=False),
     )
+
+
+def clear_adherence_warning(workspace_root: Path, chapter_id: int) -> None:
+    """Remove any stale adherence warning entry for chapter_id atomically."""
+    path = Path(workspace_root) / ADHERENCE_WARNINGS_REL
+    if not path.is_file():
+        return
+    try:
+        loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except Exception:
+        return
+    if not isinstance(loaded, dict):
+        return
+    entries = loaded.get("chapters")
+    if not isinstance(entries, dict):
+        return
+    key = str(chapter_id)
+    if key not in entries:
+        return
+    del entries[key]
+    if entries:
+        atomic_write_text(
+            path,
+            yaml.safe_dump(loaded, allow_unicode=True, sort_keys=False),
+        )
+    else:
+        path.unlink(missing_ok=True)
 
 
 def load_adherence_warnings(workspace_root: Path) -> dict[int, list[dict[str, str]]]:

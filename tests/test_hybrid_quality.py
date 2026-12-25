@@ -16,6 +16,7 @@ from dich_truyen_agent.models import (
 )
 from dich_truyen_agent.orchestrator.hybrid_quality import (
     check_glossary_adherence,
+    clear_adherence_warning,
     load_adherence_warnings,
     record_adherence_warning,
     split_chapter_into_semantic_chunks,
@@ -278,3 +279,55 @@ def test_adherence_warnings_atomic_persistence_and_qa_hook(tmp_path: Path) -> No
         f.severity == "warning" and "adherence" in f.message.lower()
         for f in report.findings
     )
+
+
+def test_verify_chunk_translation_missing_term_has_snippet_and_no_bogus_bad_line() -> (
+    None
+):
+    ctx = GlossaryContext(
+        chapter_id=4,
+        terms={
+            "飞剑": GlossaryContextTerm(
+                translation="Phi Kiếm",
+                category="item",
+            )
+        },
+    )
+    raw = "甲" * 100 + "，他突然祭出飞剑斩向远处！" + "乙" * 150
+    translated = "# Chương 4: Thử\n\n" + "Hắn chậm rãi tiến lên phía trước. " * 25
+    ver = verify_chunk_translation(raw, translated, ctx, is_continuation=False)
+    assert ver.ok is False
+    assert ver.bad_lines == []
+    assert len(ver.missing_terms) == 1
+    assert ver.missing_terms[0]["term"] == "飞剑"
+    assert ver.missing_terms[0]["expected"] == "Phi Kiếm"
+    assert "飞剑" in ver.missing_terms[0]["snippet"]
+    assert "glossary_adherence_missing:1" in ver.reasons
+
+
+def test_clear_adherence_warning_removes_entry_and_unlinks_when_empty(
+    tmp_path: Path,
+) -> None:
+    ws = tmp_path / "book"
+    (ws / "reports").mkdir(parents=True)
+    # Missing file is a no-op
+    clear_adherence_warning(ws, 1)
+
+    record_adherence_warning(ws, 1, [{"term": "陈平安", "expected": "Trần Bình An"}])
+    record_adherence_warning(ws, 2, [{"term": "剑气", "expected": "Kiếm Khí"}])
+    warn_file = ws / "reports" / "glossary-adherence-warnings.yaml"
+    assert warn_file.is_file()
+
+    # Unknown chapter is a no-op
+    clear_adherence_warning(ws, 99)
+    assert sorted(load_adherence_warnings(ws).keys()) == [1, 2]
+
+    clear_adherence_warning(ws, 1)
+    assert load_adherence_warnings(ws) == {
+        2: [{"term": "剑气", "expected": "Kiếm Khí"}]
+    }
+    assert warn_file.is_file()
+
+    clear_adherence_warning(ws, 2)
+    assert load_adherence_warnings(ws) == {}
+    assert not warn_file.exists()

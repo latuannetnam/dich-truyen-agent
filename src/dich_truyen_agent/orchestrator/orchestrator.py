@@ -35,10 +35,11 @@ from dich_truyen_agent.orchestrator.quota import (
 )
 from dich_truyen_agent.orchestrator.runners.agy import AgyRunner
 from dich_truyen_agent.orchestrator.runners.base import HarnessRunner
+from dich_truyen_agent.orchestrator.runners.llama_server import validate_loopback_url
 from dich_truyen_agent.orchestrator.tracer import ActivityTracer
 from dich_truyen_agent.orchestrator.workspace_ops import WorkspaceOps
 from dich_truyen_agent.paths import find_project_root, workspace_paths
-from dich_truyen_agent.storage import load_yaml_model
+from dich_truyen_agent.storage import atomic_write_text, load_yaml_model
 from dich_truyen_agent.styles import load_style, resolve_style_path
 from dich_truyen_agent.workspace import initialize_workspace
 
@@ -824,10 +825,41 @@ class BookOrchestrator:
                     env_file=env_file
                 )
                 for k in ("llama_bin", "llama_model", "llama_mtp_model", "llama_url"):
-                    if not config_kwargs.get(k) and env_hybrid.get(k):
+                    if k == "llama_url":
+                        url_explicit = bool(
+                            hybrid_overrides and "llama_url" in hybrid_overrides
+                        )
+                        is_default_on_switch = (
+                            prev_engine != "hybrid"
+                            and not url_explicit
+                            and config_kwargs.get("llama_url")
+                            in (None, "", "http://127.0.0.1:1235")
+                        )
+                        if (
+                            not config_kwargs.get("llama_url") or is_default_on_switch
+                        ) and env_hybrid.get("llama_url"):
+                            config_kwargs["llama_url"] = env_hybrid["llama_url"]
+                    elif not config_kwargs.get(k) and env_hybrid.get(k):
                         config_kwargs[k] = env_hybrid[k]
 
-            config = OrchestratorConfig(**config_kwargs)
+            try:
+                config = OrchestratorConfig(**config_kwargs)
+                if config.engine == "hybrid":
+                    validate_loopback_url(config.llama_url)
+            except Exception as e:
+                conn.close()
+                return RunOutcome(
+                    status="blocked",
+                    run_id=run_id,
+                    selected_span=tuple(
+                        summary.get("selected_span", ["auto", "export"])
+                    ),
+                    current_phase="resume",
+                    error_code="config_validation_error",
+                    error_message=str(e),
+                    exit_code=3,
+                )
+
             if applied_overrides:
                 summary["run_policy"] = RunPolicy.from_config(config).model_dump()
                 hs = summary.get("hybrid_summary")
@@ -847,7 +879,7 @@ class BookOrchestrator:
                         "overrides": applied_overrides,
                     }
                 )
-                summary_file.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+                atomic_write_text(summary_file, json.dumps(summary, indent=2))
 
             tracer: ActivityTracer | None = None
             try:

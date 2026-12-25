@@ -22,6 +22,10 @@ from dich_truyen_agent.models import (
     TranslationSettings,
 )
 from dich_truyen_agent.orchestrator.attempts import AttemptJournal
+from dich_truyen_agent.orchestrator.graph import (
+    _build_translation_prompt,
+    _combine_error_text,
+)
 from dich_truyen_agent.orchestrator.hybrid_glossary import (
     PreWindowGlossaryMiner,
     append_rejected_candidates,
@@ -32,19 +36,24 @@ from dich_truyen_agent.orchestrator.hybrid_glossary import (
 )
 from dich_truyen_agent.orchestrator.hybrid_quality import (
     ChunkVerificationResult,
+    clear_adherence_warning,
     record_adherence_warning,
     split_chapter_into_semantic_chunks,
     strip_duplicate_continuation_header,
     verify_chunk_translation,
 )
 from dich_truyen_agent.orchestrator.models import OrchestratorConfig
-from dich_truyen_agent.orchestrator.quota import UltraQuotaGuard
+from dich_truyen_agent.orchestrator.quota import (
+    UltraQuotaGuard,
+    is_quota_exhaustion_error,
+)
 from dich_truyen_agent.orchestrator.runners import resolve_model_for_phase
 from dich_truyen_agent.orchestrator.runners.llama_server import (
     LlamaServerCrashError,
     LlamaServerManager,
     LlamaServerRunner,
     LlamaServerUnavailableError,
+    _format_style_block,
 )
 from dich_truyen_agent.orchestrator.session_budget import count_cjk_chars
 from dich_truyen_agent.orchestrator.tracer import ActivityTracer
@@ -194,6 +203,7 @@ class HybridTranslationPipeline:
         self._consecutive_crashes = 0
         self._esc_session: Any = None
         self._esc_context_tokens = 0
+        self._esc_session_turns = 0
         self._mining_session_owner: PreWindowGlossaryMiner | None = None
         self._decode_samples: list[float] = []
         self._wall_samples: list[float] = []
@@ -269,6 +279,25 @@ class HybridTranslationPipeline:
             "quota_pause_reason": decision.reason,
         }
 
+    def _handle_reactive_quota_error(
+        self, phase: str, res: Any, *, model: str | None = None
+    ) -> dict[str, Any] | None:
+        detail = _combine_error_text(res)
+        if not is_quota_exhaustion_error(detail):
+            return None
+        gate = self._check_agy_quota(phase, model)
+        if gate is not None:
+            return gate
+        reason = f"Quota/rate-limit error during {phase}: {detail}"
+        return {
+            "status": "quota_wait_5h" if self.config.quota_auto_wait_5h else "paused",
+            "phase": phase,
+            "error_code": "quota_5h_floor",
+            "error_message": reason,
+            "quota_reset_at": None,
+            "quota_pause_reason": reason,
+        }
+
     def _close_aux_sessions(self) -> None:
         if self._esc_session is not None:
             try:
@@ -277,6 +306,7 @@ class HybridTranslationPipeline:
                 pass
             self._esc_session = None
             self._esc_context_tokens = 0
+            self._esc_session_turns = 0
         if self._mining_session_owner is not None:
             self._mining_session_owner.close()
             self._mining_session_owner = None
@@ -393,9 +423,7 @@ class HybridTranslationPipeline:
         restarted = False
         while True:
             try:
-                out = fn()
-                self._consecutive_crashes = 0
-                return out, None
+                return fn(), None
             except LlamaServerCrashError as exc:
                 self._consecutive_crashes += 1
                 if self._consecutive_crashes >= MAX_CONSECUTIVE_LOCAL_CRASHES:
@@ -443,6 +471,7 @@ class HybridTranslationPipeline:
             self._esc_session.close()
             self._esc_session = None
             self._esc_context_tokens = 0
+            self._esc_session_turns = 0
         if self._esc_session is None:
             model = self.config.translation_model or "gemini-4-hydrogen-medium"
             self._esc_session = self.agy_runner.open_translation_session(
@@ -452,6 +481,7 @@ class HybridTranslationPipeline:
                 timeout_seconds=self.config.translation_timeout_seconds,
             )
             self._esc_context_tokens = 0
+            self._esc_session_turns = 0
         return self._esc_session
 
     def _escalate_chunk_to_agy(
@@ -463,6 +493,7 @@ class HybridTranslationPipeline:
         glossary_yaml: str,
         prev_tail_text: str,
         is_continuation: bool,
+        style_data: dict[str, Any] | None = None,
     ) -> tuple[str | None, dict[str, Any] | None]:
         if self.agy_runner is None or not hasattr(
             self.agy_runner, "open_translation_session"
@@ -484,15 +515,37 @@ class HybridTranslationPipeline:
             if is_continuation
             else f"Dòng 1 bắt buộc `# Chương {chapter_id}: <Tiêu đề Hán-Việt>`, dòng 2 để trống."
         )
+        session = self._get_escalation_session()
+        is_first_turn = self._esc_session_turns == 0
+        self._esc_session_turns += 1
+        if is_first_turn:
+            effective_style = (
+                style_data if style_data is not None else self._load_style_data()
+            )
+            style_block = _format_style_block(effective_style)
+            craft_section = (
+                f"{style_block}\n\n"
+                "QUY TẮC TYPOGRAPHY & CHẤT LƯỢNG BẮT BUỘC:\n"
+                "- Đầy đủ dấu tiếng Việt; KHÔNG sót chữ Hán, KHÔNG chú thích song ngữ, KHÔNG rò rỉ từ tiếng Anh.\n"
+                '- Dùng dấu ngoặc kép cong `“...”` cân bằng (không dùng ngoặc thẳng `"` hay ngoặc góc CJK `「」`/`『』`).\n'
+                "- Tuân thủ nghiêm ngặt glossary, `narrator_pronoun`, `dialogue_pronouns`; TUYỆT ĐỐI cấm dùng `rejected_aliases`.\n"
+                "- Nếu tone cổ trang/tiên hiệp: cấm dùng đại từ hiện đại (tôi, chúng tôi, bọn tôi, anh ấy, cô ấy, anh ta, cô ta, cậu ta, cậu ấy).\n\n"
+            )
+        else:
+            craft_section = (
+                "Nhắc nhanh (warm turn): giữ nguyên style/craft đã nạp ở Turn 1 — đầy đủ dấu tiếng Việt, "
+                "0 chữ Hán, ngoặc kép cong `“...”` cân bằng, đúng glossary/`narrator_pronoun`/`dialogue_pronouns`, "
+                "cấm `rejected_aliases` và đại từ hiện đại nếu truyện cổ trang.\n\n"
+            )
         prompt = (
             "[CHUNK ESCALATION]\n"
+            f"{craft_section}"
             f"Dịch đoạn {chunk_idx + 1} của chương {chapter_id}. {heading_rule}\n"
             f"Ghi bản dịch thuần tiếng Việt vào:\noutput_txt: {out_txt.resolve()}\n\n"
             f"Glossary:\n```yaml\n{glossary_yaml}\n```\n\n"
             f"Prev tail:\n{prev_tail_text}\n\n"
             f"Raw chunk:\n{raw_chunk}\n"
         )
-        session = self._get_escalation_session()
         res = session.send_turn(
             prompt, timeout_seconds=self.config.translation_timeout_seconds
         )
@@ -511,12 +564,22 @@ class HybridTranslationPipeline:
             text = out_txt.read_text(encoding="utf-8")
         out_txt.unlink(missing_ok=True)
         failed = turn_failed or not file_exists or not text.strip()
+        rq_stop = (
+            self._handle_reactive_quota_error("translate", res, model=model)
+            if turn_failed
+            else None
+        )
         self._record_agy_invocation(
             "chunk_escalation",
             res,
             model=model,
             chapter_id=chapter_id,
-            status="failed" if failed else "completed",
+            status=(
+                "quota_exhausted"
+                if rq_stop is not None
+                else ("failed" if failed else "completed")
+            ),
+            failure_reason=_combine_error_text(res) if turn_failed else None,
         )
         if failed:
             if self._esc_session is not None:
@@ -526,7 +589,8 @@ class HybridTranslationPipeline:
                     pass
                 self._esc_session = None
                 self._esc_context_tokens = 0
-            return None, None
+                self._esc_session_turns = 0
+            return None, rq_stop
         return text, None
 
     def _translate_full_chapter_via_agy(
@@ -544,6 +608,7 @@ class HybridTranslationPipeline:
                 "phase": "translate",
                 "error_message": f"agy runner unavailable for chapter {chapter_id} escalation",
             }
+        project_root = find_project_root(self.workspace_root)
         glossary_ctx_path = work_data.get("glossary_context_path")
         raw_path_str = work_data.get("raw_path")
         if not glossary_ctx_path and raw_path_str and Path(raw_path_str).is_file():
@@ -552,7 +617,13 @@ class HybridTranslationPipeline:
                     self.workspace_root, chapter_id, Path(raw_path_str)
                 )
             )
-        start_attempt = 1 if (is_seed or is_extreme) else 2
+        work_for_prompt = dict(work_data)
+        if glossary_ctx_path:
+            work_for_prompt["glossary_context_path"] = glossary_ctx_path
+        start_attempt = (
+            1 if (is_seed or is_extreme or self.config.max_chapter_attempts <= 1) else 2
+        )
+        last_err: str | None = None
         for attempt in range(start_attempt, self.config.max_chapter_attempts + 1):
             model = resolve_model_for_phase(
                 "chapter_translation",
@@ -576,14 +647,14 @@ class HybridTranslationPipeline:
             staged_txt.parent.mkdir(parents=True, exist_ok=True)
             staged_txt.unlink(missing_ok=True)
             staged_yaml.unlink(missing_ok=True)
-            prompt = (
-                f"Translate chapter {chapter_id}: {work_data.get('original_title', '')}\n"
-                f"raw_path: {work_data.get('raw_path')}\n"
-                f"style_path: {work_data.get('style_path')}\n"
-                f"glossary_context_path: {glossary_ctx_path or 'null'}\n"
-                f"prev_tail_path: {work_data.get('prev_tail_path') or 'null'}\n"
-                f"staged_txt: {staged_txt}\n"
-                f"staged_yaml: {staged_yaml}\n"
+            prompt = _build_translation_prompt(
+                project_root=project_root,
+                chapter_id=chapter_id,
+                work_data=work_for_prompt,
+                staged_txt=staged_txt,
+                staged_yaml=staged_yaml,
+                include_persona=True,
+                last_err=last_err,
             )
             if hasattr(self.agy_runner, "open_translation_session"):
                 sess = self.agy_runner.open_translation_session(
@@ -622,6 +693,7 @@ class HybridTranslationPipeline:
                     snapshot_interval=snapshot_interval,
                 )
                 if prom.status is OperationStatus.OK:
+                    clear_adherence_warning(self.workspace_root, chapter_id)
                     self._record_agy_invocation(
                         "chapter_translation",
                         res,
@@ -631,6 +703,7 @@ class HybridTranslationPipeline:
                         status="promoted",
                     )
                     return True, None
+                last_err = prom.reason
                 self._record_agy_invocation(
                     "chapter_translation",
                     res,
@@ -641,6 +714,27 @@ class HybridTranslationPipeline:
                     failure_reason=prom.reason,
                 )
             else:
+                err_detail = _combine_error_text(res)
+                rq_stop = (
+                    self._handle_reactive_quota_error("translate", res, model=model)
+                    if not turn_ok
+                    else None
+                )
+                if rq_stop is not None:
+                    self._record_agy_invocation(
+                        "chapter_translation",
+                        res,
+                        model=model,
+                        chapter_id=chapter_id,
+                        attempt=attempt,
+                        status="quota_exhausted",
+                        failure_reason=err_detail,
+                    )
+                    self._release_attempt(chapter_id)
+                    return False, rq_stop
+                last_err = err_detail or (
+                    "staged translation file missing" if turn_ok else "turn failed"
+                )
                 self._record_agy_invocation(
                     "chapter_translation",
                     res,
@@ -648,6 +742,7 @@ class HybridTranslationPipeline:
                     chapter_id=chapter_id,
                     attempt=attempt,
                     status="failed",
+                    failure_reason=last_err,
                 )
         return False, {
             "status": "blocked",
@@ -704,6 +799,25 @@ class HybridTranslationPipeline:
         if not window_ids:
             return None
         model = self.config.translation_model or "gemini-4-hydrogen-medium"
+
+        def _on_mining_turn(res: Any, m: str = model) -> None:
+            detail = _combine_error_text(res)
+            is_failed = (
+                getattr(res, "timed_out", False)
+                or getattr(res, "cancelled", False)
+                or getattr(res, "exit_code", 0) not in (None, 0)
+                or (
+                    isinstance(getattr(res, "data", None), dict)
+                    and res.data.get("status") == "ERROR"
+                )
+            )
+            status = (
+                "quota_exhausted"
+                if is_failed and is_quota_exhaustion_error(detail)
+                else None
+            )
+            self._record_agy_invocation("glossary_mining", res, model=m, status=status)
+
         if self._mining_session_owner is None:
             self._mining_session_owner = PreWindowGlossaryMiner(
                 workspace_root=self.workspace_root,
@@ -716,13 +830,29 @@ class HybridTranslationPipeline:
                     timeout_seconds=min(600, self.config.translation_timeout_seconds),
                 ),
                 batch_size=self.config.hybrid_glossary_batch_candidates,
-                on_turn_result=lambda res, m=model: self._record_agy_invocation(
-                    "glossary_mining", res, model=m
-                ),
+                on_turn_result=_on_mining_turn,
             )
         stats = self._mining_session_owner.mine_window(
             chapter_ids=window_ids, raw_paths=window_paths
         )
+        if self._mining_session_owner.last_quota_error:
+            gate = self._check_agy_quota("translate", model)
+            if gate is not None:
+                return gate
+            reason = (
+                f"Quota/rate-limit error during glossary_mining: "
+                f"{self._mining_session_owner.last_quota_error}"
+            )
+            return {
+                "status": "quota_wait_5h"
+                if self.config.quota_auto_wait_5h
+                else "paused",
+                "phase": "translate",
+                "error_code": "quota_5h_floor",
+                "error_message": reason,
+                "quota_reset_at": None,
+                "quota_pause_reason": reason,
+            }
         record_mined_window(self.run_dir, window_ids[0], window_ids[-1], stats)
         gm = self.hs["glossary_windows_mined"]
         gm["windows"] += 1
@@ -899,19 +1029,27 @@ class HybridTranslationPipeline:
                         style_tone=style_tone,
                     )
 
+                    has_bad_lines = 0 < len(ver.bad_lines) <= MAX_SURGICAL_BAD_LINES
+                    only_missing_terms = (
+                        len(ver.bad_lines) == 0
+                        and 0 < len(ver.missing_terms) <= MAX_SURGICAL_BAD_LINES
+                    )
                     if (
                         not ver.ok
                         and ver.length_ratio_ok
-                        and 0 < len(ver.bad_lines) <= MAX_SURGICAL_BAD_LINES
+                        and (has_bad_lines or only_missing_terms)
                     ):
                         self.hs["local_surgical_repairs"]["attempted"] += 1
                         (patches, rep_res), stop = self._call_local_with_crash_breaker(
-                            lambda bl=ver.bad_lines, cy=ctx_yaml: (
+                            lambda bl=ver.bad_lines, cy=ctx_yaml, mt=ver.missing_terms, tl=text.splitlines(), rt=chunk_raw: (
                                 self.llama_runner.repair_lines(
                                     chapter_id=cid,
                                     bad_lines=bl,
                                     glossary_context_text=cy,
                                     style_data=style_data,
+                                    missing_terms=mt or None,
+                                    translated_lines=tl,
+                                    raw_text=rt,
                                 )
                             )
                         )
@@ -949,6 +1087,7 @@ class HybridTranslationPipeline:
                             glossary_yaml=ctx_yaml,
                             prev_tail_text=prev_chunk_tail,
                             is_continuation=is_cont,
+                            style_data=style_data,
                         )
                         if q_stop is not None:
                             if _is_pause_stop(q_stop):
@@ -1002,11 +1141,14 @@ class HybridTranslationPipeline:
                             snapshot_interval=snapshot_interval,
                         )
                         if prom.status is OperationStatus.OK:
+                            self._consecutive_crashes = 0
                             if ch_adherence_warnings:
                                 self.hs["glossary_adherence_warnings"] += 1
                                 record_adherence_warning(
                                     self.workspace_root, cid, ch_adherence_warnings
                                 )
+                            else:
+                                clear_adherence_warning(self.workspace_root, cid)
                             if ch_escalated_chunks > 0:
                                 self.hs["agy_chapters_routed"]["chunk_escalated"] += 1
                             bucket = "chunked" if is_chunked else "single_shot"

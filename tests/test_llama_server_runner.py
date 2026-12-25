@@ -368,3 +368,214 @@ def test_extract_glossary_local_ignores_non_list_rejected(
     )
     assert terms == {}
     assert rejected == []
+
+
+def test_repair_lines_missing_terms_aligns_candidate_lines_and_keeps_compat() -> None:
+    seen_users: list[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        seen_users.append(body["messages"][1]["content"])
+        if len(seen_users) == 1:
+            # Line 3 is far from paragraph 16; only aligned line should be accepted
+            content = json.dumps(
+                {
+                    "patches": [
+                        {"line": 3, "text": "Wrong arbitrary line 3"},
+                        {"line": 17, "text": "Hắn tế ra Phi Kiếm trảm xuống."},
+                    ]
+                },
+                ensure_ascii=False,
+            )
+        else:
+            content = json.dumps(
+                {"patches": [{"line": 5, "text": "Đã sửa dòng 5."}]},
+                ensure_ascii=False,
+            )
+        return httpx.Response(
+            200, json={"choices": [{"message": {"content": content}}]}
+        )
+
+    runner = LlamaServerRunner(
+        base_url="http://127.0.0.1:1235",
+        transport=httpx.MockTransport(handler),
+    )
+    raw_paras = [f"第{i}段。" for i in range(1, 21)]
+    raw_paras[15] = "他祭出飞剑斩下。"
+    vi_lines = ["# Chương 4: Thử", ""] + [f"Đoạn {i}." for i in range(1, 21)]
+    patches, _ = runner.repair_lines(
+        chapter_id=4,
+        bad_lines=[],
+        glossary_context_text="飞剑: Phi Kiếm",
+        style_data={"name": "tien_hiep", "tone": "archaic"},
+        missing_terms=[
+            {
+                "term": "飞剑",
+                "expected": "Phi Kiếm",
+                "snippet": "他祭出飞剑斩下。",
+            }
+        ],
+        translated_lines=vi_lines,
+        raw_text="\n\n".join(raw_paras),
+    )
+    assert (
+        "Thuật ngữ glossary còn thiếu cần bổ sung/sửa đúng bản dịch:" in seen_users[0]
+    )
+    assert "飞剑 => Phi Kiếm" in seen_users[0]
+    assert "他祭出飞剑斩下。" in seen_users[0]
+    assert "Dòng 18:" in seen_users[0] or "Dòng 17:" in seen_users[0]
+    assert "Dòng 3:" not in seen_users[0]
+    assert patches == [{"line": 17, "text": "Hắn tế ra Phi Kiếm trảm xuống."}]
+
+    # Backward compatibility when translated_lines=None and bad_lines is non-empty
+    patches2, _ = runner.repair_lines(
+        chapter_id=4,
+        bad_lines=[{"line": 5, "text": "Lỗi 走", "reason": "cjk_residue:走"}],
+        glossary_context_text="",
+        style_data={"name": "general"},
+        missing_terms=[{"term": "飞剑", "expected": "Phi Kiếm", "snippet": "飞剑"}],
+    )
+    assert (
+        "Thuật ngữ glossary còn thiếu cần bổ sung/sửa đúng bản dịch:" in seen_users[1]
+    )
+    assert patches2 == [{"line": 5, "text": "Đã sửa dòng 5."}]
+
+
+def test_manager_duplicate_start_preserves_owned_process(tmp_path: Path) -> None:
+    exe = tmp_path / "llama-server.exe"
+    model = tmp_path / "model.gguf"
+    exe.write_bytes(b"bin")
+    model.write_bytes(b"mod")
+    health_calls = 0
+    spawn_calls = 0
+    proc = _FakeProc()
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        nonlocal health_calls
+        health_calls += 1
+        return httpx.Response(200 if health_calls >= 2 else 503)
+
+    def popen(argv: list[str], **kwargs: Any) -> _FakeProc:
+        nonlocal spawn_calls
+        spawn_calls += 1
+        return proc
+
+    mgr = LlamaServerManager(
+        base_url="http://127.0.0.1:1235",
+        llama_bin=exe,
+        llama_model=model,
+        autostart=True,
+        startup_timeout_s=2.0,
+        poll_interval_s=0.0,
+        transport=httpx.MockTransport(handler),
+        popen_factory=popen,
+    )
+    mgr.start()
+    assert mgr.owned_process is True
+    assert spawn_calls == 1
+    # Duplicate start while healthy must NOT clear owned_process or respawn
+    mgr.start()
+    assert mgr.owned_process is True
+    assert spawn_calls == 1
+    mgr.stop()
+    assert proc.terminated is True
+
+
+def test_manager_missing_binary_on_path_and_popen_fnf_raise_unavailable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    model = tmp_path / "model.gguf"
+    model.write_bytes(b"mod")
+    monkeypatch.setattr(
+        "dich_truyen_agent.orchestrator.runners.llama_server.shutil.which",
+        lambda name: None,
+    )
+    mgr_path = LlamaServerManager(
+        base_url="http://127.0.0.1:1235",
+        llama_bin=None,
+        llama_model=model,
+        autostart=True,
+        transport=httpx.MockTransport(lambda req: httpx.Response(503)),
+    )
+    with pytest.raises(LlamaServerUnavailableError, match="not found on PATH"):
+        mgr_path.build_command()
+    with pytest.raises(LlamaServerUnavailableError, match="not found on PATH"):
+        mgr_path.start()
+
+    exe = tmp_path / "llama-server.exe"
+    exe.write_bytes(b"bin")
+    mgr_fnf = LlamaServerManager(
+        base_url="http://127.0.0.1:1235",
+        llama_bin=exe,
+        llama_model=model,
+        log_path=tmp_path / "llama.log",
+        autostart=True,
+        transport=httpx.MockTransport(lambda req: httpx.Response(503)),
+        popen_factory=lambda argv, **kw: (_ for _ in ()).throw(
+            FileNotFoundError("vanished")
+        ),
+    )
+    with pytest.raises(LlamaServerUnavailableError, match="executable not found"):
+        mgr_fnf.start()
+    assert mgr_fnf.owned_process is False
+    assert mgr_fnf._log_file is None
+
+
+def test_manager_restart_and_stop_kills_on_terminate_timeout(tmp_path: Path) -> None:
+    exe = tmp_path / "llama-server.exe"
+    model = tmp_path / "model.gguf"
+    exe.write_bytes(b"bin")
+    model.write_bytes(b"mod")
+
+    class _StubbornProc:
+        def __init__(self) -> None:
+            self.terminated = False
+            self.killed = False
+            self.wait_calls = 0
+
+        def poll(self) -> int | None:
+            return -9 if self.killed else None
+
+        def terminate(self) -> None:
+            self.terminated = True
+
+        def kill(self) -> None:
+            self.killed = True
+
+        def wait(self, timeout: float | None = None) -> int:
+            self.wait_calls += 1
+            if not self.killed:
+                raise TimeoutError("still exiting")
+            return -9
+
+    procs: list[_StubbornProc] = []
+    health_seq = [503, 200, 503, 200]
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        code = health_seq.pop(0) if health_seq else 200
+        return httpx.Response(code)
+
+    def popen(argv: list[str], **kwargs: Any) -> _StubbornProc:
+        p = _StubbornProc()
+        procs.append(p)
+        return p
+
+    mgr = LlamaServerManager(
+        base_url="http://127.0.0.1:1235",
+        llama_bin=exe,
+        llama_model=model,
+        autostart=True,
+        startup_timeout_s=2.0,
+        poll_interval_s=0.0,
+        transport=httpx.MockTransport(handler),
+        popen_factory=popen,
+    )
+    mgr.start()
+    assert len(procs) == 1
+    mgr.restart()
+    assert len(procs) == 2
+    assert procs[0].terminated is True
+    assert procs[0].killed is True
+    mgr.stop()
+    assert procs[1].terminated is True
+    assert procs[1].killed is True
