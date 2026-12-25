@@ -4,6 +4,7 @@ import argparse
 from dataclasses import dataclass
 from functools import lru_cache
 import json
+import math
 from pathlib import Path
 import re
 import struct
@@ -26,6 +27,7 @@ from dich_truyen_agent.orchestrator.runners.gguf_vocab import (  # noqa: E402
 _GGUF_MAGIC = b"GGUF"
 _GGML_TYPE_F16 = 1
 _DEFAULT_ALIGNMENT = 32
+_DTYPE_ITEMSIZES: dict[str, int] = {"F16": 2, "BF16": 2, "F32": 4}
 
 _DENSE_TARGET_RE = re.compile(
     r"^blk\.(\d+)\.(attn_q|attn_k|attn_v|attn_output|ffn_gate|ffn_up|ffn_down)\.weight$"
@@ -130,9 +132,12 @@ def map_peft_key_to_gguf(key: str) -> tuple[str, str] | None:
 
 
 @lru_cache(maxsize=1)
-def _bf16_to_f16_lut() -> tuple[bytes, ...]:
-    table: list[bytes] = []
+def _bf16_to_f16_lut() -> tuple[bytes | None, ...]:
+    table: list[bytes | None] = []
     for raw in range(65536):
+        if raw & 0x7F80 == 0x7F80:
+            table.append(None)
+            continue
         val = struct.unpack("<f", struct.pack("<I", raw << 16))[0]
         if val > 65504.0:
             val = 65504.0
@@ -145,7 +150,13 @@ def _bf16_to_f16_lut() -> tuple[bytes, ...]:
 def bf16_bytes_to_f16_bytes(data: bytes) -> bytes:
     """Convert little-endian BF16 raw bytes to IEEE FP16 raw bytes with ±65504 clamping."""
     lut = _bf16_to_f16_lut()
-    return b"".join(lut[val] for (val,) in struct.iter_unpack("<H", data))
+    chunks: list[bytes] = []
+    for (raw,) in struct.iter_unpack("<H", data):
+        converted = lut[raw]
+        if converted is None:
+            raise ValueError("non-finite weight (NaN/Inf) in BF16 tensor")
+        chunks.append(converted)
+    return b"".join(chunks)
 
 
 def f32_bytes_to_f16_bytes(data: bytes) -> bytes:
@@ -153,6 +164,8 @@ def f32_bytes_to_f16_bytes(data: bytes) -> bytes:
     out = bytearray((len(data) // 4) * 2)
     pos = 0
     for (val,) in struct.iter_unpack("<f", data):
+        if not math.isfinite(val):
+            raise ValueError("non-finite weight (NaN/Inf) in F32 tensor")
         if val > 65504.0:
             val = 65504.0
         elif val < -65504.0:
@@ -164,12 +177,28 @@ def f32_bytes_to_f16_bytes(data: bytes) -> bytes:
 
 def _to_f16_bytes(dtype: str, data: bytes) -> bytes:
     if dtype == "F16":
+        for (val,) in struct.iter_unpack("<e", data):
+            if not math.isfinite(val):
+                raise ValueError("non-finite weight (NaN/Inf) in F16 tensor")
         return data
     if dtype == "BF16":
         return bf16_bytes_to_f16_bytes(data)
     if dtype == "F32":
         return f32_bytes_to_f16_bytes(data)
     raise ValueError(f"Unsupported safetensors dtype for LoRA export: {dtype}")
+
+
+def _validate_payload_size(
+    tensor_name: str, dtype: str, shape: tuple[int, ...], data: bytes
+) -> None:
+    itemsize = _DTYPE_ITEMSIZES.get(dtype)
+    if itemsize is None:
+        raise ValueError(f"Unsupported safetensors dtype for LoRA export: {dtype}")
+    expected = math.prod(shape) * itemsize
+    if len(data) != expected:
+        raise ValueError(
+            f"Payload length mismatch for {tensor_name}: expected {expected} bytes, got {len(data)}"
+        )
 
 
 def write_safetensors(
@@ -214,6 +243,16 @@ def read_safetensors(
             if name == "__metadata__":
                 continue
             start, end = meta["data_offsets"]
+            if (
+                isinstance(start, bool)
+                or isinstance(end, bool)
+                or not isinstance(start, int)
+                or not isinstance(end, int)
+                or not (0 <= start <= end)
+            ):
+                raise ValueError(
+                    f"invalid safetensors data_offsets for {name}: {[start, end]!r}"
+                )
             fh.seek(data_base + start)
             out[name] = (
                 str(meta["dtype"]),
@@ -270,7 +309,12 @@ def convert_peft_to_gguf_lora(
         if mapped is None:
             continue
         base_name, ab = mapped
-        grouped.setdefault(base_name, {})[ab] = val
+        bucket = grouped.setdefault(base_name, {})
+        if ab in bucket:
+            raise ValueError(
+                f"Duplicate LoRA tensor mapped to {base_name} ({ab}): {key}"
+            )
+        bucket[ab] = val
 
     if not grouped:
         raise ValueError(f"No Gemma 4 LoRA tensor pairs found in {st_file}")
@@ -290,27 +334,42 @@ def convert_peft_to_gguf_lora(
         dtype_b, shape_b, bytes_b = pair["b"]
         if len(target.dims) == 2:
             ne0, ne1 = target.dims
-            if shape_a != (shape_a[0], ne0) or shape_b != (ne1, shape_a[0]):
+            if len(shape_a) != 2 or len(shape_b) != 2:
+                raise ValueError(
+                    f"Shape mismatch for {base_name}: expected 2D tensors, got A={shape_a}, B={shape_b}"
+                )
+            rank = shape_a[0]
+            if rank <= 0 or shape_a != (rank, ne0) or shape_b != (ne1, rank):
                 raise ValueError(
                     f"Shape mismatch for {base_name}: base={target.dims}, A={shape_a}, B={shape_b}"
                 )
-            rank = shape_a[0]
             gguf_dims_a = (ne0, rank)
             gguf_dims_b = (rank, ne1)
         else:
             ne0, ne1, n_exp = target.dims
+            if len(shape_a) != 3 or len(shape_b) != 3:
+                raise ValueError(
+                    f"3D expert shape mismatch for {base_name}: expected 3D tensors, got A={shape_a}, B={shape_b}"
+                )
+            rank = shape_a[1]
             # 3D expert PEFT layout: (n_exp, r, ne0) / (n_exp, ne1, r)
-            if shape_a != (n_exp, shape_a[1], ne0) or shape_b != (
-                n_exp,
-                ne1,
-                shape_a[1],
+            if (
+                rank <= 0
+                or shape_a != (n_exp, rank, ne0)
+                or shape_b
+                != (
+                    n_exp,
+                    ne1,
+                    rank,
+                )
             ):
                 raise ValueError(
                     f"3D expert shape mismatch for {base_name}: base={target.dims}, A={shape_a}, B={shape_b}"
                 )
-            rank = shape_a[1]
             gguf_dims_a = (ne0, rank, n_exp)
             gguf_dims_b = (rank, ne1, n_exp)
+        _validate_payload_size(f"{base_name}.lora_a", dtype_a, shape_a, bytes_a)
+        _validate_payload_size(f"{base_name}.lora_b", dtype_b, shape_b, bytes_b)
         if detected_rank is None:
             detected_rank = rank
         gguf_tensors.append(
