@@ -5,10 +5,12 @@ from collections.abc import Callable
 import ctypes
 from dataclasses import dataclass, field
 import json
+import math
 import os
 from pathlib import Path
 import re
 import shutil
+import struct
 import subprocess
 import time
 from typing import Any
@@ -17,6 +19,7 @@ from urllib.parse import urlparse
 import httpx
 
 from dich_truyen_agent.models import GlossaryTerm
+from dich_truyen_agent.orchestrator.runners.gguf_vocab import load_cjk_logit_bias
 
 _THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
 _THINK_UNCLOSED_RE = re.compile(r"<think>.*$", re.DOTALL | re.IGNORECASE)
@@ -28,6 +31,7 @@ _SHARED_CRAFT_HEADER = "## Universal Craft (shared with ag_translator)"
 MIN_RAM_GIB_FOR_MOE_CACHE_FIT = 48.0
 DEFAULT_FALLBACK_N_CPU_MOE = 13
 DEFAULT_MOE_CACHE_CPU_SHARE = 0.90
+STATIC_SYSTEM_GLOSSARY_MAX_CHARS = 18_000
 
 
 def detect_total_ram_gib() -> float | None:
@@ -112,7 +116,29 @@ class LocalCompletionResult:
     decode_tok_per_s: float = 0.0
     draft_total: int = 0
     draft_accepted: int = 0
+    cached_tokens: int = 0
     raw_usage: dict[str, Any] = field(default_factory=dict)
+
+
+def _extract_cached_tokens(
+    data: dict[str, Any], usage: dict[str, Any], timings: dict[str, Any]
+) -> int:
+    for candidate in (
+        timings.get("cache_n"),
+        (
+            usage.get("prompt_tokens_details", {}).get("cached_tokens")
+            if isinstance(usage.get("prompt_tokens_details"), dict)
+            else None
+        ),
+        data.get("tokens_cached"),
+    ):
+        if (
+            isinstance(candidate, int)
+            and not isinstance(candidate, bool)
+            and candidate >= 0
+        ):
+            return candidate
+    return 0
 
 
 def _strip_thinking_blocks(text: str) -> str:
@@ -454,12 +480,70 @@ class LlamaServerRunner:
         base_url: str = "http://127.0.0.1:1235",
         model_alias: str = "local-translator",
         timeout_seconds: float = 600.0,
+        llama_model: Path | str | None = None,
+        ctx_size: int = 16384,
+        enable_cjk_logit_bias: bool = True,
         transport: httpx.BaseTransport | None = None,
     ) -> None:
         self.base_url = validate_loopback_url(base_url)
         self.model_alias = model_alias
         self.timeout_seconds = timeout_seconds
+        self.llama_model = Path(llama_model) if llama_model else None
+        self.ctx_size = ctx_size
+        self.enable_cjk_logit_bias = enable_cjk_logit_bias
         self._transport = transport
+        self._cjk_bias_initialized = False
+        self._cjk_logit_bias: dict[str, float] | None = None
+        self._cjk_logit_bias_tokens: int = 0
+
+    @property
+    def cjk_logit_bias_tokens(self) -> int:
+        return self._cjk_logit_bias_tokens
+
+    @property
+    def cjk_logit_bias_enabled(self) -> bool:
+        return self._cjk_logit_bias is not None and self._cjk_logit_bias_tokens > 0
+
+    def _discover_model_path_from_props(self) -> Path | None:
+        with httpx.Client(
+            base_url=self.base_url,
+            trust_env=False,
+            timeout=2.0,
+            transport=self._transport,
+        ) as client:
+            resp = client.get("/props")
+            if resp.status_code != 200:
+                return None
+            payload = resp.json()
+        if not isinstance(payload, dict):
+            return None
+        raw_path = payload.get("model_path")
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            dgs = payload.get("default_generation_settings")
+            if isinstance(dgs, dict) and isinstance(dgs.get("model"), str):
+                raw_path = dgs["model"]
+        if isinstance(raw_path, str) and raw_path.strip():
+            return Path(raw_path.strip())
+        return None
+
+    def _ensure_cjk_logit_bias(self) -> dict[str, float] | None:
+        if not self.enable_cjk_logit_bias:
+            return None
+        if self._cjk_bias_initialized:
+            return self._cjk_logit_bias
+        self._cjk_bias_initialized = True
+        try:
+            model_path = self.llama_model or self._discover_model_path_from_props()
+            if model_path is None or not model_path.is_file():
+                return None
+            _ids, bias_map = load_cjk_logit_bias(model_path, bias=-100.0)
+            if bias_map:
+                self._cjk_logit_bias = bias_map
+                self._cjk_logit_bias_tokens = len(bias_map)
+        except (OSError, ValueError, struct.error, httpx.HTTPError, TypeError):
+            self._cjk_logit_bias = None
+            self._cjk_logit_bias_tokens = 0
+        return self._cjk_logit_bias
 
     def _chat_complete(
         self,
@@ -468,8 +552,12 @@ class LlamaServerRunner:
         max_tokens: int,
         temperature: float = 0.2,
         top_p: float = 0.9,
+        top_k: int | None = None,
+        min_p: float | None = None,
+        cache_prompt: bool | None = None,
+        logit_bias: dict[str, float] | None = None,
     ) -> LocalCompletionResult:
-        payload = {
+        payload: dict[str, Any] = {
             "model": self.model_alias,
             "messages": messages,
             "max_tokens": max_tokens,
@@ -477,6 +565,14 @@ class LlamaServerRunner:
             "top_p": top_p,
             "stream": False,
         }
+        if top_k is not None:
+            payload["top_k"] = top_k
+        if min_p is not None:
+            payload["min_p"] = min_p
+        if cache_prompt is not None:
+            payload["cache_prompt"] = cache_prompt
+        if logit_bias:
+            payload["logit_bias"] = logit_bias
         started = time.monotonic()
         try:
             with httpx.Client(
@@ -510,6 +606,7 @@ class LlamaServerRunner:
             decode_tok_per_s=float(timings.get("predicted_per_second") or 0.0),
             draft_total=int(timings.get("draft_n") or 0),
             draft_accepted=int(timings.get("draft_n_accepted") or 0),
+            cached_tokens=_extract_cached_tokens(data, usage, timings),
             raw_usage=dict(usage),
         )
 
@@ -522,31 +619,54 @@ class LlamaServerRunner:
         prev_tail_text: str,
         raw_text: str,
         is_continuation: bool = False,
+        system_glossary_context_text: str | None = None,
         max_tokens: int = 12288,
         temperature: float = 0.2,
-        top_p: float = 0.9,
+        top_p: float = 0.95,
+        top_k: int = 64,
+        min_p: float = 0.05,
     ) -> LocalCompletionResult:
         style_block = _format_style_block(style_data)
+        static_glossary_candidate = (
+            system_glossary_context_text
+            if system_glossary_context_text is not None
+            else glossary_context_text
+        ).strip()
+        use_static_glossary = (
+            bool(static_glossary_candidate)
+            and len(static_glossary_candidate) <= STATIC_SYSTEM_GLOSSARY_MAX_CHARS
+        )
+        system_parts = [
+            "Bạn là dịch giả văn học Trung-Việt chuyên nghiệp.",
+            style_block,
+            (
+                "YÊU CẦU ĐỊNH DẠNG:\n"
+                "1. CHỈ xuất văn bản dịch tiếng Việt thuần túy; KHÔNG xuất YAML, KHÔNG ghi chú, KHÔNG sót chữ Hán.\n"
+                "2. Dùng đúng mọi thuật ngữ trong bảng Glossary Context và cấm dùng `rejected_aliases`.\n"
+                "3. Tuân thủ đúng chỉ thị tiêu đề của từng đoạn ở phần người dùng."
+            ),
+        ]
+        if use_static_glossary:
+            system_parts.append(
+                f"### Glossary Context\n```yaml\n{static_glossary_candidate}\n```"
+            )
+        system_prompt = "\n\n".join(system_parts)
+
         if is_continuation:
             header_rule = (
-                "1. Đây là PHẦN TIẾP NỐI của chương: KHÔNG lặp lại tiêu đề chương "
-                "`# Chương ...`, tiếp nối mạch văn và xưng hô từ `prev_tail`.\n"
+                "PHẦN TIẾP NỐI của chương: KHÔNG lặp lại tiêu đề chương "
+                "`# Chương ...`, tiếp nối mạch văn và xưng hô từ `prev_tail`."
             )
         else:
             header_rule = (
-                f"1. Dòng 1 bắt buộc là `# Chương {chapter_id}: <Tiêu đề Hán-Việt>` "
-                "đầy đủ dấu tiếng Việt; dòng 2 để trống; nội dung từ dòng 3.\n"
+                f"Chunk đầu: dòng 1 bắt buộc là `# Chương {chapter_id}: <Tiêu đề Hán-Việt>` "
+                "đầy đủ dấu tiếng Việt; dòng 2 để trống; nội dung từ dòng 3."
             )
-        system_prompt = (
-            "Bạn là dịch giả văn học Trung-Việt chuyên nghiệp.\n\n"
-            f"{style_block}\n\n"
-            "YÊU CẦU ĐỊNH DẠNG:\n"
-            f"{header_rule}"
-            "2. CHỈ xuất văn bản dịch tiếng Việt thuần túy; KHÔNG xuất YAML, KHÔNG ghi chú, KHÔNG sót chữ Hán.\n"
-            "3. Dùng đúng mọi thuật ngữ trong bảng Glossary Context và cấm dùng `rejected_aliases`."
-        )
-        user_parts = [f"### chapter_id: {chapter_id}"]
-        if glossary_context_text.strip():
+        user_parts = [
+            f"### chapter_id: {chapter_id}",
+            f"### Yêu cầu đoạn\n{header_rule}",
+        ]
+        if not use_static_glossary and glossary_context_text.strip():
             user_parts.append(
                 f"### Glossary Context\n```yaml\n{glossary_context_text.strip()}\n```"
             )
@@ -555,14 +675,26 @@ class LlamaServerRunner:
                 f"### Ngữ cảnh liền trước (prev_tail)\n{prev_tail_text.strip()}"
             )
         user_parts.append(f"### Nguyên tác tiếng Trung\n{raw_text.strip()}")
+        user_content = "\n\n".join(user_parts)
+
+        est_prompt_tokens = (
+            math.ceil((len(system_prompt) + len(user_content)) / 2.2) + 128
+        )
+        safe_max_tokens = max(
+            2048, min(max_tokens, self.ctx_size - est_prompt_tokens - 512)
+        )
         return self._chat_complete(
             [
                 {"role": "system", "content": system_prompt},
-                {"role": "user", "content": "\n\n".join(user_parts)},
+                {"role": "user", "content": user_content},
             ],
-            max_tokens=max_tokens,
+            max_tokens=safe_max_tokens,
             temperature=temperature,
             top_p=top_p,
+            top_k=top_k,
+            min_p=min_p,
+            cache_prompt=True,
+            logit_bias=self._ensure_cjk_logit_bias(),
         )
 
     def repair_lines(

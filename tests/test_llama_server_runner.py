@@ -169,16 +169,18 @@ def test_manager_detects_early_crash(tmp_path: Path) -> None:
 
 
 def test_runner_translate_repair_and_glossary(tmp_path: Path) -> None:
-    prompts_seen: list[str] = []
+    bodies_seen: list[dict[str, Any]] = []
 
     def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/props":
+            return httpx.Response(404)
         body = json.loads(req.content.decode("utf-8"))
-        prompts_seen.append(body["messages"][0]["content"])
-        if len(prompts_seen) == 1:
+        bodies_seen.append(body)
+        if len(bodies_seen) == 1:
             content = (
                 "<think>draft</think># Chương 4: Khởi Đầu\n\nTrần Bình An bước đi."
             )
-        elif len(prompts_seen) == 2:
+        elif len(bodies_seen) == 2:
             content = '```json\n{"patches": [{"line": 3, "text": "Trần Bình An bước tới."}, {"line": 99, "text": "ignored"}]}\n```'
         else:
             content = json.dumps(
@@ -222,7 +224,7 @@ def test_runner_translate_repair_and_glossary(tmp_path: Path) -> None:
     assert "<think>" not in res.content
     assert res.decode_tok_per_s == pytest.approx(61.5)
     assert res.draft_accepted == 15
-    assert "KHÔNG lặp lại tiêu đề" in prompts_seen[0]
+    assert "KHÔNG lặp lại tiêu đề" in bodies_seen[0]["messages"][1]["content"]
 
     patches, rep_res = runner.repair_lines(
         chapter_id=4,
@@ -587,6 +589,8 @@ def test_translate_prompt_includes_register_four_examples_and_vietnamese_craft()
     seen_system: list[str] = []
 
     def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/props":
+            return httpx.Response(404)
         body = json.loads(req.content.decode("utf-8"))
         seen_system.append(body["messages"][0]["content"])
         return httpx.Response(
@@ -707,3 +711,163 @@ def test_manager_auto_moe_cache_fit_and_ram_fallback(tmp_path: Path) -> None:
     assert "--moe-cache-fit" not in cmd_explicit
     idx_e = cmd_explicit.index("--n-cpu-moe")
     assert cmd_explicit[idx_e + 1] == "11"
+
+
+def test_runner_logit_bias_static_system_prompt_clamp_and_cache_telemetry(
+    tmp_path: Path,
+) -> None:
+    import struct
+    from dich_truyen_agent.orchestrator.runners.gguf_vocab import (
+        clear_cjk_logit_bias_cache,
+    )
+
+    def _pstr(s: str) -> bytes:
+        b = s.encode("utf-8")
+        return struct.pack("<Q", len(b)) + b
+
+    gguf = tmp_path / "model.gguf"
+    tokens = ["a", "剑", "渊"]
+    arr = [struct.pack("<IQ", 8, len(tokens))] + [_pstr(t) for t in tokens]
+    kv = _pstr("tokenizer.ggml.tokens") + struct.pack("<I", 9) + b"".join(arr)
+    gguf.write_bytes(b"GGUF" + struct.pack("<IQQ", 3, 0, 1) + kv)
+    clear_cjk_logit_bias_cache()
+
+    seen_bodies: list[dict[str, Any]] = []
+    props_calls = 0
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        nonlocal props_calls
+        if req.url.path == "/props":
+            props_calls += 1
+            return httpx.Response(200, json={"model_path": str(gguf)})
+        body = json.loads(req.content.decode("utf-8"))
+        seen_bodies.append(body)
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "content": '{"patches": []}'
+                            if len(seen_bodies) == 3
+                            else "# Chương 10: A\n\nOk."
+                        }
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 200,
+                    "completion_tokens": 40,
+                    "prompt_tokens_details": {"cached_tokens": 130},
+                },
+                "timings": {"predicted_per_second": 81.2, "cache_n": 131},
+            },
+        )
+
+    runner = LlamaServerRunner(
+        base_url="http://127.0.0.1:1235",
+        llama_model=None,  # triggers lazy /props discovery
+        ctx_size=16384,
+        transport=httpx.MockTransport(handler),
+    )
+    style = {"name": "tien_hiep", "tone": "archaic"}
+    r0 = runner.translate_text(
+        chapter_id=10,
+        style_data=style,
+        glossary_context_text="剑: Kiếm",
+        prev_tail_text="",
+        raw_text="剑" * 200,
+        is_continuation=False,
+    )
+    r1 = runner.translate_text(
+        chapter_id=10,
+        style_data=style,
+        glossary_context_text="剑: Kiếm",
+        prev_tail_text="Đoạn trước.",
+        raw_text="渊" * 200,
+        is_continuation=True,
+    )
+    runner.repair_lines(
+        chapter_id=10,
+        bad_lines=[{"line": 1, "text": "x", "reason": "cjk_residue:剑"}],
+        glossary_context_text="剑: Kiếm",
+        style_data=style,
+    )
+    runner.extract_glossary_local(
+        chapter_id=10,
+        candidates=[{"term": "剑", "snippets": ["剑"]}],
+        existing_glossary_text="",
+    )
+
+    assert props_calls == 1
+    assert runner.cjk_logit_bias_enabled is True
+    assert runner.cjk_logit_bias_tokens == 2
+    assert r0.cached_tokens == 131  # timings.cache_n preferred
+    assert r1.cached_tokens == 131
+
+    # Byte-identical static system_prompt across Chunk 0 and Continuation
+    assert (
+        seen_bodies[0]["messages"][0]["content"]
+        == seen_bodies[1]["messages"][0]["content"]
+    )
+    assert "### Glossary Context" in seen_bodies[0]["messages"][0]["content"]
+    assert "chapter_id" not in seen_bodies[0]["messages"][0]["content"]
+    assert "### chapter_id: 10" in seen_bodies[0]["messages"][1]["content"]
+    assert "KHÔNG lặp lại tiêu đề" in seen_bodies[1]["messages"][1]["content"]
+
+    # Phase 1 sampler + cache_prompt + logit_bias on translate_text only
+    for b in seen_bodies[:2]:
+        assert b["cache_prompt"] is True
+        assert b["temperature"] == pytest.approx(0.2)
+        assert b["top_p"] == pytest.approx(0.95)
+        assert b["top_k"] == 64
+        assert b["min_p"] == pytest.approx(0.05)
+        assert b["logit_bias"] == {"1": -100.0, "2": -100.0}
+    assert "logit_bias" not in seen_bodies[2]
+    assert "logit_bias" not in seen_bodies[3]
+
+
+def test_runner_degrades_gracefully_and_clamps_max_tokens_and_oversized_glossary(
+    tmp_path: Path,
+) -> None:
+    seen_bodies: list[dict[str, Any]] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/props":
+            return httpx.Response(500, text="no props")
+        seen_bodies.append(json.loads(req.content.decode("utf-8")))
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"content": "Ok."}}],
+                "usage": {
+                    "prompt_tokens": 500,
+                    "completion_tokens": 20,
+                    "prompt_tokens_details": {"cached_tokens": 250},
+                },
+            },
+        )
+
+    runner = LlamaServerRunner(
+        base_url="http://127.0.0.1:1235",
+        llama_model=tmp_path / "does-not-exist.gguf",
+        ctx_size=16384,
+        transport=httpx.MockTransport(handler),
+    )
+    huge_glossary = "词: Từ\n" * 3500  # > 18,000 chars
+    res = runner.translate_text(
+        chapter_id=1,
+        style_data={"name": "general"},
+        glossary_context_text="词: Từ",
+        system_glossary_context_text=huge_glossary,
+        prev_tail_text="",
+        raw_text="词" * 9000,
+        is_continuation=False,
+        max_tokens=12288,
+    )
+    assert runner.cjk_logit_bias_enabled is False
+    assert runner.cjk_logit_bias_tokens == 0
+    assert res.cached_tokens == 250
+    assert "logit_bias" not in seen_bodies[0]
+    assert "### Glossary Context" not in seen_bodies[0]["messages"][0]["content"]
+    assert "### Glossary Context" in seen_bodies[0]["messages"][1]["content"]
+    assert 2048 <= seen_bodies[0]["max_tokens"] < 12288
