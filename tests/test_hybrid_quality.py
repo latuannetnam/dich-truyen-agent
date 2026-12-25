@@ -516,3 +516,111 @@ def test_is_term_satisfied_matches_3word_classifier_stems_only() -> None:
     )
     assert res_miss.ok is False
     assert [m["term"] for m in res_miss.missing_terms] == ["剑气"]
+
+
+def test_normalize_hybrid_chunk0_header_and_verify_header_guard() -> None:
+    from dich_truyen_agent.orchestrator.hybrid_quality import (
+        normalize_hybrid_chunk0_header,
+    )
+
+    assert (
+        normalize_hybrid_chunk0_header("# Chương 1068: Hỏi Đạo\n\nNội dung.", 1077)
+        == "# Chương 1077: Hỏi Đạo\n\nNội dung."
+    )
+    assert (
+        normalize_hybrid_chunk0_header("Chương 1068 - Hỏi Đạo\nNội dung.", 1077)
+        == "# Chương 1077: Hỏi Đạo\n\nNội dung."
+    )
+    assert (
+        normalize_hybrid_chunk0_header("# Hỏi Đạo Kiếm Tâm\n\nNội dung.", 1077)
+        == "# Chương 1077: Hỏi Đạo Kiếm Tâm\n\nNội dung."
+    )
+
+    ctx = GlossaryContext(chapter_id=1077, terms={})
+    raw = "道" * 300
+    no_header = "Trần Bình An bước đi rất chậm. " * 25
+    ver = verify_chunk_translation(
+        raw, no_header, ctx, is_continuation=False, chapter_id=1077
+    )
+    assert ver.ok is False
+    assert ver.header_ok is False
+    assert "bad_header" in ver.reasons
+    assert ver.bad_lines[0]["line"] == 1
+
+    ver_cont = verify_chunk_translation(
+        raw, no_header, ctx, is_continuation=True, chapter_id=1077
+    )
+    assert ver_cont.header_ok is True
+
+
+def test_vietnamese_iy_folding_and_canonicalize_glossary_orthography() -> None:
+    from dich_truyen_agent.orchestrator.hybrid_quality import (
+        canonicalize_glossary_orthography,
+        fold_vietnamese_iy,
+    )
+
+    # Nuclear sole vowel i/y folds identically with tone preserved
+    assert fold_vietnamese_iy("Lý Hy Thánh") == fold_vietnamese_iy("Lý Hi Thánh")
+    assert fold_vietnamese_iy("Kỳ Lân") == fold_vietnamese_iy("Kì Lân")
+    assert fold_vietnamese_iy("Mỹ Nhân") == fold_vietnamese_iy("Mĩ Nhân")
+    assert fold_vietnamese_iy("Sỹ Tử") == fold_vietnamese_iy("Sĩ Tử")
+    # Off-glides / diphthongs MUST NOT fold
+    assert fold_vietnamese_iy("tai") != fold_vietnamese_iy("tay")
+    assert fold_vietnamese_iy("mai") != fold_vietnamese_iy("may")
+    assert fold_vietnamese_iy("hải") != fold_vietnamese_iy("hãy")
+    assert fold_vietnamese_iy("tui") != fold_vietnamese_iy("tuy")
+
+    ctx = GlossaryContext(
+        chapter_id=1078,
+        terms={
+            "李希圣": GlossaryContextTerm(
+                translation="Lý Hi Thánh",
+                category="character",
+                is_canonical=True,
+            ),
+            "麒麟": GlossaryContextTerm(
+                translation="Kì Lân",
+                category="other",
+            ),
+            "士子": GlossaryContextTerm(
+                translation="sĩ tử",
+                category="other",
+            ),
+            # Ambiguous pair sharing the same folded key must be skipped
+            "奇人A": GlossaryContextTerm(translation="Kì Nhân", category="other"),
+            "奇人B": GlossaryContextTerm(translation="Kỳ Nhân", category="other"),
+        },
+    )
+    out = canonicalize_glossary_orthography(
+        "Lý Hy Thánh cưỡi Kỳ Lân, gặp Kỳ Nhân và các sỹ tử, còn kỳ lân nhỏ đưa tay lên tai, Sỹ Tử đứng yên.",
+        ctx,
+    )
+    assert "Lý Hi Thánh" in out
+    assert "Kì Lân" in out
+    assert "các sĩ tử" in out
+    assert "kỳ lân nhỏ" in out  # lowercase common words not capitalized
+    assert "Sỹ Tử đứng yên" in out  # capitalized form not forced to lowercase
+    assert "Kỳ Nhân" in out  # ambiguous key untouched
+    assert "đưa tay lên tai" in out
+
+
+def test_replace_residual_multiword_rejected_aliases() -> None:
+    from dich_truyen_agent.orchestrator.hybrid_quality import (
+        replace_residual_multiword_rejected_aliases,
+    )
+
+    ctx = GlossaryContext(
+        chapter_id=10,
+        terms={
+            "陈平安": GlossaryContextTerm(
+                translation="Trần Bình An",
+                category="character",
+                rejected_aliases=["Trần An", "An"],
+            )
+        },
+    )
+    fixed, count = replace_residual_multiword_rejected_aliases(
+        "Trần An gọi An đi cùng Trần Bình An.", ctx
+    )
+    assert count == 1
+    assert fixed == "Trần Bình An gọi An đi cùng Trần Bình An."

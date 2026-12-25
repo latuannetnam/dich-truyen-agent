@@ -15,11 +15,69 @@ from dich_truyen_agent.glossary import _find_phrase_lines, find_rejected_alias_u
 from dich_truyen_agent.models import GlossaryContext
 from dich_truyen_agent.qa import _find_archaic_modern_pronoun_hits
 from dich_truyen_agent.storage import atomic_write_text
-from dich_truyen_agent.text_norm import CJK_IDEOGRAPH_RE
+from dich_truyen_agent.text_norm import (
+    CJK_IDEOGRAPH_RE,
+    normalize_staged_chapter_header,
+)
 
 jieba.setLogLevel(logging.WARNING)
 
 _DUP_HEADER_RE = re.compile(r"^\s*#\s*(?:Chương|Chuong)\b[^\n]*\r?\n+", re.IGNORECASE)
+_MISMATCHED_CH_HEADER_RE = re.compile(
+    r"^#*\s*(?:Chương|Chuong)\s+\d+(?!\d)\s*(?:[:.\-–—]\s*(.*))?$",
+    re.IGNORECASE,
+)
+_SHORT_HASH_TITLE_RE = re.compile(r"^#\s+([^#\n]{1,120})$")
+_IY_FOLD_MAP = str.maketrans(
+    {
+        "y": "i",
+        "ý": "í",
+        "ỳ": "ì",
+        "ỷ": "ỉ",
+        "ỹ": "ĩ",
+        "ỵ": "ị",
+        "Y": "I",
+        "Ý": "Í",
+        "Ỳ": "Ì",
+        "Ỷ": "Ỉ",
+        "Ỹ": "Ĩ",
+        "Ỵ": "Ị",
+    }
+)
+_IY_ALT_MAP = {
+    "i": "[iy]",
+    "y": "[iy]",
+    "í": "[íý]",
+    "ý": "[íý]",
+    "ì": "[ìỳ]",
+    "ỳ": "[ìỳ]",
+    "ỉ": "[ỉỷ]",
+    "ỷ": "[ỉỷ]",
+    "ĩ": "[ĩỹ]",
+    "ỹ": "[ĩỹ]",
+    "ị": "[ịỵ]",
+    "ỵ": "[ịỵ]",
+    "I": "[IY]",
+    "Y": "[IY]",
+    "Í": "[ÍÝ]",
+    "Ý": "[ÍÝ]",
+    "Ì": "[ÌỲ]",
+    "Ỳ": "[ÌỲ]",
+    "Ỉ": "[ỈỶ]",
+    "Ỷ": "[ỈỶ]",
+    "Ĩ": "[ĨỸ]",
+    "Ỹ": "[ĨỸ]",
+    "Ị": "[ỊỴ]",
+    "Ỵ": "[ỊỴ]",
+}
+_NUCLEAR_Y_SYLLABLE_RE = re.compile(
+    r"(?<!\w)(qu|ngh|ng|nh|ch|gh|gi|kh|ph|th|tr|[bcdđghklmnpqrstvx])([yýỳỷỹỵ])(?!\w)",
+    re.IGNORECASE,
+)
+_NUCLEAR_IY_SYLLABLE_RE = re.compile(
+    r"(?<!\w)(qu|ngh|ng|nh|ch|gh|gi|kh|ph|th|tr|[bcdđghklmnpqrstvx])([iíìỉĩịyýỳỷỹỵ])(?!\w)",
+    re.IGNORECASE,
+)
 _QUOTE_PAIRS = (("“", "”"), ("「", "」"), ("『", "』"))
 _DOUBLE_QUOTE_CHARS = frozenset(('"', "“", "”"))
 _MAX_QUOTE_BAD_LINES = 6
@@ -93,6 +151,7 @@ class ChunkVerificationResult:
     """Per-chunk structural, length, quote-balance, and adherence gate outcome."""
 
     ok: bool
+    header_ok: bool = True
     length_ratio_ok: bool = True
     cjk_char_count: int = 0
     quote_unbalanced: bool = False
@@ -193,6 +252,120 @@ def split_chapter_into_semantic_chunks(
 def strip_duplicate_continuation_header(text: str) -> str:
     """Strip an accidentally repeated '# Chương ...' heading from continuation chunks."""
     return _DUP_HEADER_RE.sub("", text, count=1)
+
+
+def normalize_hybrid_chunk0_header(text: str, chapter_id: int) -> str:
+    """Normalize Chunk 0 header for hybrid mode, rewriting mismatched source-ordinal headings."""
+    if not text or not text.strip():
+        return text
+    trailing_newline = text.endswith(("\n", "\r"))
+    normalized = normalize_staged_chapter_header(text, chapter_id)
+    lines = normalized.splitlines()
+    if not lines:
+        return normalized
+    if not re.match(rf"^# (?:Chương|Chuong) {chapter_id}(?!\d)", lines[0]):
+        m_ord = _MISMATCHED_CH_HEADER_RE.match(lines[0].strip())
+        if m_ord is not None:
+            subtitle = (m_ord.group(1) or "").strip()
+            lines[0] = (
+                f"# Chương {chapter_id}: {subtitle}"
+                if subtitle
+                else f"# Chương {chapter_id}"
+            )
+            if len(lines) >= 2 and lines[1].strip() != "":
+                lines.insert(1, "")
+            elif len(lines) >= 2:
+                lines[1] = ""
+        elif len(lines) >= 2 and lines[1].strip() == "":
+            m_hash = _SHORT_HASH_TITLE_RE.match(lines[0].strip())
+            if m_hash is not None:
+                lines[0] = f"# Chương {chapter_id}: {m_hash.group(1).strip()}"
+    result = "\n".join(lines)
+    if trailing_newline:
+        result += "\n"
+    return result
+
+
+def fold_vietnamese_iy(text: str) -> str:
+    """Fold tone-preserving nuclear y->i at the end of a consonant-onset syllable without touching diphthongs."""
+    return _NUCLEAR_Y_SYLLABLE_RE.sub(
+        lambda m: m.group(1) + m.group(2).translate(_IY_FOLD_MAP), text
+    )
+
+
+def canonicalize_glossary_orthography(
+    text: str, glossary_context: GlossaryContext
+) -> str:
+    """Rewrite unambiguous multi-word glossary variants differing only in nuclear i/y to canonical spelling."""
+    if not text or not glossary_context.terms:
+        return text
+    by_folded: dict[str, set[str]] = {}
+    for ctx_term in glossary_context.terms.values():
+        canonical = ctx_term.translation.strip()
+        if len(canonical.split()) < 2:
+            continue
+        key = fold_vietnamese_iy(canonical).casefold()
+        by_folded.setdefault(key, set()).add(canonical)
+    canonical_map = {
+        key: next(iter(vals)) for key, vals in by_folded.items() if len(vals) == 1
+    }
+    if not canonical_map:
+        return text
+
+    result = text
+    for _folded_key, canonical in sorted(
+        canonical_map.items(), key=lambda item: (-len(item[1]), item[1])
+    ):
+        words = canonical.split()
+        # Match each word preserving exact canonical casing, alternating only sole nuclear i<->y
+        word_patterns: list[str] = []
+        for w in words:
+            m = _NUCLEAR_IY_SYLLABLE_RE.fullmatch(w)
+            if m is not None:
+                onset, vowel = m.group(1), m.group(2)
+                alt = _IY_ALT_MAP.get(vowel, re.escape(vowel))
+                word_patterns.append(re.escape(onset) + alt)
+            else:
+                word_patterns.append(re.escape(w))
+        pat = re.compile(r"(?<!\w)" + r"\s+".join(word_patterns) + r"(?!\w)")
+
+        def _repl(match: re.Match[str], target: str = canonical) -> str:
+            return target if match.group(0) != target else match.group(0)
+
+        result = pat.sub(_repl, result)
+    return result
+
+
+def replace_residual_multiword_rejected_aliases(
+    text: str, glossary_context: GlossaryContext
+) -> tuple[str, int]:
+    """Deterministically replace word-bounded multi-word rejected aliases with canonical translation."""
+    pairs: dict[str, set[str]] = {}
+    for ctx_term in glossary_context.terms.values():
+        expected = ctx_term.translation.strip()
+        if not expected:
+            continue
+        for alias in ctx_term.rejected_aliases:
+            cleaned = alias.strip()
+            if len(cleaned.split()) < 2 or cleaned == expected:
+                continue
+            pairs.setdefault(cleaned, set()).add(expected)
+    unambiguous = [
+        (alias, next(iter(targets)))
+        for alias, targets in pairs.items()
+        if len(targets) == 1
+    ]
+    if not unambiguous:
+        return text, 0
+    total = 0
+    result = text
+    for alias, expected in sorted(
+        unambiguous, key=lambda item: (-len(item[0]), item[0])
+    ):
+        pat = re.compile(rf"(?<!\w){re.escape(alias)}(?!\w)")
+        result, n = pat.subn(expected, result)
+        total += n
+    return result, total
 
 
 def _has_valid_curly_nesting(line: str, quote_positions: list[int]) -> bool:
@@ -308,6 +481,7 @@ def verify_chunk_translation(
     *,
     is_continuation: bool = False,
     style_tone: str = "",
+    chapter_id: int | None = None,
 ) -> ChunkVerificationResult:
     """Run deterministic residue, length-ratio, quote-balance, alias, style, and adherence checks on one chunk."""
     lines = translated_text.splitlines()
@@ -343,6 +517,18 @@ def verify_chunk_translation(
     raw_len = len(raw_text.strip())
     length_ratio_ok = True
     reasons: list[str] = []
+    header_ok = True
+    if chapter_id is not None and not is_continuation:
+        first_line = lines[0] if lines else ""
+        if (
+            not re.match(rf"^# (?:Chương|Chuong) {chapter_id}(?!\d)", first_line)
+            or len(lines) < 2
+            or lines[1] != ""
+        ):
+            header_ok = False
+            reasons.append("bad_header")
+            if lines:
+                _queue_bad_line(1, f"bad_header:expected_chapter_{chapter_id}")
     if not translated_text.strip():
         length_ratio_ok = False
         reasons.append("empty_translation")
@@ -397,7 +583,8 @@ def verify_chunk_translation(
         reasons.append(f"glossary_adherence_missing:{len(adherence.missing_terms)}")
 
     ok = (
-        length_ratio_ok
+        header_ok
+        and length_ratio_ok
         and cjk_count == 0
         and not quote_unbalanced
         and rejected_alias_count == 0
@@ -406,6 +593,7 @@ def verify_chunk_translation(
     )
     return ChunkVerificationResult(
         ok=ok,
+        header_ok=header_ok,
         length_ratio_ok=length_ratio_ok,
         cjk_char_count=cjk_count,
         quote_unbalanced=quote_unbalanced,

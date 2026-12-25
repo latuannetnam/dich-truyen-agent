@@ -1096,3 +1096,28 @@ def test_glossary_stat_cache_hits_and_invalidates_without_mutating_cached_model(
     glossary_mod.clear_glossary_caches()
     glossary_mod._load_glossary(paths)
     assert parse_calls == 3
+
+
+def test_find_rejected_alias_usages_uses_unicode_word_boundaries() -> None:
+    from dich_truyen_agent.glossary import find_rejected_alias_usages
+    from dich_truyen_agent.models import GlossaryContext, GlossaryContextTerm
+
+    ctx = GlossaryContext(
+        chapter_id=10,
+        terms={
+            "安": GlossaryContextTerm(
+                translation="An",
+                category="character",
+                rejected_aliases=["an"],
+            ),
+            "李希圣": GlossaryContextTerm(
+                translation="Lý Hi Thánh",
+                category="character",
+                rejected_aliases=["Lý Hý Thánh"],
+            ),
+        },
+    )
+    # "an" inside "bình an" matches as a whole word; inside "can" or "lanh" must NOT
+    assert find_rejected_alias_usages(ctx, "Người can đảm lanh lợi.") == []
+    hits = find_rejected_alias_usages(ctx, "Ông ta nhìn an và Lý Hý Thánh.")
+    assert [h["rejected_alias"] for h in hits] == ["an", "Lý Hý Thánh"]

@@ -523,7 +523,10 @@ def find_rejected_alias_usages(
     usages = []
     for term, context_term in context.terms.items():
         for alias in context_term.rejected_aliases:
-            if alias == context_term.translation or alias not in text:
+            if not alias or alias == context_term.translation:
+                continue
+            pattern = re.compile(rf"(?<!\w){re.escape(alias)}(?!\w)")
+            if not pattern.search(text):
                 continue
             usages.append(
                 {
