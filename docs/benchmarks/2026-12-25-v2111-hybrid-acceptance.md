@@ -23,10 +23,10 @@
 | **Local Surgical Repair** | `3/3` (`100%`) | **`2/2` (`100%`)** | `19/28` (`67.9%`) | **`15/23` (`65.2%`)** | Ổn định |
 | **`chunk_escalated` (`escalated_to_agy`)** | `1/6` (`16.7%`) | **`0/6` (`0.0%`)** | `12/38` (`31.6%`) | **`11/38` (`28.9%`)** | Giảm (`13/44` `29.5%` → `11/44` `25.0%`) |
 | **`chapter_escalated` (Bước 4)** | `0/2` | **`0/2`** | `4/10` (`40%`) | **`1/10` (`10%`)** *(chỉ `Ch.1081`)* | **ĐẠT XUẤT SẮC** (`-75%`) |
-| **Token `agy` — Dịch/Escalate** | `~0` *(trừ mining)* | **`0`** (`87,091` chỉ mining) | `1,184,031` *(tổng)* | **`569,980`** *(**`-51.9%`** vs tổng cũ)* | **ĐẠT** (gồm mining lượt đầu: `913,027`, `-22.9%`) |
+| **Token `agy` — Dịch/Escalate** | `36,816` *(1/6 chunk esc, 0 mining)* | **`0`** (`87,091` chỉ mining) | `1,184,031` *(tổng)* | **`569,980`** *(**`-51.9%`** vs tổng cũ)* | **ĐẠT** (gồm mining lượt đầu: `913,027`, `-22.9%`) |
 | **Blind Judge (`hybrid` vs `agy_baseline`)** | `7.30` vs `9.00` (`gap -1.70`) | **`6.58` vs `8.79`** (`gap -2.21`) | `8.78` vs `8.55` (`gap +0.23`) | **`6.07` vs `9.00`** (`gap -2.93`) | **CẢNH BÁO CHẤT LƯỢNG** *(xem §3)* |
 
-*(Ghi chú về `agy` token ở `Ch.1075–1084`: `glossary_mining` lượt đầu `343,047` token cho `712` candidate → `71` thuật ngữ mới, `641` loại vào stop-list; `chunk_escalation` `463,159` token; `chapter_translation` riêng `Ch.1081` `106,821` token. Trên `Ch.84–85`: `glossary_mining` `87,091` token cho `115` candidate → `19` thuật ngữ mới, `96` loại.)*
+*(Ghi chú: `Ch.1075–1084` có `8` cảnh báo QA cấp chương = `7` cảnh báo adherence gộp `18` thuật ngữ thiếu + `1` cảnh báo ngoặc đơn `‘/’` ở `Ch.1079`. Về token `agy`: `glossary_mining` lượt đầu `343,047` token cho `712` candidate → `71` thuật ngữ mới, `641` loại vào stop-list; `chunk_escalation` `463,159` token; `chapter_translation` riêng `Ch.1081` `106,821` token. Trên `Ch.84–85`: `glossary_mining` `87,091` token cho `115` candidate → `19` thuật ngữ mới, `96` loại.)*
 
 ---
 
@@ -51,17 +51,19 @@
 | `1078` | 16,377 | `chapter_escalated` → **`chunked`** | 5 | 2 | 0 | 4 |
 | `1079` | 12,575 | `chunked` → `chunked` | 4 | 2 | 0 | 2 |
 | `1080` | 15,396 | `chunked` → `chunked` | 4 | 1 | 2 | 0 |
-| `1081` | 10,483 | `chapter_escalated` → `chapter_escalated` | — | — | — | — |
+| `1081` | 10,483 | `chapter_escalated` → `chapter_escalated` | *(3)* | — | *(2)* | — |
 | `1082` | 13,401 | `chunked` → `chunked` | 4 | 1 | 2 | 0 |
 | `1083` | 15,161 | `chapter_escalated` → **`chunked`** | 4 | 3 | 1 | 2 |
 | `1084` | 10,838 | `chunked` → `chunked` | 3 | 1 | 0 | 1 |
+
+*(Số `3` chunk / `2` chunk escalated trong ngoặc của `Ch.1081` là phần chạy trước khi fallback sang Bước 4, đối khớp tổng `38` chunk / `11` escalated ở §1.)*
 
 ---
 
 ## 3. Phân Tích Chẩn Đoán & Ý Nghĩa Quyết Định Cho Bước 3.0 (Fine-Tuning LoRA/DPO)
 
 ### 3.1. Tại sao điểm Blind Judge `v2.11.1` giảm mạnh dù kỹ thuật hạ tầng thắng lớn?
-- Ở `v2.11.0`, **`4/10` chương (`Ch.1077, 1078, 1081, 1083`) và `1/6` chunk `Ch.84–85` được `agy` dịch thay**, che đi chất lượng thực sự của `Gemma-4-26B-A4B Q4_K_XL` thuần local.
+- Ở `v2.11.0`, **`4/10` chương (`Ch.1077, 1078, 1081, 1083`) và `1/6` chunk `Ch.84–85` được `agy` dịch thay**, che đi chất lượng thực sự của `Gemma-4-26B-A4B Q4_K_XL` thuần local. *(Lưu ý biến nhiễu: `v2.11.0` dùng `gemini-4-hydrogen-medium` cho `agy`, còn `v2.11.1` dùng `gemini-helium-medium`; dù vậy riêng `Ch.84–85` ở `v2.11.1` là 100% local `0` token dịch `agy`.)*
 - Khi `v2.11.1` loại bỏ hoàn toàn các lỗi hạ tầng (CJK sót = `0`, ngoặc kép cong cân bằng `100%`, header & `i/y` chuẩn hóa, `chapter_escalated` giảm `4/10 → 1/10`), **nó phơi bày đúng khoảng cách chất lượng thực của model `26B` chưa fine-tune**:
   - `Ch.84–85` (100% local, `0/6` escalate): **`6.58` vs `8.79` (`gap -2.21`)** — sai tên riêng (`Thôi Trác`, `Lý Châu`, `Tề tiên sinh`), đảo chủ–tân, bỏ sót chi tiết nhỏ, trôi vai xưng hô (`muội → ngươi`, gọi bé gái là `nàng` 31 lần), rơi dấu phân cảnh `————`.
   - `Ch.1075–1084` (90% local, `1/10` `chapter_escalated`): **`6.07` vs `9.00` (`gap -2.93`)** — sai nghĩa cổ văn/điển cố, mất câu/đoạn, sai tên (`Ngụy Bấn` ×17, `Vương Tể`), **sai giới tính xưng hô** (`Chung Thiến` → `nàng`, `Khương Thượng Chân` → `bà`, `Tạ Cẩu` → `gã`), văn phong convert/lẫn từ hiện đại (`cán bộ triều đình`, `ngoài vòng pháp luật`), và **rò rỉ 1 token Hangul (`숙`) + 1 mảnh tiếng Anh (`el`)** do `logit_bias` mới chỉ chặn chữ Hán.
