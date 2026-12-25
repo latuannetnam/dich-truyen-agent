@@ -1,6 +1,27 @@
 from __future__ import annotations
 
+import atexit
+from collections.abc import Callable
+from dataclasses import dataclass, field
+import json
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import time
+from typing import Any
 from urllib.parse import urlparse
+
+import httpx
+
+from dich_truyen_agent.models import GlossaryTerm
+
+_THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
+_THINK_UNCLOSED_RE = re.compile(r"<think>.*$", re.DOTALL | re.IGNORECASE)
+_JSON_FENCE_RE = re.compile(
+    r"```(?:json)?\s*\r?\n?(.*?)\r?\n?```", re.DOTALL | re.IGNORECASE
+)
+_SHARED_CRAFT_HEADER = "## Universal Craft (shared with ag_translator)"
 
 
 class LlamaServerError(RuntimeError):
@@ -30,3 +51,571 @@ def validate_loopback_url(base_url: str) -> str:
             f"llama-server URL must target loopback (127.0.0.1, localhost, ::1), got {parsed.hostname!r}"
         )
     return cleaned
+
+
+@dataclass
+class LocalCompletionResult:
+    """Telemetry and text returned by a single llama-server completion call."""
+
+    content: str
+    wall_seconds: float
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    decode_tok_per_s: float = 0.0
+    draft_total: int = 0
+    draft_accepted: int = 0
+    raw_usage: dict[str, Any] = field(default_factory=dict)
+
+
+def _strip_thinking_blocks(text: str) -> str:
+    cleaned = _THINK_BLOCK_RE.sub("", text)
+    cleaned = _THINK_UNCLOSED_RE.sub("", cleaned)
+    return cleaned.strip()
+
+
+def _extract_json_object(raw_text: str) -> dict[str, Any] | None:
+    cleaned = _strip_thinking_blocks(raw_text)
+    for match in _JSON_FENCE_RE.finditer(cleaned):
+        candidate = match.group(1).strip()
+        if not candidate:
+            continue
+        try:
+            obj = json.loads(candidate)
+            if isinstance(obj, dict):
+                return obj
+        except json.JSONDecodeError:
+            continue
+    try:
+        obj = json.loads(cleaned)
+        if isinstance(obj, dict):
+            return obj
+    except json.JSONDecodeError:
+        pass
+    start, end = cleaned.find("{"), cleaned.rfind("}")
+    if start != -1 and end > start:
+        try:
+            obj = json.loads(cleaned[start : end + 1])
+            if isinstance(obj, dict):
+                return obj
+        except json.JSONDecodeError:
+            pass
+    return None
+
+
+def _load_shared_craft_rules() -> str:
+    """Extract universal craft & pronoun rules from translator.md as single source of truth."""
+    translator_md = (
+        Path(__file__).resolve().parents[4]
+        / ".harness"
+        / "source"
+        / "agents"
+        / "translator.md"
+    )
+    fallback = (
+        "- Giữ đúng cảm xúc, nhịp điệu câu văn và khẩu khí đối thoại tự nhiên của tiếng Việt.\n"
+        "- Không sót chữ Hán, không chú thích song ngữ, không từ nối tiếng Anh rò rỉ.\n"
+        "- Truyện cổ trang/tiên hiệp tuyệt đối không dùng đại từ hiện đại "
+        "(tôi, chúng tôi, bọn tôi, anh ấy, cô ấy, anh ta, cô ta, cậu ta, cậu ấy).\n"
+        "- Áp dụng đúng `narrator_pronoun` và `dialogue_pronouns` trong glossary; cấm dùng `rejected_aliases`."
+    )
+    if not translator_md.is_file():
+        return fallback
+    try:
+        text = translator_md.read_text(encoding="utf-8")
+    except OSError:
+        return fallback
+    rules: list[str] = []
+    for line in text.splitlines():
+        s = line.strip()
+        if any(
+            marker in s
+            for marker in (
+                "Emotional fidelity:",
+                "Prose rhythm:",
+                "Natural dialogue voice:",
+                "Show, don't report:",
+                "Treat `narrator_pronoun`",
+                "Register, emotional fidelity",
+            )
+        ):
+            rules.append(s if s.startswith("-") else f"- {s}")
+    return "\n".join(rules) if rules else fallback
+
+
+def _format_style_block(style_data: dict[str, Any]) -> str:
+    sections: list[str] = []
+    name = style_data.get("name", "general")
+    desc = style_data.get("description", "")
+    tone = style_data.get("tone", "")
+    header = f"Profile: {name}" + (f" (tone: {tone})" if tone else "")
+    sections.append(f"{header}\n{desc}".strip())
+
+    for key, title in (
+        ("guidelines", "Quy tắc dịch & đại từ"),
+        ("emotion_guidelines", "Cảm xúc"),
+        ("voice_guidelines", "Khẩu khí đối thoại"),
+        ("rhythm_guidelines", "Nhịp điệu câu văn"),
+    ):
+        items = style_data.get(key)
+        if isinstance(items, list) and items:
+            sections.append(f"{title}:\n" + "\n".join(f"- {item}" for item in items))
+    vocab = style_data.get("vocabulary")
+    if isinstance(vocab, dict) and vocab:
+        sections.append(
+            "Từ vựng cố định:\n"
+            + "\n".join(f"- {src} => {tgt}" for src, tgt in vocab.items())
+        )
+    sections.append(f"{_SHARED_CRAFT_HEADER}:\n{_load_shared_craft_rules()}")
+    return "\n\n".join(sections)
+
+
+class LlamaServerManager:
+    """Attach-or-Spawn lifecycle manager for a loopback-only llama-server process."""
+
+    def __init__(
+        self,
+        *,
+        base_url: str = "http://127.0.0.1:1235",
+        llama_bin: Path | str | None = None,
+        llama_model: Path | str | None = None,
+        llama_mtp_model: Path | str | None = None,
+        n_cpu_moe: int = 13,
+        ctx_size: int = 16384,
+        autostart: bool = True,
+        log_path: Path | None = None,
+        startup_timeout_s: float = 180.0,
+        poll_interval_s: float = 1.0,
+        transport: httpx.BaseTransport | None = None,
+        popen_factory: Callable[..., Any] | None = None,
+    ) -> None:
+        self.base_url = validate_loopback_url(base_url)
+        parsed = urlparse(self.base_url)
+        self.host = parsed.hostname or "127.0.0.1"
+        self.port = parsed.port or 1235
+        self.llama_bin = Path(llama_bin) if llama_bin else None
+        self.llama_model = Path(llama_model) if llama_model else None
+        self.llama_mtp_model = Path(llama_mtp_model) if llama_mtp_model else None
+        self.n_cpu_moe = n_cpu_moe
+        self.ctx_size = ctx_size
+        self.autostart = autostart
+        self.log_path = Path(log_path) if log_path else None
+        self.startup_timeout_s = startup_timeout_s
+        self.poll_interval_s = poll_interval_s
+        self._transport = transport
+        self._popen_factory = popen_factory or subprocess.Popen
+        self._proc: Any = None
+        self._log_file: Any = None
+        self.owned_process: bool = False
+        self._atexit_registered: bool = False
+
+    def build_command(self) -> list[str]:
+        exe = (
+            str(self.llama_bin)
+            if self.llama_bin is not None
+            else (shutil.which("llama-server") or "llama-server")
+        )
+        if self.llama_model is None:
+            raise LlamaServerUnavailableError(
+                "llama_model must be configured when autostarting llama-server"
+            )
+        cmd = [
+            exe,
+            "-m",
+            str(self.llama_model),
+            "--host",
+            self.host,
+            "--port",
+            str(self.port),
+            "-c",
+            str(self.ctx_size),
+            "-np",
+            "1",
+            "-ngl",
+            "99",
+            "-fa",
+            "on",
+            "-ctk",
+            "q8_0",
+            "-ctv",
+            "q8_0",
+            "--no-mmproj",
+            "--reasoning",
+            "off",
+            "--reasoning-budget",
+            "0",
+            "--load-mode",
+            "none",
+            "--n-cpu-moe",
+            str(self.n_cpu_moe),
+            "--alias",
+            "local-translator",
+        ]
+        if self.llama_mtp_model is not None and self.llama_mtp_model.is_file():
+            cmd.extend(["-md", str(self.llama_mtp_model), "--spec-type", "draft-mtp"])
+        return cmd
+
+    def is_healthy(self, timeout_s: float = 2.0) -> bool:
+        try:
+            with httpx.Client(
+                base_url=self.base_url,
+                trust_env=False,
+                timeout=timeout_s,
+                transport=self._transport,
+            ) as client:
+                resp = client.get("/health")
+                return resp.status_code == 200
+        except httpx.HTTPError:
+            return False
+
+    def start(self) -> None:
+        if self.is_healthy():
+            self.owned_process = False
+            return
+        if not self.autostart:
+            raise LlamaServerUnavailableError(
+                f"llama-server at {self.base_url} is unavailable and autostart is disabled"
+            )
+        if self.llama_bin is not None and not self.llama_bin.is_file():
+            raise LlamaServerUnavailableError(
+                f"llama-server binary not found: {self.llama_bin}"
+            )
+        if self.llama_model is None or not self.llama_model.is_file():
+            raise LlamaServerUnavailableError(
+                f"llama-server model not found: {self.llama_model}"
+            )
+        cmd = self.build_command()
+        if self.log_path is not None:
+            self.log_path.parent.mkdir(parents=True, exist_ok=True)
+            self._log_file = self.log_path.open("a", encoding="utf-8", errors="replace")
+            stdout_target: Any = self._log_file
+            stderr_target: Any = subprocess.STDOUT
+        else:
+            stdout_target = subprocess.DEVNULL
+            stderr_target = subprocess.DEVNULL
+
+        try:
+            self._proc = self._popen_factory(
+                cmd,
+                stdout=stdout_target,
+                stderr=stderr_target,
+                shell=False,
+            )
+        except Exception:
+            self.stop()
+            raise
+        self.owned_process = True
+        if not self._atexit_registered:
+            atexit.register(self.stop)
+            self._atexit_registered = True
+
+        deadline = time.monotonic() + self.startup_timeout_s
+        while time.monotonic() < deadline:
+            exit_code = self._proc.poll()
+            if exit_code is not None:
+                self.stop()
+                raise LlamaServerCrashError(
+                    f"llama-server exited prematurely with code {exit_code}"
+                )
+            if self.is_healthy():
+                return
+            if self.poll_interval_s > 0:
+                time.sleep(self.poll_interval_s)
+        self.stop()
+        raise LlamaServerCrashError(
+            f"llama-server failed health check within {self.startup_timeout_s:.0f}s"
+        )
+
+    def stop(self) -> None:
+        if self._proc is not None and self.owned_process:
+            try:
+                self._proc.terminate()
+                try:
+                    self._proc.wait(timeout=10.0)
+                except Exception:
+                    self._proc.kill()
+                    self._proc.wait(timeout=5.0)
+            except Exception:
+                pass
+        self._proc = None
+        self.owned_process = False
+        if self._log_file is not None:
+            try:
+                self._log_file.close()
+            except Exception:
+                pass
+            self._log_file = None
+        if self._atexit_registered:
+            try:
+                atexit.unregister(self.stop)
+            except Exception:
+                pass
+            self._atexit_registered = False
+
+    def restart(self) -> None:
+        self.stop()
+        self.start()
+
+    def __enter__(self) -> LlamaServerManager:
+        self.start()
+        return self
+
+    def __exit__(self, *args: Any) -> None:
+        self.stop()
+
+
+class LlamaServerRunner:
+    """Client wrapper for loopback llama-server chat completions."""
+
+    def __init__(
+        self,
+        *,
+        base_url: str = "http://127.0.0.1:1235",
+        model_alias: str = "local-translator",
+        timeout_seconds: float = 600.0,
+        transport: httpx.BaseTransport | None = None,
+    ) -> None:
+        self.base_url = validate_loopback_url(base_url)
+        self.model_alias = model_alias
+        self.timeout_seconds = timeout_seconds
+        self._transport = transport
+
+    def _chat_complete(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        max_tokens: int,
+        temperature: float = 0.2,
+        top_p: float = 0.9,
+    ) -> LocalCompletionResult:
+        payload = {
+            "model": self.model_alias,
+            "messages": messages,
+            "max_tokens": max_tokens,
+            "temperature": temperature,
+            "top_p": top_p,
+            "stream": False,
+        }
+        started = time.monotonic()
+        try:
+            with httpx.Client(
+                base_url=self.base_url,
+                trust_env=False,
+                timeout=self.timeout_seconds,
+                transport=self._transport,
+            ) as client:
+                resp = client.post("/v1/chat/completions", json=payload)
+        except httpx.HTTPError as exc:
+            raise LlamaServerCrashError(f"llama-server request failed: {exc}") from exc
+        wall = round(max(0.0, time.monotonic() - started), 3)
+        if resp.status_code != 200:
+            raise LlamaServerCrashError(
+                f"llama-server returned HTTP {resp.status_code}: {resp.text[:240]}"
+            )
+        try:
+            data = resp.json()
+            raw_content = str(data["choices"][0]["message"]["content"] or "")
+        except Exception as exc:
+            raise LlamaServerCrashError(
+                f"llama-server malformed JSON response: {exc}"
+            ) from exc
+        usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+        timings = data.get("timings") if isinstance(data.get("timings"), dict) else {}
+        return LocalCompletionResult(
+            content=_strip_thinking_blocks(raw_content),
+            wall_seconds=wall,
+            prompt_tokens=int(usage.get("prompt_tokens") or 0),
+            completion_tokens=int(usage.get("completion_tokens") or 0),
+            decode_tok_per_s=float(timings.get("predicted_per_second") or 0.0),
+            draft_total=int(timings.get("draft_n") or 0),
+            draft_accepted=int(timings.get("draft_n_accepted") or 0),
+            raw_usage=dict(usage),
+        )
+
+    def translate_text(
+        self,
+        *,
+        chapter_id: int,
+        style_data: dict[str, Any],
+        glossary_context_text: str,
+        prev_tail_text: str,
+        raw_text: str,
+        is_continuation: bool = False,
+        max_tokens: int = 12288,
+        temperature: float = 0.2,
+        top_p: float = 0.9,
+    ) -> LocalCompletionResult:
+        style_block = _format_style_block(style_data)
+        if is_continuation:
+            header_rule = (
+                "1. Đây là PHẦN TIẾP NỐI của chương: KHÔNG lặp lại tiêu đề chương "
+                "`# Chương ...`, tiếp nối mạch văn và xưng hô từ `prev_tail`.\n"
+            )
+        else:
+            header_rule = (
+                f"1. Dòng 1 bắt buộc là `# Chương {chapter_id}: <Tiêu đề Hán-Việt>` "
+                "đầy đủ dấu tiếng Việt; dòng 2 để trống; nội dung từ dòng 3.\n"
+            )
+        system_prompt = (
+            "Bạn là dịch giả văn học Trung-Việt chuyên nghiệp.\n\n"
+            f"{style_block}\n\n"
+            "YÊU CẦU ĐỊNH DẠNG:\n"
+            f"{header_rule}"
+            "2. CHỈ xuất văn bản dịch tiếng Việt thuần túy; KHÔNG xuất YAML, KHÔNG ghi chú, KHÔNG sót chữ Hán.\n"
+            "3. Dùng đúng mọi thuật ngữ trong bảng Glossary Context và cấm dùng `rejected_aliases`."
+        )
+        user_parts = [f"### chapter_id: {chapter_id}"]
+        if glossary_context_text.strip():
+            user_parts.append(
+                f"### Glossary Context\n```yaml\n{glossary_context_text.strip()}\n```"
+            )
+        if prev_tail_text.strip():
+            user_parts.append(
+                f"### Ngữ cảnh liền trước (prev_tail)\n{prev_tail_text.strip()}"
+            )
+        user_parts.append(f"### Nguyên tác tiếng Trung\n{raw_text.strip()}")
+        return self._chat_complete(
+            [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": "\n\n".join(user_parts)},
+            ],
+            max_tokens=max_tokens,
+            temperature=temperature,
+            top_p=top_p,
+        )
+
+    def repair_lines(
+        self,
+        *,
+        chapter_id: int,
+        bad_lines: list[dict[str, Any]],
+        glossary_context_text: str,
+        style_data: dict[str, Any],
+        max_tokens: int = 2048,
+    ) -> tuple[list[dict[str, Any]], LocalCompletionResult]:
+        allowed = {
+            int(item["line"])
+            for item in bad_lines
+            if isinstance(item.get("line"), int)
+            and not isinstance(item.get("line"), bool)
+        }
+        system_prompt = (
+            "Bạn là biên tập viên sửa lỗi bản dịch Trung-Việt. "
+            f"Profile: {style_data.get('name', 'general')} (tone: {style_data.get('tone', '')}). "
+            "CHỈ xuất DUY NHẤT JSON đúng schema: "
+            '{"patches": [{"line": <int>, "text": "<dòng đã sửa, không chứa xuống dòng>"}]}.'
+        )
+        user_lines = [
+            f"chapter_id: {chapter_id}",
+            f"Glossary:\n{glossary_context_text.strip()}"
+            if glossary_context_text.strip()
+            else "",
+            "Các dòng cần sửa:",
+        ]
+        for item in bad_lines:
+            user_lines.append(
+                f"- Dòng {item['line']} (lỗi: {item.get('reason', '')})\n"
+                f"  Trước: {item.get('before', '')}\n"
+                f"  Lỗi: {item.get('text', '')}\n"
+                f"  Sau: {item.get('after', '')}"
+            )
+        res = self._chat_complete(
+            [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": "\n".join(p for p in user_lines if p)},
+            ],
+            max_tokens=max_tokens,
+            temperature=0.1,
+            top_p=0.9,
+        )
+        payload = _extract_json_object(res.content)
+        valid_patches: list[dict[str, Any]] = []
+        raw_patches = payload.get("patches") if isinstance(payload, dict) else None
+        if isinstance(raw_patches, list):
+            for entry in raw_patches:
+                if not isinstance(entry, dict):
+                    continue
+                line_no = entry.get("line")
+                new_text = entry.get("text")
+                if (
+                    isinstance(line_no, int)
+                    and not isinstance(line_no, bool)
+                    and line_no in allowed
+                    and isinstance(new_text, str)
+                    and new_text.strip()
+                    and "\n" not in new_text
+                    and "\r" not in new_text
+                ):
+                    valid_patches.append({"line": line_no, "text": new_text.strip()})
+        return valid_patches, res
+
+    def extract_glossary_local(
+        self,
+        *,
+        chapter_id: int,
+        candidates: list[dict[str, Any]],
+        existing_glossary_text: str,
+        max_tokens: int = 2048,
+    ) -> tuple[dict[str, GlossaryTerm], list[str], LocalCompletionResult]:
+        if not candidates:
+            return {}, [], LocalCompletionResult(content="{}", wall_seconds=0.0)
+        system_prompt = (
+            "Bạn là chuyên gia trích xuất thuật ngữ tiểu thuyết Trung-Việt. "
+            "Từ danh sách candidate kèm snippet, CHỈ giữ tên riêng/thuật ngữ thực sự mới "
+            "và loại bỏ từ thường. KHÔNG sửa term cũ. CHỈ xuất JSON:\n"
+            '{"accepted": {"<CJK>": {"translation": "<VN>", "category": "character|sect|location|item|cultivation|other", '
+            '"narrator_pronoun": "<tùy chọn>", "dialogue_pronouns": "<tùy chọn>"}}, "rejected": ["<CJK>"]}'
+        )
+        user_payload = json.dumps(
+            {
+                "chapter_id": chapter_id,
+                "existing_glossary_excerpt": existing_glossary_text[:2000],
+                "candidates": candidates,
+            },
+            ensure_ascii=False,
+        )
+        res = self._chat_complete(
+            [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_payload},
+            ],
+            max_tokens=max_tokens,
+            temperature=0.1,
+            top_p=0.9,
+        )
+        payload = _extract_json_object(res.content) or {}
+        terms: dict[str, GlossaryTerm] = {}
+        accepted = payload.get("accepted")
+        if isinstance(accepted, dict):
+            for key, val in accepted.items():
+                if (
+                    not isinstance(key, str)
+                    or not key.strip()
+                    or not isinstance(val, dict)
+                ):
+                    continue
+                trans = val.get("translation")
+                if not isinstance(trans, str) or not trans.strip():
+                    continue
+                terms[key.strip()] = GlossaryTerm(
+                    translation=trans.strip(),
+                    category=str(val.get("category") or "other"),
+                    source=f"chapter_{chapter_id}_proposal",
+                    is_canonical=False,
+                    note=val.get("note") if isinstance(val.get("note"), str) else None,
+                    narrator_pronoun=(
+                        val.get("narrator_pronoun")
+                        if isinstance(val.get("narrator_pronoun"), str)
+                        else None
+                    ),
+                    dialogue_pronouns=(
+                        val.get("dialogue_pronouns")
+                        if isinstance(val.get("dialogue_pronouns"), str)
+                        else None
+                    ),
+                )
+        rejected = [
+            str(x).strip()
+            for x in (payload.get("rejected") or [])
+            if isinstance(x, str) and x.strip()
+        ]
+        return terms, rejected, res
