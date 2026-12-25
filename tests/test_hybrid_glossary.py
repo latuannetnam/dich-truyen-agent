@@ -402,3 +402,31 @@ def test_miner_rotates_session_and_handles_failed_turn_callback(
     assert len(seen_results) == 2
     assert stats["candidates_sent"] == 2
     assert stats["warnings"] == 2
+
+
+def test_extract_candidates_does_not_glue_verbs_onto_suffix_terms() -> None:
+    texts = ["陈平安走向青云宗，遇到了玄铁剑。"]
+    cands = extract_window_glossary_candidates(
+        texts,
+        existing_terms={"陈平安"},
+        rejected_terms=set(),
+    )
+    surfaces = {c.term for c in cands}
+    assert "青云宗" in surfaces
+    assert "玄铁剑" in surfaces
+    assert "安走向青云宗" not in surfaces
+    assert "遇到了玄铁剑" not in surfaces
+    assert not any("走向" in s or "遇到" in s for s in surfaces)
+
+
+def test_extract_candidates_counts_proper_suffix_term_once_per_occurrence() -> None:
+    texts = ["玄铁剑。玄铁剑。玄铁剑。"]
+    cands = extract_window_glossary_candidates(
+        texts,
+        existing_terms=set(),
+        rejected_terms=set(),
+    )
+    by_term = {c.term: c for c in cands}
+    assert "玄铁剑" in by_term
+    assert by_term["玄铁剑"].matched_suffix is True
+    assert by_term["玄铁剑"].frequency == 3

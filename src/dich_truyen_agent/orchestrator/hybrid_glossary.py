@@ -27,10 +27,55 @@ jieba.setLogLevel(logging.WARNING)
 REJECTED_CANDIDATES_FILENAME = "glossary-rejected-candidates.yaml"
 MINED_WINDOWS_FILENAME = "glossary-windows.json"
 _PROPER_POS = frozenset({"nr", "ns", "nz", "nt"})
+_DOMAIN_SUFFIXES = frozenset(
+    {
+        "宗",
+        "门",
+        "山",
+        "城",
+        "剑",
+        "诀",
+        "阁",
+        "殿",
+        "谷",
+        "峰",
+        "岛",
+        "湖",
+        "江",
+        "河",
+        "教",
+        "派",
+        "府",
+        "郡",
+        "州",
+        "国",
+        "王",
+        "祖",
+        "尊",
+        "真人",
+        "长老",
+        "丹",
+        "阵",
+        "印",
+        "塔",
+        "楼",
+        "观",
+        "巷",
+        "街",
+        "桥",
+        "镇",
+    }
+)
 _SUFFIX_RE = re.compile(
-    r"[\u4e00-\u9fff]{1,4}(?:宗|门|山|城|剑|诀|阁|殿|谷|峰|岛|湖|江|河|教|派|府|郡|州|国|王|祖|尊|真人|长老|丹|阵|印|塔|楼|观|巷|街|桥|镇)"
+    r"^[\u4e00-\u9fff]{1,4}(?:"
+    + "|".join(sorted(_DOMAIN_SUFFIXES, key=len, reverse=True))
+    + r")$"
 )
 _CJK_ONLY_RE = re.compile(r"^[\u4e00-\u9fff]{2,8}$")
+_COMPOUND_PREFIX_RE = re.compile(r"^[\u4e00-\u9fff]{1,4}$")
+_COMPOUND_EXCLUDED_FLAG_PREFIXES = frozenset(
+    {"v", "r", "p", "u", "c", "d", "w", "m", "q"}
+)
 
 
 @dataclass
@@ -112,19 +157,31 @@ def extract_window_glossary_candidates(
     excluded = existing_terms | rejected_terms
 
     for text in texts:
+        prev_word = ""
+        prev_flag = ""
         for pair in pseg.cut(text):
             word = pair.word.strip()
+            flag = pair.flag or ""
+            if _CJK_ONLY_RE.match(word):
+                is_proper = flag in _PROPER_POS
+                is_suffix = bool(_SUFFIX_RE.fullmatch(word))
+                if (is_proper or is_suffix) and word not in excluded:
+                    counts[word] += 1
+                    if is_suffix:
+                        suffix_hits.add(word)
             if (
-                pair.flag in _PROPER_POS
-                and _CJK_ONLY_RE.match(word)
-                and word not in excluded
+                word in _DOMAIN_SUFFIXES
+                and prev_word
+                and _COMPOUND_PREFIX_RE.fullmatch(prev_word)
+                and prev_flag
+                and prev_flag[0] not in _COMPOUND_EXCLUDED_FLAG_PREFIXES
             ):
-                counts[word] += 1
-        for m in _SUFFIX_RE.finditer(text):
-            word = m.group(0).strip()
-            if _CJK_ONLY_RE.match(word) and word not in excluded:
-                counts[word] += 1
-                suffix_hits.add(word)
+                compound = prev_word + word
+                if _CJK_ONLY_RE.match(compound) and compound not in excluded:
+                    counts[compound] += 1
+                    suffix_hits.add(compound)
+            prev_word = word
+            prev_flag = flag
 
     candidates: list[GlossaryCandidate] = []
     for term, freq in counts.items():
