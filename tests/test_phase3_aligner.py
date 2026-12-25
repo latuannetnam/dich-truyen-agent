@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import time
+
 from dich_truyen_agent.models import GlossaryContext, GlossaryContextTerm, GlossaryTerm
 from tools.phase3_sft.aligner import (
     AlignedChunk,
@@ -255,3 +257,50 @@ def test_filter_aligned_chunk_validates_chunk0_header() -> None:
         mu_chapter=mu,
     )
     assert filter_aligned_chunk(chunk_missing, ctx) == (False, "bad_header")
+
+
+def test_align_chunks_large_chapter_performance() -> None:
+    k = 4
+    paras_per_chunk = 100
+    q_total = k * paras_per_chunk
+    raw_chunks: list[str] = []
+    vi_paras: list[str] = []
+    for c in range(k):
+        chunk_paras: list[str] = []
+        if c == 0:
+            chunk_paras.append("第二百章 大道")
+        for i in range(paras_per_chunk):
+            idx = c * paras_per_chunk + i
+            r, v = _mk_pair(
+                f"陈平安{idx}",
+                f"Trần Bình An {idx}",
+                quoted=(i == 0 and c > 0),
+            )
+            chunk_paras.append(r)
+            vi_paras.append(v)
+        raw_chunks.append("\n\n".join(chunk_paras))
+    assert len(vi_paras) == q_total
+    vi_text = "# Chương 200: Đại Đạo\n\n" + "\n\n".join(vi_paras)
+    glossary = {
+        f"陈平安{i}": GlossaryTerm(
+            translation=f"Trần Bình An {i}", category="character", source="manual"
+        )
+        for i in range(q_total)
+    }
+    glossary["陈平安"] = GlossaryTerm(
+        translation="Trần Bình An", category="character", source="manual"
+    )
+
+    t0 = time.perf_counter()
+    aligned = align_chunks_to_vi_paragraphs(
+        chapter_id=200,
+        raw_chunks=raw_chunks,
+        vi_full_text=vi_text,
+        glossary_terms=glossary,
+    )
+    elapsed = time.perf_counter() - t0
+
+    assert len(aligned) == k
+    assert elapsed < 2.0, f"aligner took {elapsed:.3f}s (expected < 2.0s)"
+    assert aligned[0].vi_text.startswith("# Chương 200: Đại Đạo\n\n")
+    assert all(ch.is_continuation is (i > 0) for i, ch in enumerate(aligned))

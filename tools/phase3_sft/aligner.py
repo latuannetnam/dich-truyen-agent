@@ -134,50 +134,79 @@ def align_chunks_to_vi_paragraphs(
         if term and term in full_raw and entry.translation
     ]
 
+    # Precompute per-paragraph features once per chapter.
+    vi_paras_folded = [fold_vi_lookup(p) for p in vi_paras]
+    vi_is_emdash = [bool(_EMDASH_LINE_RE.match(p)) for p in vi_paras]
+    vi_is_quote = [p.lstrip().startswith(_QUOTE_OPEN_CHARS) for p in vi_paras]
+
     # DP[m][q]: best score placing first m chunks into vi_paras[0:q]
     neg_inf = -math.inf
     dp: list[list[float]] = [[neg_inf] * (q_total + 1) for _ in range(k + 1)]
     back: list[list[int]] = [[-1] * (q_total + 1) for _ in range(k + 1)]
     dp[0][0] = 0.0
+    inv_mu = 1.0 / max(mu_chapter, 1e-6)
 
     for m in range(1, k + 1):
         raw_cjk_m = chunk_cjks[m - 1]
-        q_min = m * 2
-        q_max = q_total - (k - m) * 2
+        inv_raw_cjk_m = 1.0 / raw_cjk_m
+        q_min = q_total if m == k else m * 2
+        q_max = q_total if m == k else q_total - (k - m) * 2
+        boundary_scores: list[float] | None = None
+        if m > 1:
+            raw_left = chunk_raw_paras[m - 2][-1] if chunk_raw_paras[m - 2] else ""
+            raw_right = chunk_raw_paras[m - 1][0] if chunk_raw_paras[m - 1] else ""
+            raw_emdash_l = bool(_EMDASH_LINE_RE.match(raw_left))
+            raw_emdash_r = bool(_EMDASH_LINE_RE.match(raw_right))
+            raw_q = (
+                raw_right.lstrip().startswith(_QUOTE_OPEN_CHARS) if raw_right else False
+            )
+            present_vi_terms = (
+                [v for r, v in glossary_pairs if r in (raw_left + "\n" + raw_right)]
+                if glossary_pairs
+                else []
+            )
+            n_present = len(present_vi_terms)
+            boundary_scores = [0.0] * (q_max - 1)
+            for q_start in range((m - 1) * 2, q_max - 1):
+                score = 0.0
+                if (raw_emdash_l and vi_is_emdash[q_start - 1]) or (
+                    raw_emdash_r and vi_is_emdash[q_start]
+                ):
+                    score += 4.0
+                if raw_right and vi_paras[q_start] and raw_q == vi_is_quote[q_start]:
+                    score += 1.0
+                if n_present:
+                    vi_folded = (
+                        vi_paras_folded[q_start - 1] + "\n" + vi_paras_folded[q_start]
+                    )
+                    matched = sum(1 for v in present_vi_terms if v in vi_folded)
+                    score += 3.0 * (matched / n_present)
+                boundary_scores[q_start] = score
+
+        b_scores_local = boundary_scores
+        prev_dp = dp[m - 1]
+        cur_dp = dp[m]
+        cur_back = back[m]
         for q_end in range(q_min, q_max + 1):
             p_start_min = 0 if m == 1 else (m - 1) * 2
             p_start_max = 0 if m == 1 else q_end - 2
+            vi_end_len = prefix_vi_len[q_end]
             best_score = neg_inf
             best_prev = -1
             for q_start in range(p_start_min, p_start_max + 1):
-                prev_score = dp[m - 1][q_start]
+                prev_score = prev_dp[q_start]
                 if prev_score == neg_inf:
                     continue
-                vi_len_m = prefix_vi_len[q_end] - prefix_vi_len[q_start]
-                ratio_m = vi_len_m / raw_cjk_m
-                rel_dev = (ratio_m - mu_chapter) / max(mu_chapter, 1e-6)
+                ratio_m = (vi_end_len - prefix_vi_len[q_start]) * inv_raw_cjk_m
+                rel_dev = (ratio_m - mu_chapter) * inv_mu
                 fit_score = -ratio_penalty_weight * (rel_dev * rel_dev)
-                b_score = 0.0
-                if m > 1:
-                    raw_left = (
-                        chunk_raw_paras[m - 2][-1] if chunk_raw_paras[m - 2] else ""
-                    )
-                    raw_right = (
-                        chunk_raw_paras[m - 1][0] if chunk_raw_paras[m - 1] else ""
-                    )
-                    vi_left = vi_paras[q_start - 1]
-                    vi_right = vi_paras[q_start]
-                    b_score = _boundary_score(
-                        raw_left, raw_right, vi_left, vi_right, glossary_pairs
-                    )
+                b_score = 0.0 if b_scores_local is None else b_scores_local[q_start]
                 cand = prev_score + fit_score + b_score
                 if cand > best_score:
                     best_score = cand
                     best_prev = q_start
-            if m == k and q_end != q_total:
-                continue
-            dp[m][q_end] = best_score
-            back[m][q_end] = best_prev
+            cur_dp[q_end] = best_score
+            cur_back[q_end] = best_prev
 
     if dp[k][q_total] == neg_inf:
         return []
