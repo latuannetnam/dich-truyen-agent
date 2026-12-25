@@ -871,3 +871,47 @@ def test_runner_degrades_gracefully_and_clamps_max_tokens_and_oversized_glossary
     assert "### Glossary Context" not in seen_bodies[0]["messages"][0]["content"]
     assert "### Glossary Context" in seen_bodies[0]["messages"][1]["content"]
     assert 2048 <= seen_bodies[0]["max_tokens"] < 12288
+
+
+def test_manager_lora_flag_and_missing_file_error(tmp_path: Path) -> None:
+    exe = tmp_path / "llama-server.exe"
+    model = tmp_path / "model.gguf"
+    lora = tmp_path / "adapter.lora.gguf"
+    exe.write_bytes(b"bin")
+    model.write_bytes(b"mod")
+    lora.write_bytes(b"lora")
+
+    mgr = LlamaServerManager(
+        base_url="http://127.0.0.1:1235",
+        llama_bin=exe,
+        llama_model=model,
+        llama_lora=lora,
+        n_cpu_moe=None,
+        ram_gib_detector=lambda: 64.0,
+    )
+    cmd = mgr.build_command()
+    idx = cmd.index("--lora")
+    assert cmd[idx + 1] == str(lora)
+
+    mgr_missing = LlamaServerManager(
+        base_url="http://127.0.0.1:1235",
+        llama_bin=exe,
+        llama_model=model,
+        llama_lora=tmp_path / "missing.lora.gguf",
+        autostart=True,
+        transport=httpx.MockTransport(lambda req: httpx.Response(503)),
+    )
+    with pytest.raises(LlamaServerUnavailableError, match="LoRA adapter not found"):
+        mgr_missing.start()
+
+
+def test_estimate_prompt_tokens_distinguishes_east_asian_vs_vietnamese() -> None:
+    from dich_truyen_agent.orchestrator.runners.llama_server import (
+        _estimate_prompt_tokens,
+    )
+
+    cjk_text = "剑" * 3000
+    vi_text = "Trần Bình An bước đi " * 150  # 3,150 chars Latin/Vietnamese
+    assert _estimate_prompt_tokens(cjk_text) > _estimate_prompt_tokens(vi_text)
+    assert _estimate_prompt_tokens(vi_text) < 1500
+    assert _estimate_prompt_tokens(cjk_text) >= 2800

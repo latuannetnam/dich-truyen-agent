@@ -76,6 +76,7 @@ class OrchestratorConfig(BaseModel):
     llama_bin: str | None = None
     llama_model: str | None = None
     llama_mtp_model: str | None = None
+    llama_lora: str | None = None
     llama_n_cpu_moe: int | None = Field(default=None, ge=0)
     llama_autostart: bool = True
     hybrid_chunk_threshold_cjk: int = Field(default=6500, gt=0)
@@ -286,6 +287,7 @@ class OrchestratorConfig(BaseModel):
         explicit_llama_bin: str | None = None,
         explicit_llama_model: str | None = None,
         explicit_llama_mtp_model: str | None = None,
+        explicit_llama_lora: str | None = None,
         explicit_llama_n_cpu_moe: int | None = None,
         explicit_llama_autostart: bool | None = None,
         explicit_chunk_threshold: int | None = None,
@@ -316,6 +318,18 @@ class OrchestratorConfig(BaseModel):
             env_val = _read_env_value(key, env_file)
             return env_val if env_val is not None else default
 
+        def _pick_optional_path(explicit: str | None, key: str) -> str | None:
+            raw = (
+                explicit.strip()
+                if explicit is not None and explicit.strip()
+                else _read_env_value(key, env_file)
+            )
+            if raw is None:
+                return None
+            if raw.lower() in {"none", "off", "false", "0"}:
+                return None
+            return raw
+
         return {
             "engine": (
                 explicit_engine.strip().lower()
@@ -329,8 +343,11 @@ class OrchestratorConfig(BaseModel):
             ),
             "llama_bin": _pick_str(explicit_llama_bin, "DICH_TRUYEN_LLAMA_BIN"),
             "llama_model": _pick_str(explicit_llama_model, "DICH_TRUYEN_LLAMA_MODEL"),
-            "llama_mtp_model": _pick_str(
+            "llama_mtp_model": _pick_optional_path(
                 explicit_llama_mtp_model, "DICH_TRUYEN_LLAMA_MTP_MODEL"
+            ),
+            "llama_lora": _pick_optional_path(
+                explicit_llama_lora, "DICH_TRUYEN_LLAMA_LORA"
             ),
             "llama_n_cpu_moe": (
                 explicit_llama_n_cpu_moe
@@ -416,6 +433,7 @@ class RunPolicy(BaseModel):
     llama_bin: str | None = None
     llama_model: str | None = None
     llama_mtp_model: str | None = None
+    llama_lora: str | None = None
     llama_n_cpu_moe: int | None = None
     llama_autostart: bool = True
     hybrid_chunk_threshold_cjk: int = 6500
@@ -454,6 +472,7 @@ class RunPolicy(BaseModel):
             llama_bin=config.llama_bin,
             llama_model=config.llama_model,
             llama_mtp_model=config.llama_mtp_model,
+            llama_lora=config.llama_lora,
             llama_n_cpu_moe=config.llama_n_cpu_moe,
             llama_autostart=config.llama_autostart,
             hybrid_chunk_threshold_cjk=config.hybrid_chunk_threshold_cjk,

@@ -258,6 +258,7 @@ def build_parser() -> argparse.ArgumentParser:
     orch.add_argument("--llama-bin", type=str, default=None)
     orch.add_argument("--llama-model", type=str, default=None)
     orch.add_argument("--llama-mtp-model", type=str, default=None)
+    orch.add_argument("--llama-lora", type=str, default=None)
     orch.add_argument("--llama-n-cpu-moe", type=int, default=None)
     orch.add_argument(
         "--llama-no-autostart",
@@ -799,7 +800,15 @@ def run_orchestrate(args: argparse.Namespace) -> Any:
     if getattr(args, "llama_model", None) is not None:
         hybrid_overrides["llama_model"] = args.llama_model
     if getattr(args, "llama_mtp_model", None) is not None:
-        hybrid_overrides["llama_mtp_model"] = args.llama_mtp_model
+        raw_mtp = str(args.llama_mtp_model).strip()
+        hybrid_overrides["llama_mtp_model"] = (
+            None if raw_mtp.lower() in {"none", "off", "false", "0"} else raw_mtp
+        )
+    if getattr(args, "llama_lora", None) is not None:
+        raw_lora = str(args.llama_lora).strip()
+        hybrid_overrides["llama_lora"] = (
+            None if raw_lora.lower() in {"none", "off", "false", "0"} else raw_lora
+        )
     if getattr(args, "llama_n_cpu_moe", None) is not None:
         hybrid_overrides["llama_n_cpu_moe"] = args.llama_n_cpu_moe
     if getattr(args, "llama_no_autostart", False):
@@ -1178,6 +1187,7 @@ def run_orchestrate(args: argparse.Namespace) -> Any:
                 explicit_llama_bin=getattr(args, "llama_bin", None),
                 explicit_llama_model=getattr(args, "llama_model", None),
                 explicit_llama_mtp_model=getattr(args, "llama_mtp_model", None),
+                explicit_llama_lora=getattr(args, "llama_lora", None),
                 explicit_llama_n_cpu_moe=getattr(args, "llama_n_cpu_moe", None),
                 explicit_llama_autostart=(
                     False if getattr(args, "llama_no_autostart", False) else None

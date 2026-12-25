@@ -19,7 +19,10 @@ from urllib.parse import urlparse
 import httpx
 
 from dich_truyen_agent.models import GlossaryTerm
-from dich_truyen_agent.orchestrator.runners.gguf_vocab import load_cjk_logit_bias
+from dich_truyen_agent.orchestrator.runners.gguf_vocab import (
+    EAST_ASIAN_SCRIPT_RE,
+    load_cjk_logit_bias,
+)
 
 _THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
 _THINK_UNCLOSED_RE = re.compile(r"<think>.*$", re.DOTALL | re.IGNORECASE)
@@ -118,6 +121,13 @@ class LocalCompletionResult:
     draft_accepted: int = 0
     cached_tokens: int = 0
     raw_usage: dict[str, Any] = field(default_factory=dict)
+
+
+def _estimate_prompt_tokens(text: str) -> int:
+    """Estimate prompt token count distinguishing East-Asian glyphs (~0.90) from Latin/Vietnamese (~0.34)."""
+    east_asian = len(EAST_ASIAN_SCRIPT_RE.findall(text))
+    other = max(0, len(text) - east_asian)
+    return math.ceil(east_asian * 0.90 + other * 0.34) + 128
 
 
 def _extract_cached_tokens(
@@ -256,6 +266,7 @@ class LlamaServerManager:
         llama_bin: Path | str | None = None,
         llama_model: Path | str | None = None,
         llama_mtp_model: Path | str | None = None,
+        llama_lora: Path | str | None = None,
         n_cpu_moe: int | None = None,
         moe_cache_cpu_share: float = DEFAULT_MOE_CACHE_CPU_SHARE,
         ram_gib_detector: Callable[[], float | None] = detect_total_ram_gib,
@@ -274,6 +285,7 @@ class LlamaServerManager:
         self.llama_bin = Path(llama_bin) if llama_bin else None
         self.llama_model = Path(llama_model) if llama_model else None
         self.llama_mtp_model = Path(llama_mtp_model) if llama_mtp_model else None
+        self.llama_lora = Path(llama_lora) if llama_lora else None
         self.n_cpu_moe = n_cpu_moe
         self.moe_cache_cpu_share = moe_cache_cpu_share
         self._ram_gib_detector = ram_gib_detector
@@ -348,6 +360,8 @@ class LlamaServerManager:
         cmd.extend(["--alias", "local-translator"])
         if self.llama_mtp_model is not None and self.llama_mtp_model.is_file():
             cmd.extend(["-md", str(self.llama_mtp_model), "--spec-type", "draft-mtp"])
+        if self.llama_lora is not None:
+            cmd.extend(["--lora", str(self.llama_lora)])
         return cmd
 
     def is_healthy(self, timeout_s: float = 2.0) -> bool:
@@ -385,6 +399,10 @@ class LlamaServerManager:
         if self.llama_model is None or not self.llama_model.is_file():
             raise LlamaServerUnavailableError(
                 f"llama-server model not found: {self.llama_model}"
+            )
+        if self.llama_lora is not None and not self.llama_lora.is_file():
+            raise LlamaServerUnavailableError(
+                f"llama-server LoRA adapter not found: {self.llama_lora}"
             )
         cmd = self.build_command()
         if self.log_path is not None:
@@ -643,13 +661,12 @@ class LlamaServerRunner:
                 "YÊU CẦU ĐỊNH DẠNG:\n"
                 "1. CHỈ xuất văn bản dịch tiếng Việt thuần túy; KHÔNG xuất YAML, KHÔNG ghi chú, KHÔNG sót chữ Hán.\n"
                 "2. Dùng đúng mọi thuật ngữ trong bảng Glossary Context và cấm dùng `rejected_aliases`.\n"
-                "3. Tuân thủ đúng chỉ thị tiêu đề của từng đoạn ở phần người dùng."
+                "3. Tuân thủ đúng chỉ thị tiêu đề của từng đoạn ở phần người dùng.\n"
+                "4. Dịch ĐẦY ĐỦ từng đoạn, không tóm tắt hay bỏ sót câu; giữ nguyên các dòng phân cảnh (ví dụ `————`)."
             ),
         ]
         if use_static_glossary:
-            system_parts.append(
-                f"### Glossary Context\n```yaml\n{static_glossary_candidate}\n```"
-            )
+            system_parts.append(f"### Glossary Context\n{static_glossary_candidate}")
         system_prompt = "\n\n".join(system_parts)
 
         if is_continuation:
@@ -667,9 +684,7 @@ class LlamaServerRunner:
             f"### Yêu cầu đoạn\n{header_rule}",
         ]
         if not use_static_glossary and glossary_context_text.strip():
-            user_parts.append(
-                f"### Glossary Context\n```yaml\n{glossary_context_text.strip()}\n```"
-            )
+            user_parts.append(f"### Glossary Context\n{glossary_context_text.strip()}")
         if prev_tail_text.strip():
             user_parts.append(
                 f"### Ngữ cảnh liền trước (prev_tail)\n{prev_tail_text.strip()}"
@@ -677,9 +692,7 @@ class LlamaServerRunner:
         user_parts.append(f"### Nguyên tác tiếng Trung\n{raw_text.strip()}")
         user_content = "\n\n".join(user_parts)
 
-        est_prompt_tokens = (
-            math.ceil((len(system_prompt) + len(user_content)) / 2.2) + 128
-        )
+        est_prompt_tokens = _estimate_prompt_tokens(system_prompt + "\n" + user_content)
         safe_max_tokens = max(
             2048, min(max_tokens, self.ctx_size - est_prompt_tokens - 512)
         )

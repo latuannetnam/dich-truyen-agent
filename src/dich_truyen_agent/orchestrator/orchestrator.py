@@ -792,6 +792,7 @@ class BookOrchestrator:
                 "llama_bin",
                 "llama_model",
                 "llama_mtp_model",
+                "llama_lora",
                 "llama_n_cpu_moe",
                 "llama_autostart",
                 "hybrid_chunk_threshold_cjk",
@@ -828,6 +829,7 @@ class BookOrchestrator:
                     "llama_bin",
                     "llama_model",
                     "llama_mtp_model",
+                    "llama_lora",
                     "llama_url",
                     "llama_n_cpu_moe",
                 ):
@@ -858,6 +860,14 @@ class BookOrchestrator:
                             config_kwargs["llama_n_cpu_moe"] = env_hybrid[
                                 "llama_n_cpu_moe"
                             ]
+                    elif k in ("llama_mtp_model", "llama_lora"):
+                        explicit = bool(hybrid_overrides and k in hybrid_overrides)
+                        if (
+                            not explicit
+                            and not config_kwargs.get(k)
+                            and env_hybrid.get(k)
+                        ):
+                            config_kwargs[k] = env_hybrid[k]
                     elif not config_kwargs.get(k) and env_hybrid.get(k):
                         config_kwargs[k] = env_hybrid[k]
 

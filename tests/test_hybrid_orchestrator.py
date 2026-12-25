@@ -338,7 +338,7 @@ def test_chunk_escalation_uses_lazy_warm_hydrogen_session(tmp_path: Path) -> Non
                 decode_tok_per_s=58.0,
             )
         return LocalCompletionResult(
-            content="Trần Bình An bước đi. " * 300,
+            content="Trần Bình An bước đi. " * 400,
             wall_seconds=2.0,
             completion_tokens=1000,
             decode_tok_per_s=58.0,
@@ -1890,7 +1890,7 @@ def test_crash_breaker_pauses_at_3_across_chunks_and_resets_on_local_promote(
             raise LlamaServerCrashError(f"crash #{calls['n']}")
         prefix = "# Chương 1: Dài\n\n" if not kw["is_continuation"] else ""
         return LocalCompletionResult(
-            content=prefix + "Trần Bình An bước đi. " * 250,
+            content=prefix + "Trần Bình An bước đi. " * 400,
             wall_seconds=1.0,
         )
 
@@ -2607,3 +2607,86 @@ def test_hybrid_post_escalation_cjk_residue_falls_back_and_passes_llama_model(
     )
     out_text = (ws / "translations" / "0004-ch4.txt").read_text(encoding="utf-8")
     assert "走" not in out_text
+
+
+def test_format_local_glossary_compact_omits_notes_and_highlights_pronouns() -> None:
+    from dich_truyen_agent.models import GlossaryContext, GlossaryContextTerm
+    from dich_truyen_agent.orchestrator.hybrid import _format_local_glossary_compact
+
+    ctx = GlossaryContext(
+        chapter_id=1081,
+        terms={
+            "钟倩": GlossaryContextTerm(
+                translation="Chung Thiến",
+                category="character",
+                narrator_pronoun="hắn",
+                dialogue_pronouns="ta / ngươi",
+                rejected_aliases=["Chung Thiên"],
+                note="Một ghi chú rất dài không cần gửi cho mô hình local." * 10,
+            ),
+            "骊珠洞天": GlossaryContextTerm(
+                translation="Ly Châu Động Thiên",
+                category="location",
+                note="Ghi chú dài.",
+            ),
+        },
+    )
+    compact = _format_local_glossary_compact(ctx)
+    assert "```yaml" not in compact
+    assert "ghi chú rất dài" not in compact
+    assert (
+        "- 钟倩 => Chung Thiến (character; ngôi kể: hắn; thoại: ta / ngươi; cấm: Chung Thiên)"
+        in compact
+    )
+    assert "- 骊珠洞天 => Ly Châu Động Thiên (location)" in compact
+
+
+def test_cli_llama_lora_and_mtp_none_forwarding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dich_truyen_agent import cli
+    from dich_truyen_agent.orchestrator.models import RunOutcome
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    captured: dict[str, Any] = {}
+
+    class _FakeOrch:
+        def resume(
+            self,
+            workspace: Path,
+            decision: Any = None,
+            *,
+            engine_override: str | None = None,
+            hybrid_overrides: dict[str, Any] | None = None,
+        ) -> RunOutcome:
+            captured["engine_override"] = engine_override
+            captured["hybrid_overrides"] = dict(hybrid_overrides or {})
+            return RunOutcome(
+                status="completed",
+                run_id="r1",
+                selected_span=("translate", "qa"),
+                current_phase="qa",
+                exit_code=0,
+            )
+
+    monkeypatch.setattr(cli, "BookOrchestrator", lambda: _FakeOrch())
+    args = cli.build_parser().parse_args(
+        [
+            "orchestrate",
+            "--workspace",
+            str(ws),
+            "--resume",
+            "--engine",
+            "hybrid",
+            "--llama-mtp-model",
+            "none",
+            "--llama-lora",
+            "/tmp/tien_hiep.lora.gguf",
+        ]
+    )
+    out = cli.run_orchestrate(args)
+    assert out.exit_code == 0
+    assert captured["engine_override"] == "hybrid"
+    assert captured["hybrid_overrides"]["llama_mtp_model"] is None
+    assert captured["hybrid_overrides"]["llama_lora"] == "/tmp/tien_hiep.lora.gguf"

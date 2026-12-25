@@ -41,6 +41,7 @@ from dich_truyen_agent.orchestrator.hybrid_quality import (
     clear_adherence_warning,
     normalize_chunk_quotes,
     normalize_hybrid_chunk0_header,
+    normalize_scene_dividers,
     record_adherence_warning,
     replace_residual_multiword_rejected_aliases,
     split_chapter_into_semantic_chunks,
@@ -146,6 +147,23 @@ def _format_glossary_yaml(ctx: Any) -> str:
     return yaml.safe_dump(payload, allow_unicode=True, sort_keys=False)
 
 
+def _format_local_glossary_compact(ctx: Any) -> str:
+    terms = getattr(ctx, "terms", None)
+    if not terms:
+        return ""
+    lines: list[str] = []
+    for term, entry in terms.items():
+        meta: list[str] = [str(entry.category)]
+        if entry.narrator_pronoun:
+            meta.append(f"ngôi kể: {entry.narrator_pronoun}")
+        if entry.dialogue_pronouns:
+            meta.append(f"thoại: {entry.dialogue_pronouns}")
+        if entry.rejected_aliases:
+            meta.append("cấm: " + ", ".join(entry.rejected_aliases))
+        lines.append(f"- {term} => {entry.translation} ({'; '.join(meta)})")
+    return "\n".join(lines)
+
+
 def _apply_line_patches(text: str, patches: list[dict[str, Any]]) -> str:
     lines = text.splitlines()
     for p in patches:
@@ -206,6 +224,7 @@ class HybridTranslationPipeline:
             llama_bin=config.llama_bin,
             llama_model=config.llama_model,
             llama_mtp_model=config.llama_mtp_model,
+            llama_lora=config.llama_lora,
             n_cpu_moe=config.llama_n_cpu_moe,
             autostart=config.llama_autostart,
             log_path=self.run_dir / "harness" / "llama_server.log",
@@ -443,13 +462,21 @@ class HybridTranslationPipeline:
         self.tracer.record_invocation(inv)
 
     def _postprocess_chunk_text(
-        self, text: str, *, chapter_id: int, is_continuation: bool, ctx: Any
+        self,
+        text: str,
+        *,
+        chapter_id: int,
+        is_continuation: bool,
+        ctx: Any,
+        raw_text: str = "",
     ) -> str:
         cleaned = (
             strip_duplicate_continuation_header(text)
             if is_continuation
             else normalize_hybrid_chunk0_header(text, chapter_id)
         )
+        if raw_text:
+            cleaned = normalize_scene_dividers(raw_text, cleaned)
         cleaned = normalize_cjk_punctuation(cleaned)
         cleaned = normalize_chunk_quotes(cleaned)
         cleaned = canonicalize_glossary_orthography(cleaned, ctx)
@@ -1028,7 +1055,7 @@ class HybridTranslationPipeline:
                 chapter_ctx = build_chapter_glossary_context(
                     self.workspace_root, cid, raw_text
                 )
-                chapter_ctx_yaml = _format_glossary_yaml(chapter_ctx)
+                chapter_ctx_compact = _format_local_glossary_compact(chapter_ctx)
                 translated_chunks: list[str] = []
                 ch_adherence_warnings: list[dict[str, str]] = []
                 ch_escalated_chunks = 0
@@ -1041,15 +1068,15 @@ class HybridTranslationPipeline:
                     ctx = build_chapter_glossary_context(
                         self.workspace_root, cid, chunk_raw
                     )
-                    ctx_yaml = _format_glossary_yaml(ctx)
+                    ctx_compact = _format_local_glossary_compact(ctx)
                     is_cont = idx > 0
                     res, stop = self._call_local_with_crash_breaker(
-                        lambda c=chunk_raw, cy=ctx_yaml, scy=chapter_ctx_yaml, pt=prev_chunk_tail, ic=is_cont: (
+                        lambda c=chunk_raw, cc=ctx_compact, scc=chapter_ctx_compact, pt=prev_chunk_tail, ic=is_cont: (
                             self.llama_runner.translate_text(
                                 chapter_id=cid,
                                 style_data=style_data,
-                                glossary_context_text=cy,
-                                system_glossary_context_text=scy,
+                                glossary_context_text=cc,
+                                system_glossary_context_text=scc,
                                 prev_tail_text=pt,
                                 raw_text=c,
                                 is_continuation=ic,
@@ -1070,6 +1097,7 @@ class HybridTranslationPipeline:
                         chapter_id=cid,
                         is_continuation=is_cont,
                         ctx=ctx,
+                        raw_text=chunk_raw,
                     )
                     ver = verify_chunk_translation(
                         chunk_raw,
@@ -1094,11 +1122,11 @@ class HybridTranslationPipeline:
                         repaired_attempted = True
                         self.hs["local_surgical_repairs"]["attempted"] += 1
                         (patches, rep_res), stop = self._call_local_with_crash_breaker(
-                            lambda bl=ver.bad_lines, cy=ctx_yaml, mt=ver.missing_terms, tl=text.splitlines(), rt=chunk_raw: (
+                            lambda bl=ver.bad_lines, cc=ctx_compact, mt=ver.missing_terms, tl=text.splitlines(), rt=chunk_raw: (
                                 self.llama_runner.repair_lines(
                                     chapter_id=cid,
                                     bad_lines=bl,
-                                    glossary_context_text=cy,
+                                    glossary_context_text=cc,
                                     style_data=style_data,
                                     missing_terms=mt or None,
                                     translated_lines=tl,
@@ -1120,6 +1148,7 @@ class HybridTranslationPipeline:
                             chapter_id=cid,
                             is_continuation=is_cont,
                             ctx=ctx,
+                            raw_text=chunk_raw,
                         )
                         ver = verify_chunk_translation(
                             chunk_raw,
@@ -1146,6 +1175,7 @@ class HybridTranslationPipeline:
                     ):
                         chunk_missing_terms = ver.missing_terms
                     else:
+                        ctx_yaml = _format_glossary_yaml(ctx)
                         esc_text, q_stop = self._escalate_chunk_to_agy(
                             chapter_id=cid,
                             chunk_idx=idx,
@@ -1167,6 +1197,7 @@ class HybridTranslationPipeline:
                             chapter_id=cid,
                             is_continuation=is_cont,
                             ctx=ctx,
+                            raw_text=chunk_raw,
                         )
                         esc_ver = verify_chunk_translation(
                             chunk_raw,
@@ -1184,11 +1215,11 @@ class HybridTranslationPipeline:
                             self.hs["local_surgical_repairs"]["attempted"] += 1
                             (esc_patches, esc_rep_res), stop = (
                                 self._call_local_with_crash_breaker(
-                                    lambda bl=esc_ver.bad_lines, cy=ctx_yaml, mt=esc_ver.missing_terms, tl=text.splitlines(), rt=chunk_raw: (
+                                    lambda bl=esc_ver.bad_lines, cc=ctx_compact, mt=esc_ver.missing_terms, tl=text.splitlines(), rt=chunk_raw: (
                                         self.llama_runner.repair_lines(
                                             chapter_id=cid,
                                             bad_lines=bl,
-                                            glossary_context_text=cy,
+                                            glossary_context_text=cc,
                                             style_data=style_data,
                                             missing_terms=mt or None,
                                             translated_lines=tl,
@@ -1213,6 +1244,7 @@ class HybridTranslationPipeline:
                                 chapter_id=cid,
                                 is_continuation=is_cont,
                                 ctx=ctx,
+                                raw_text=chunk_raw,
                             )
                             esc_ver = verify_chunk_translation(
                                 chunk_raw,

@@ -363,3 +363,26 @@ def test_validate_loopback_url() -> None:
     ):
         with pytest.raises(ValueError):
             validate_loopback_url(bad)
+
+
+def test_resolve_hybrid_settings_lora_and_mtp_none(tmp_path: Path) -> None:
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "DICH_TRUYEN_LLAMA_MTP_MODEL=/env/mtp.gguf\n"
+        "DICH_TRUYEN_LLAMA_LORA=/env/adapter.gguf\n",
+        encoding="utf-8",
+    )
+    default_resolved = OrchestratorConfig.resolve_hybrid_settings(env_file=env_file)
+    assert default_resolved["llama_mtp_model"] == "/env/mtp.gguf"
+    assert default_resolved["llama_lora"] == "/env/adapter.gguf"
+
+    disabled = OrchestratorConfig.resolve_hybrid_settings(
+        explicit_llama_mtp_model="none",
+        explicit_llama_lora="off",
+        env_file=env_file,
+    )
+    assert disabled["llama_mtp_model"] is None
+    assert disabled["llama_lora"] is None
+
+    legacy = RunPolicy.model_validate({"engine": "hybrid"})
+    assert legacy.llama_lora is None
