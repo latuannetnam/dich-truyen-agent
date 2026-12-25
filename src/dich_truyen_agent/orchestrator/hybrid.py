@@ -37,6 +37,7 @@ from dich_truyen_agent.orchestrator.hybrid_glossary import (
 from dich_truyen_agent.orchestrator.hybrid_quality import (
     ChunkVerificationResult,
     clear_adherence_warning,
+    normalize_chunk_quotes,
     record_adherence_warning,
     split_chapter_into_semantic_chunks,
     strip_duplicate_continuation_header,
@@ -145,15 +146,19 @@ def _apply_line_patches(text: str, patches: list[dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
-def _is_adherence_acceptable(ver: ChunkVerificationResult) -> bool:
-    """Accept <=2 missing glossary terms and residual modern pronouns after repair, never rejected aliases."""
-    return (
+def _is_adherence_acceptable(
+    ver: ChunkVerificationResult, *, after_repair: bool = False
+) -> bool:
+    """Accept <=2 missing glossary terms (and residual unbalanced quotes only after repair), never rejected aliases."""
+    core_ok = (
         ver.length_ratio_ok
         and ver.cjk_char_count == 0
-        and not ver.quote_unbalanced
         and ver.rejected_alias_count == 0
         and len(ver.missing_terms) <= 2
     )
+    if after_repair:
+        return core_ok
+    return core_ok and not ver.quote_unbalanced
 
 
 def _is_pause_stop(stop: dict[str, Any] | None) -> bool:
@@ -1021,6 +1026,7 @@ class HybridTranslationPipeline:
                     if is_cont:
                         text = strip_duplicate_continuation_header(text)
                     text = normalize_cjk_punctuation(text)
+                    text = normalize_chunk_quotes(text)
                     ver = verify_chunk_translation(
                         chunk_raw,
                         text,
@@ -1034,11 +1040,13 @@ class HybridTranslationPipeline:
                         len(ver.bad_lines) == 0
                         and 0 < len(ver.missing_terms) <= MAX_SURGICAL_BAD_LINES
                     )
+                    repaired_attempted = False
                     if (
                         not ver.ok
                         and ver.length_ratio_ok
                         and (has_bad_lines or only_missing_terms)
                     ):
+                        repaired_attempted = True
                         self.hs["local_surgical_repairs"]["attempted"] += 1
                         (patches, rep_res), stop = self._call_local_with_crash_breaker(
                             lambda bl=ver.bad_lines, cy=ctx_yaml, mt=ver.missing_terms, tl=text.splitlines(), rt=chunk_raw: (
@@ -1063,6 +1071,7 @@ class HybridTranslationPipeline:
                         if patches:
                             text = _apply_line_patches(text, patches)
                         text = normalize_cjk_punctuation(text)
+                        text = normalize_chunk_quotes(text)
                         ver = verify_chunk_translation(
                             chunk_raw,
                             text,
@@ -1070,13 +1079,20 @@ class HybridTranslationPipeline:
                             is_continuation=is_cont,
                             style_tone=style_tone,
                         )
-                        if ver.ok or _is_adherence_acceptable(ver):
+                        if ver.ok or _is_adherence_acceptable(ver, after_repair=True):
                             self.hs["local_surgical_repairs"]["succeeded"] += 1
                             self.hs["local_chunks"]["repaired"] += 1
                             ch_repaired_chunks += 1
 
-                    # Accept <=2 missing terms and residual modern pronouns after repair; escalate otherwise
-                    if _is_adherence_acceptable(ver):
+                    skip_repair_quote_only = (
+                        not repaired_attempted
+                        and len(ver.bad_lines) > MAX_SURGICAL_BAD_LINES
+                        and _is_adherence_acceptable(ver, after_repair=True)
+                    )
+                    # Accept <=2 missing terms, residual modern pronouns, and residual unbalanced quotes after repair; escalate otherwise
+                    if _is_adherence_acceptable(
+                        ver, after_repair=repaired_attempted or skip_repair_quote_only
+                    ):
                         if ver.missing_terms:
                             ch_adherence_warnings.extend(ver.missing_terms)
                     else:
@@ -1102,6 +1118,7 @@ class HybridTranslationPipeline:
                             else esc_text
                         )
                         text = normalize_cjk_punctuation(text)
+                        text = normalize_chunk_quotes(text)
                         ch_escalated_chunks += 1
                         self.hs["local_chunks"]["escalated_to_agy"] += 1
 

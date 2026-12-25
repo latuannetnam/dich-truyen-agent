@@ -2211,3 +2211,65 @@ def test_hybrid_glossary_mode_local_end_to_end_in_run_translation_loop(
         inv.get("backend") == "llama_server" and inv.get("subphase") == "local_glossary"
         for inv in tracer.summary.invocations
     )
+
+
+def test_residual_unbalanced_multiline_quote_repairs_first_then_promotes_without_escalation(
+    tmp_path: Path,
+) -> None:
+    ws = _setup_workspace(tmp_path, {1: "陈平安" + "走" * 250})
+    cfg = OrchestratorConfig(
+        workspace_root=ws,
+        engine="hybrid",
+        seed_chapters=0,
+        hybrid_glossary_mode="off",
+        stop_after="translate",
+    )
+    esc_called = {"n": 0}
+    repair_calls: list[dict[str, Any]] = []
+
+    class _FakeEscSession:
+        def send_turn(self, prompt: str, timeout_seconds: float = 600.0) -> Any:
+            esc_called["n"] += 1
+            return _make_turn_result()
+
+        def close(self) -> None:
+            pass
+
+    class _FakeAgy:
+        def open_translation_session(self, **kw: Any) -> _FakeEscSession:
+            return _FakeEscSession()
+
+    def rep_fn(**kw: Any) -> tuple[list[dict[str, Any]], LocalCompletionResult]:
+        repair_calls.append(kw)
+        # Return no patch so quote remains unbalanced after Step 2 repair
+        return [], LocalCompletionResult(content="{}", wall_seconds=0.1)
+
+    # Line 3 has an unbalanced opening quote; even-count mixed/inverted quotes on line 4 normalize cleanly
+    local = _FakeLocalRunner(
+        translate_fn=lambda **kw: LocalCompletionResult(
+            content=(
+                "# Chương 1: Mở\n\n"
+                "Trần Bình An nói: “Ta có chuyện này\n"
+                'hắn lại đáp: "Được.” rồi quay đi: ”Tốt“.\n' + "Hắn bước đi. " * 40
+            ),
+            wall_seconds=1.0,
+            completion_tokens=160,
+            decode_tok_per_s=60.0,
+        ),
+        repair_fn=rep_fn,
+    )
+    pipe, tracer, _ = _make_pipeline(
+        ws, cfg, _FakeManager(), local, agy_runner=_FakeAgy()
+    )
+    out = pipe.run_translation_loop()
+    assert out["status"] == "completed"
+    assert len(repair_calls) == 1
+    assert repair_calls[0]["bad_lines"][0]["line"] == 3
+    assert "unbalanced_quotes" in repair_calls[0]["bad_lines"][0]["reason"]
+    assert esc_called["n"] == 0
+    assert tracer.summary.hybrid_summary["local_surgical_repairs"]["attempted"] == 1
+    assert tracer.summary.hybrid_summary["local_surgical_repairs"]["succeeded"] == 1
+    assert tracer.summary.hybrid_summary["local_chunks"]["escalated_to_agy"] == 0
+    promoted = (ws / "translations" / "0001-ch1.txt").read_text(encoding="utf-8")
+    assert "“Được.”" in promoted
+    assert "“Tốt”" in promoted

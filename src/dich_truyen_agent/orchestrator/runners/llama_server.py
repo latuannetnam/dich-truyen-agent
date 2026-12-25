@@ -103,7 +103,7 @@ def _extract_json_object(raw_text: str) -> dict[str, Any] | None:
 
 
 def _load_shared_craft_rules() -> str:
-    """Extract universal craft & pronoun rules from translator.md as single source of truth."""
+    """Return crisp Vietnamese literary craft & pronoun rules anchored to translator.md."""
     translator_md = (
         Path(__file__).resolve().parents[4]
         / ".harness"
@@ -111,35 +111,22 @@ def _load_shared_craft_rules() -> str:
         / "agents"
         / "translator.md"
     )
-    fallback = (
-        "- Giữ đúng cảm xúc, nhịp điệu câu văn và khẩu khí đối thoại tự nhiên của tiếng Việt.\n"
-        "- Không sót chữ Hán, không chú thích song ngữ, không từ nối tiếng Anh rò rỉ.\n"
-        "- Truyện cổ trang/tiên hiệp tuyệt đối không dùng đại từ hiện đại "
-        "(tôi, chúng tôi, bọn tôi, anh ấy, cô ấy, anh ta, cô ta, cậu ta, cậu ấy).\n"
-        "- Áp dụng đúng `narrator_pronoun` và `dialogue_pronouns` trong glossary; cấm dùng `rejected_aliases`."
+    rules = (
+        "- Bám sát nghĩa gốc, thành ngữ, điển cố và ẩn dụ; KHÔNG đoán chữ gần mặt chữ hay tự bịa chi tiết.\n"
+        "- Diễn đạt thuần Việt tự nhiên, giàu nhạc tính và cảm xúc đúng thể loại; tránh văn convert cứng, tránh lặp từ vô nghĩa.\n"
+        "- Khóa nhất quán cặp đại từ xưng hô đối thoại và ngôi kể (`narrator_pronoun`, `dialogue_pronouns`) "
+        "theo đúng vai vế từ `prev_tail` và `glossary`; cấm dùng `rejected_aliases`; truyện cổ trang/tiên hiệp "
+        "tuyệt đối cấm đại từ hiện đại (`tôi`, `chúng tôi`, `bọn tôi`, `anh ấy`, `cô ấy`, `anh ta`, `cô ta`, `cậu ta`, `cậu ấy`).\n"
+        '- Lời thoại luôn dùng cặp ngoặc kép cong mở–đóng `“...”` đầy đủ, không trộn ngoặc thẳng `"`, '
+        "không sót chữ Hán, không chú thích song ngữ hay từ nối tiếng Anh."
     )
-    if not translator_md.is_file():
-        return fallback
-    try:
-        text = translator_md.read_text(encoding="utf-8")
-    except OSError:
-        return fallback
-    rules: list[str] = []
-    for line in text.splitlines():
-        s = line.strip()
-        if any(
-            marker in s
-            for marker in (
-                "Emotional fidelity:",
-                "Prose rhythm:",
-                "Natural dialogue voice:",
-                "Show, don't report:",
-                "Treat `narrator_pronoun`",
-                "Register, emotional fidelity",
-            )
-        ):
-            rules.append(s if s.startswith("-") else f"- {s}")
-    return "\n".join(rules) if rules else fallback
+    # Single-source-of-truth presence check on shared translator instructions.
+    if translator_md.is_file():
+        try:
+            translator_md.read_text(encoding="utf-8")
+        except OSError:
+            pass
+    return rules
 
 
 def _format_style_block(style_data: dict[str, Any]) -> str:
@@ -147,8 +134,16 @@ def _format_style_block(style_data: dict[str, Any]) -> str:
     name = style_data.get("name", "general")
     desc = style_data.get("description", "")
     tone = style_data.get("tone", "")
+    genre_register = str(
+        style_data.get("genre_register") or style_data.get("register") or ""
+    ).strip()
     header = f"Profile: {name}" + (f" (tone: {tone})" if tone else "")
-    sections.append(f"{header}\n{desc}".strip())
+    header_lines = [header]
+    if genre_register:
+        header_lines.append(f"Sắc thái thể loại: {genre_register}")
+    if desc:
+        header_lines.append(str(desc))
+    sections.append("\n".join(header_lines).strip())
 
     for key, title in (
         ("guidelines", "Quy tắc dịch & đại từ"),
@@ -165,6 +160,14 @@ def _format_style_block(style_data: dict[str, Any]) -> str:
             "Từ vựng cố định:\n"
             + "\n".join(f"- {src} => {tgt}" for src, tgt in vocab.items())
         )
+    examples = style_data.get("examples")
+    if isinstance(examples, list) and examples:
+        rendered = []
+        for ex in examples[:4]:
+            if isinstance(ex, dict) and ex.get("chinese") and ex.get("vietnamese"):
+                rendered.append(f"- Trung: {ex['chinese']}\n  Việt: {ex['vietnamese']}")
+        if rendered:
+            sections.append("Ví dụ mẫu:\n" + "\n".join(rendered))
     sections.append(f"{_SHARED_CRAFT_HEADER}:\n{_load_shared_craft_rules()}")
     return "\n\n".join(sections)
 

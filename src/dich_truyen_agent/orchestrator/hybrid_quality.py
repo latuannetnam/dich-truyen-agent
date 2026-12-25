@@ -21,7 +21,62 @@ jieba.setLogLevel(logging.WARNING)
 
 _DUP_HEADER_RE = re.compile(r"^\s*#\s*(?:Chương|Chuong)\b[^\n]*\r?\n+", re.IGNORECASE)
 _QUOTE_PAIRS = (("“", "”"), ("「", "」"), ("『", "』"))
+_DOUBLE_QUOTE_CHARS = frozenset(('"', "“", "”"))
+_MAX_QUOTE_BAD_LINES = 6
 _PROPER_NOUN_POS = frozenset({"nr", "ns", "nz", "nt"})
+_CLASSIFIER_TOKENS = frozenset(
+    {
+        "huyện",
+        "trấn",
+        "thành",
+        "thôn",
+        "làng",
+        "xóm",
+        "ngõ",
+        "hẻm",
+        "phố",
+        "quận",
+        "châu",
+        "phủ",
+        "quốc",
+        "nước",
+        "sông",
+        "hồ",
+        "núi",
+        "sơn",
+        "đảo",
+        "đỉnh",
+        "phong",
+        "cốc",
+        "điện",
+        "các",
+        "gác",
+        "lâu",
+        "lầu",
+        "tháp",
+        "đài",
+        "quán",
+        "miếu",
+        "đền",
+        "tông",
+        "môn",
+        "phái",
+        "giáo",
+        "bang",
+        "hội",
+        "cảnh",
+        "kiếm",
+        "đao",
+        "trượng",
+        "ấn",
+        "phù",
+        "trận",
+        "quyết",
+        "pháp",
+        "họ",
+        "thị",
+    }
+)
 ADHERENCE_WARNINGS_REL = Path("reports") / "glossary-adherence-warnings.yaml"
 
 
@@ -140,6 +195,48 @@ def strip_duplicate_continuation_header(text: str) -> str:
     return _DUP_HEADER_RE.sub("", text, count=1)
 
 
+def normalize_chunk_quotes(text: str) -> str:
+    """Fix mixed or inverted even-count double quotes per line to alternating curly quotes."""
+    lines = text.splitlines(keepends=True)
+    if not lines:
+        return text
+    out: list[str] = []
+    for idx, line in enumerate(lines):
+        if idx == 0 and line.lstrip().startswith("# "):
+            out.append(line)
+            continue
+        total = sum(1 for ch in line if ch in _DOUBLE_QUOTE_CHARS)
+        if total < 2 or total % 2 != 0:
+            out.append(line)
+            continue
+        is_open = True
+        chars: list[str] = []
+        for ch in line:
+            if ch in _DOUBLE_QUOTE_CHARS:
+                chars.append("“" if is_open else "”")
+                is_open = not is_open
+            else:
+                chars.append(ch)
+        out.append("".join(chars))
+    return "".join(out)
+
+
+def _is_term_satisfied(expected: str, vi_folded: str) -> bool:
+    """Match expected translation directly, or via >=2-word stem when a >=3-word term has an edge classifier."""
+    folded = expected.casefold().strip()
+    if not folded:
+        return True
+    if folded in vi_folded:
+        return True
+    words = folded.split()
+    if len(words) >= 3:
+        if words[0] in _CLASSIFIER_TOKENS and " ".join(words[1:]) in vi_folded:
+            return True
+        if words[-1] in _CLASSIFIER_TOKENS and " ".join(words[:-1]) in vi_folded:
+            return True
+    return False
+
+
 def check_glossary_adherence(
     raw_text: str,
     translated_text: str,
@@ -161,7 +258,7 @@ def check_glossary_adherence(
             continue
         active_terms.add(src_term)
         expected = ctx_term.translation
-        if expected and expected.casefold() in vi_folded:
+        if expected and _is_term_satisfied(expected, vi_folded):
             masked_raw = masked_raw.replace(src_term, "□" * len(src_term))
 
     proper_2char: set[str] | None = None
@@ -170,7 +267,7 @@ def check_glossary_adherence(
         if src_term not in active_terms:
             continue
         expected = ctx_term.translation
-        if not expected or expected.casefold() in vi_folded:
+        if _is_term_satisfied(expected, vi_folded):
             continue
         if len(src_term) == 2 and not ctx_term.is_canonical:
             if proper_2char is None:
@@ -240,9 +337,22 @@ def verify_chunk_translation(
             length_ratio_ok = False
             reasons.append(f"length_ratio:{ratio:.2f}")
 
-    quote_unbalanced = translated_text.count("“") != translated_text.count("”")
-    if quote_unbalanced:
+    curly_unbalanced = translated_text.count("“") != translated_text.count("”")
+    straight_unbalanced = translated_text.count('"') % 2 != 0
+    quote_unbalanced = curly_unbalanced or straight_unbalanced
+    if curly_unbalanced:
         reasons.append("unbalanced_curly_quotes")
+    if straight_unbalanced:
+        reasons.append("unbalanced_straight_quotes")
+    if quote_unbalanced:
+        quote_lines_queued = 0
+        for line_no, line in enumerate(lines, start=1):
+            total_quotes = sum(1 for ch in line if ch in _DOUBLE_QUOTE_CHARS)
+            if total_quotes % 2 != 0 or line.count("“") != line.count("”"):
+                _queue_bad_line(line_no, "unbalanced_quotes")
+                quote_lines_queued += 1
+                if quote_lines_queued >= _MAX_QUOTE_BAD_LINES:
+                    break
     if cjk_count > 0:
         reasons.append(f"cjk_residue:{cjk_count}")
 

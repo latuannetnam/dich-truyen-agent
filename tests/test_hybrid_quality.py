@@ -15,9 +15,11 @@ from dich_truyen_agent.models import (
     StageStatus,
 )
 from dich_truyen_agent.orchestrator.hybrid_quality import (
+    _is_term_satisfied,
     check_glossary_adherence,
     clear_adherence_warning,
     load_adherence_warnings,
+    normalize_chunk_quotes,
     record_adherence_warning,
     split_chapter_into_semantic_chunks,
     strip_duplicate_continuation_header,
@@ -407,3 +409,97 @@ def test_glossary_adherence_skips_2char_noncanonical_common_words_and_shadowed_s
     assert "辛苦" not in missing_terms
     assert "美酒" not in missing_terms
     assert "电掣" not in missing_terms
+
+
+def test_normalize_chunk_quotes_fixes_mixed_and_inverted_even_lines() -> None:
+    text = (
+        '# Chương 10: "Thử Nghiệm"\r\n'
+        "\r\n"
+        'Hắn nói: "Đi thôi.” rồi cười: “Đúng vậy." \n'
+        "Nàng đáp: ”Hừ“ và ”Được“.\n"
+        "Câu lẻ một ngoặc: “Chưa đóng.\n"
+        'Câu ba ngoặc: “Một” và "Hai.\n'
+    )
+    out = normalize_chunk_quotes(text)
+    assert out == (
+        '# Chương 10: "Thử Nghiệm"\r\n'
+        "\r\n"
+        "Hắn nói: “Đi thôi.” rồi cười: “Đúng vậy.” \n"
+        "Nàng đáp: “Hừ” và “Được”.\n"
+        "Câu lẻ một ngoặc: “Chưa đóng.\n"
+        'Câu ba ngoặc: “Một” và "Hai.\n'
+    )
+    assert normalize_chunk_quotes("") == ""
+
+
+def test_verify_chunk_translation_flags_odd_ascii_quotes_and_caps_quote_bad_lines() -> (
+    None
+):
+    ctx = GlossaryContext(chapter_id=1075, terms={})
+    raw = "甲" * 250
+    lines = ['Hắn nói: "Mở đầu mà không đóng.'] + [
+        f"Dòng lẻ {i}: “Thiếu ngoặc." for i in range(1, 10)
+    ]
+    filler = "Hắn bước nhanh qua con ngõ dài vắng lặng. " * 15
+    vi = "\n".join(lines) + "\n" + filler
+    ver = verify_chunk_translation(raw, vi, ctx, is_continuation=True)
+    assert ver.ok is False
+    assert ver.quote_unbalanced is True
+    assert "unbalanced_straight_quotes" in ver.reasons
+    assert "unbalanced_curly_quotes" in ver.reasons
+    assert len(ver.bad_lines) == 6
+    assert [b["line"] for b in ver.bad_lines] == [1, 2, 3, 4, 5, 6]
+    assert all(b["reason"] == "unbalanced_quotes" for b in ver.bad_lines)
+
+
+def test_is_term_satisfied_matches_3word_classifier_stems_only() -> None:
+    assert _is_term_satisfied("huyện Hòe Hoàng", "hắn tới thành hòe hoàng.") is True
+    assert _is_term_satisfied("Động Phủ cảnh", "đột phá cảnh giới động phủ.") is True
+    assert _is_term_satisfied("Lưu Ly Các", "bước vào gác lưu ly.") is True
+    assert _is_term_satisfied("Phong Lạc Trấn", "về tới trấn phong lạc.") is True
+    assert _is_term_satisfied("Dạ Du Kiếm", "rút thanh kiếm dạ du.") is True
+    assert _is_term_satisfied("", "bất kỳ câu nào") is True
+
+    # 2-word terms must NOT be stripped
+    assert _is_term_satisfied("Kiếm Khí", "một luồng khí.") is False
+    assert _is_term_satisfied("Trần Quốc", "họ trần rời đi.") is False
+
+    # 3-word terms with non-classifier edge words must NOT be stripped
+    assert _is_term_satisfied("Trần Bình An", "bình an vô sự.") is False
+
+    # Check masking + missing check integration in check_glossary_adherence
+    ctx = GlossaryContext(
+        chapter_id=1075,
+        terms={
+            "槐黄县": GlossaryContextTerm(
+                translation="huyện Hòe Hoàng", category="location", is_canonical=True
+            ),
+            "洞府境": GlossaryContextTerm(
+                translation="Động Phủ cảnh", category="cultivation", is_canonical=True
+            ),
+            "琉璃阁": GlossaryContextTerm(
+                translation="Lưu Ly Các", category="location", is_canonical=True
+            ),
+            "槐黄": GlossaryContextTerm(
+                translation="Hòe Hoàng Thành", category="location", is_canonical=True
+            ),
+            "剑气": GlossaryContextTerm(
+                translation="Kiếm Khí", category="cultivation", is_canonical=True
+            ),
+        },
+    )
+    res_ok = check_glossary_adherence(
+        "他在槐黄县突破洞府境，走进琉璃阁。",
+        "Hắn ở thành Hòe Hoàng đột phá cảnh giới Động Phủ, bước vào gác Lưu Ly.",
+        ctx,
+    )
+    assert res_ok.ok is True
+    assert res_ok.missing_terms == []
+
+    res_miss = check_glossary_adherence(
+        "他催动剑气。",
+        "Hắn thúc động một luồng khí.",
+        ctx,
+    )
+    assert res_miss.ok is False
+    assert [m["term"] for m in res_miss.missing_terms] == ["剑气"]

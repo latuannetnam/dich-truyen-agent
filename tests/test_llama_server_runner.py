@@ -579,3 +579,74 @@ def test_manager_restart_and_stop_kills_on_terminate_timeout(tmp_path: Path) -> 
     mgr.stop()
     assert procs[1].terminated is True
     assert procs[1].killed is True
+
+
+def test_translate_prompt_includes_register_four_examples_and_vietnamese_craft() -> (
+    None
+):
+    seen_system: list[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        seen_system.append(body["messages"][0]["content"])
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": "# Chương 1: Thử\n\nOk."}}]},
+        )
+
+    runner = LlamaServerRunner(
+        base_url="http://127.0.0.1:1235",
+        transport=httpx.MockTransport(handler),
+    )
+    examples = [
+        {"chinese": f"例句{i}", "vietnamese": f"Ví dụ Việt {i}"} for i in range(1, 6)
+    ]
+    runner.translate_text(
+        chapter_id=1,
+        style_data={
+            "name": "tien_hiep",
+            "tone": "archaic",
+            "register": "cổ trang, trang trọng, huyền ảo",
+            "description": "Phong cách tiên hiệp.",
+            "examples": examples,
+        },
+        glossary_context_text="",
+        prev_tail_text="",
+        raw_text="测试",
+    )
+    runner.translate_text(
+        chapter_id=2,
+        style_data={
+            "name": "do_thi",
+            "tone": "modern",
+            "genre_register": "hiện đại, thành thị",
+            "examples": examples[:2],
+        },
+        glossary_context_text="",
+        prev_tail_text="",
+        raw_text="测试",
+    )
+
+    p1 = seen_system[0]
+    assert "Sắc thái thể loại: cổ trang, trang trọng, huyền ảo" in p1
+    assert "Ví dụ mẫu:" in p1
+    for i in range(1, 5):
+        assert f"- Trung: 例句{i}\n  Việt: Ví dụ Việt {i}" in p1
+    assert "例句5" not in p1
+    assert "Bám sát nghĩa gốc, thành ngữ, điển cố và ẩn dụ" in p1
+    assert "Diễn đạt thuần Việt tự nhiên, giàu nhạc tính" in p1
+    assert "Khóa nhất quán cặp đại từ xưng hô đối thoại" in p1
+    assert "Lời thoại luôn dùng cặp ngoặc kép cong mở–đóng" in p1
+    for english_marker in (
+        "Emotional fidelity:",
+        "Prose rhythm:",
+        "Natural dialogue voice:",
+        "Show, don't report:",
+        "Treat `narrator_pronoun`",
+        "Register, emotional fidelity",
+    ):
+        assert english_marker not in p1
+
+    assert "Sắc thái thể loại: hiện đại, thành thị" in seen_system[1]
+    assert "Ví dụ Việt 2" in seen_system[1]
+    assert "Ví dụ Việt 3" not in seen_system[1]
