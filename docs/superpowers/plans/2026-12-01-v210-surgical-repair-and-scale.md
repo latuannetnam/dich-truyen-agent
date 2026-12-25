@@ -12,7 +12,7 @@
 
 ## Global Constraints
 
-- Always set `$env:PYTHONUTF8 = '1'` and `$env:UV_CACHE_DIR = 'D:\latuan\Programming\dich-truyen-agent\.uv-cache'`; run tests with `uv run python -m pytest` (never bare `uv run pytest`).
+- Always set `$env:PYTHONUTF8 = '1'` and `$env:UV_CACHE_DIR = "$PWD\.uv-cache"`; run tests with `uv run python -m pytest` (never bare `uv run pytest`).
 - **Forward-Only Storage Rule:** Never modify, compact, or delete `books/kiem-lai` or any existing directory under `books/*` during tests or Task 7 benchmarking (clone slices into `.tmp-bench/` outside `books/` and clean up afterwards).
 - Keep the translator subagent tool allowlist strictly at `[view_file, write_to_file]` across all 5 harnesses (verify via `uv run python tools/sync_harness_adapters.py --check`).
 - Enforce `"useG1Credits": false` and never invoke external LLM APIs; never read or log raw/translated chapter prose into Main Agent prompts or `run_summary.json`.
@@ -65,7 +65,7 @@ Add tests pinning:
 
 Run:
 ```powershell
-$env:PYTHONUTF8='1'; $env:UV_CACHE_DIR='D:\latuan\Programming\dich-truyen-agent\.uv-cache'
+$env:PYTHONUTF8='1'; $env:UV_CACHE_DIR="$PWD\.uv-cache"
 uv run python -m pytest tests/test_glossary.py -k "keeps_all_active or side_effect_free or reconcile_staged_proposals or stat_cache" -v
 ```
 Expected: FAIL (`clear_glossary_caches` / `reconcile_staged_proposals_yaml` undefined, `max_opening_terms` truncating to `160`, `glossary-conflicts.yaml` mutated).
@@ -82,7 +82,7 @@ Expected: FAIL (`clear_glossary_caches` / `reconcile_staged_proposals_yaml` unde
 
 Run:
 ```powershell
-$env:PYTHONUTF8='1'; $env:UV_CACHE_DIR='D:\latuan\Programming\dich-truyen-agent\.uv-cache'
+$env:PYTHONUTF8='1'; $env:UV_CACHE_DIR="$PWD\.uv-cache"
 uv run python -m pytest tests/test_glossary.py -v
 ```
 Expected: ALL tests in `tests/test_glossary.py` PASS.
@@ -125,7 +125,7 @@ git commit -m "feat(glossary): uncap active chapter terms, add stat cache, and m
 
 Run:
 ```powershell
-$env:PYTHONUTF8='1'; $env:UV_CACHE_DIR='D:\latuan\Programming\dich-truyen-agent\.uv-cache'
+$env:PYTHONUTF8='1'; $env:UV_CACHE_DIR="$PWD\.uv-cache"
 uv run python -m pytest tests/test_translation.py tests/test_workspace.py -k "normalize_staged_chapter_header or reports_cjk_bad_lines or prioritizes_length_ratio or skip_glossary_context" -v
 ```
 Expected: FAIL (`normalize_staged_chapter_header` not found, missing `error_kind` / `bad_lines` / `include_glossary_context`).
@@ -142,7 +142,7 @@ Expected: FAIL (`normalize_staged_chapter_header` not found, missing `error_kind
 
 Run:
 ```powershell
-$env:PYTHONUTF8='1'; $env:UV_CACHE_DIR='D:\latuan\Programming\dich-truyen-agent\.uv-cache'
+$env:PYTHONUTF8='1'; $env:UV_CACHE_DIR="$PWD\.uv-cache"
 uv run python -m pytest tests/test_translation.py tests/test_workspace.py -v
 ```
 Expected: ALL tests PASS.
@@ -183,7 +183,7 @@ git commit -m "feat(workspace): add safe header normalization, diagnostic verify
 
 Run:
 ```powershell
-$env:PYTHONUTF8='1'; $env:UV_CACHE_DIR='D:\latuan\Programming\dich-truyen-agent\.uv-cache'
+$env:PYTHONUTF8='1'; $env:UV_CACHE_DIR="$PWD\.uv-cache"
 uv run python -m pytest tests/test_session_budget.py tests/test_orchestrator_agy_stream.py -k "widens_for_long or preserves_response_up_to_16384" -v
 ```
 Expected: FAIL (`effective_target_budget` missing, response truncated to `2000`).
@@ -197,7 +197,7 @@ Expected: FAIL (`effective_target_budget` missing, response truncated to `2000`)
 
 Run:
 ```powershell
-$env:PYTHONUTF8='1'; $env:UV_CACHE_DIR='D:\latuan\Programming\dich-truyen-agent\.uv-cache'
+$env:PYTHONUTF8='1'; $env:UV_CACHE_DIR="$PWD\.uv-cache"
 uv run python -m pytest tests/test_session_budget.py tests/test_orchestrator_agy_stream.py tests/test_orchestrator_agy_runner.py -v
 ```
 Expected: ALL tests PASS.
@@ -236,7 +236,7 @@ git commit -m "perf(session_budget): widen long-chapter ceiling to 150k and rais
 
 Run:
 ```powershell
-$env:PYTHONUTF8='1'; $env:UV_CACHE_DIR='D:\latuan\Programming\dich-truyen-agent\.uv-cache'
+$env:PYTHONUTF8='1'; $env:UV_CACHE_DIR="$PWD\.uv-cache"
 uv run python -m pytest tests/test_orchestrator_models.py tests/test_orchestrator_tracer.py -k "retry_summary or failure_bucket or bounded_failure_reason" -v
 ```
 Expected: FAIL (`retry_summary`, `classify_failure_bucket`, `format_bounded_failure_reason` missing).
@@ -250,7 +250,7 @@ Expected: FAIL (`retry_summary`, `classify_failure_bucket`, `format_bounded_fail
 
 Run:
 ```powershell
-$env:PYTHONUTF8='1'; $env:UV_CACHE_DIR='D:\latuan\Programming\dich-truyen-agent\.uv-cache'
+$env:PYTHONUTF8='1'; $env:UV_CACHE_DIR="$PWD\.uv-cache"
 uv run python -m pytest tests/test_orchestrator_models.py tests/test_orchestrator_tracer.py -v
 ```
 Expected: ALL tests PASS.
@@ -292,7 +292,7 @@ Add tests pinning:
 
 Run:
 ```powershell
-$env:PYTHONUTF8='1'; $env:UV_CACHE_DIR='D:\latuan\Programming\dich-truyen-agent\.uv-cache'
+$env:PYTHONUTF8='1'; $env:UV_CACHE_DIR="$PWD\.uv-cache"
 uv run python -m pytest tests/test_orchestrator_translation_graph.py -k "surgical_repair or reconciles_yaml_only or out_of_scope_surgical or length_ratio_fails or scandir_guard" -v
 ```
 Expected: FAIL (`_parse_and_apply_surgical_line_patch` / `_snapshot_dir_stats` / surgical flow absent).
@@ -309,7 +309,7 @@ Expected: FAIL (`_parse_and_apply_surgical_line_patch` / `_snapshot_dir_stats` /
 
 Run:
 ```powershell
-$env:PYTHONUTF8='1'; $env:UV_CACHE_DIR='D:\latuan\Programming\dich-truyen-agent\.uv-cache'
+$env:PYTHONUTF8='1'; $env:UV_CACHE_DIR="$PWD\.uv-cache"
 uv run python -m pytest tests/test_orchestrator_translation_graph.py tests/test_orchestrator_promotion.py tests/test_orchestrator_staging.py -v
 ```
 Expected: ALL tests PASS.
@@ -340,7 +340,7 @@ git commit -m "feat(orchestrator): add in-session JSON line-patch surgical repai
 
 Run:
 ```powershell
-$env:PYTHONUTF8='1'; $env:UV_CACHE_DIR='D:\latuan\Programming\dich-truyen-agent\.uv-cache'
+$env:PYTHONUTF8='1'; $env:UV_CACHE_DIR="$PWD\.uv-cache"
 uv run python -m pytest tests/test_orchestrator_models.py tests/test_styles.py tests/test_harness_generator_check.py -v
 ```
 Expected: FAIL on version `2.9.0 != 2.10.0` and new guardrail/contract assertions.
@@ -357,7 +357,7 @@ Expected: FAIL on version `2.9.0 != 2.10.0` and new guardrail/contract assertion
 
 Run:
 ```powershell
-$env:PYTHONUTF8='1'; $env:UV_CACHE_DIR='D:\latuan\Programming\dich-truyen-agent\.uv-cache'
+$env:PYTHONUTF8='1'; $env:UV_CACHE_DIR="$PWD\.uv-cache"
 uv lock --check --offline && uv run ruff format src tests main.py tools/sync_harness_adapters.py .agents/hooks/check_external_llm.py .claude/hooks/check_external_llm.py && uv run ruff check src tests main.py tools/sync_harness_adapters.py .agents/hooks/check_external_llm.py .claude/hooks/check_external_llm.py && uv run python tools/sync_harness_adapters.py --check && uv run python -m pytest -q
 ```
 Expected: exit code `0`, all unit/contract tests pass (`765+ passed, 1 skipped`).
@@ -394,7 +394,7 @@ git commit -m "chore(release): bump v2.10.0, tighten tien_hiep style, add ADR-00
 
 Run:
 ```powershell
-$env:PYTHONUTF8='1'; $env:UV_CACHE_DIR='D:\latuan\Programming\dich-truyen-agent\.uv-cache'
+$env:PYTHONUTF8='1'; $env:UV_CACHE_DIR="$PWD\.uv-cache"
 uv run python -m pytest tests/test_clone_book_benchmark.py -v
 ```
 Expected: FAIL (unexpected keyword argument `start_chapter`).
@@ -408,7 +408,7 @@ Expected: FAIL (unexpected keyword argument `start_chapter`).
 
 1. Clone into `.tmp-bench/kiem-lai-v210-1075-1084` (outside `books/` — NEVER modifying `books/kiem-lai`!):
    ```powershell
-   $env:PYTHONUTF8='1'; $env:UV_CACHE_DIR='D:\latuan\Programming\dich-truyen-agent\.uv-cache'
+   $env:PYTHONUTF8='1'; $env:UV_CACHE_DIR="$PWD\.uv-cache"
    uv run python tools/clone_book_benchmark.py --source books/kiem-lai --target .tmp-bench/kiem-lai-v210-1075-1084 --slug kiem-lai-v210-bench --keep-glossary --glossary-snapshot books/kiem-lai/checkpoints/glossary-snapshots/chapter-1050.yaml --start-chapter 1075 --end-chapter 1084
    ```
 2. Execute orchestrator (`translate -> qa`) cleanly:
@@ -422,7 +422,7 @@ Expected: FAIL (unexpected keyword argument `start_chapter`).
 
 Run:
 ```powershell
-$env:PYTHONUTF8='1'; $env:UV_CACHE_DIR='D:\latuan\Programming\dich-truyen-agent\.uv-cache'
+$env:PYTHONUTF8='1'; $env:UV_CACHE_DIR="$PWD\.uv-cache"
 uv run ruff check src tests main.py tools/*.py && uv run ruff format --check src tests main.py tools/*.py && uv run python tools/sync_harness_adapters.py --check && uv run python -m pytest -q
 ```
 Commit:

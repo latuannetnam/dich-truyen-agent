@@ -231,3 +231,14 @@ books/*
 # Local benchmark ephemeral workspaces
 .tmp/
 
+# Local agent scratch, private notes & credentials
+.superpowers/
+.tmp-bench/
+.private/
+docs/private/
+*service-account*.json
+*credentials*.json
+*.pem
+*.key
+*.pfx
+

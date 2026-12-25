@@ -86,7 +86,7 @@ def test_activity_tracer_sanitizes_secrets_in_invocations(tmp_path: Path) -> Non
         {
             "phase": "translate",
             "chapter_id": 1,
-            "auth_header": "Bearer sk-proj-1234567890abcdefghijklmn",
+            "auth_header": "Bearer sk-proj-1234567890abcdefghijklmn",  # privacy-scan: ignore
             "prompt_summary": "Translate chapter 1 without raw text",
         }
     )
@@ -187,7 +187,7 @@ def test_format_bounded_failure_reason() -> None:
     # Collapses newlines, scrubs secrets, strips trailing ...snippet... prose excerpt
     raw = (
         "Chinese ideograph '仙' detected at line 42\n"
-        "with Bearer sk-proj-1234567890abcdefghijklmn: "
+        "with Bearer sk-proj-1234567890abcdefghijklmn: "  # privacy-scan: ignore
         "...Một đoạn văn bản chữ Hán 仙 dài dòng..."
     )
     formatted = format_bounded_failure_reason(raw)

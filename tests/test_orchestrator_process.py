@@ -205,7 +205,7 @@ def test_on_event_scrubs_secrets_and_captures_lifecycle(tmp_path: Path) -> None:
 
     script = (
         "import sys\n"
-        "print('Authorization: Bearer sk-ant-secret12345678901234567890', flush=True)\n"
+        "print('Authorization: Bearer sk-ant-secret12345678901234567890', flush=True)\n"  # privacy-scan: ignore
         "print('Clean line without secret', flush=True)\n"
     )
     argv = [sys.executable, "-c", script]

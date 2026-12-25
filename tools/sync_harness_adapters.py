@@ -655,12 +655,20 @@ def check_outputs(rendered: list[RenderedFile]) -> int:
             obsolete.append(f"obsolete: {path.relative_to(ROOT)}")
 
     version_errors = check_version_sync()
-    if stale or obsolete or version_errors:
-        print("Generated adapters or version metadata are out of date:")
-        for entry in stale + obsolete + version_errors:
+    try:
+        from tools.check_privacy_hygiene import scan_repo
+    except ImportError:
+        from check_privacy_hygiene import scan_repo
+
+    privacy_errors = scan_repo(ROOT)
+    if stale or obsolete or version_errors or privacy_errors:
+        print("Generated adapters, version metadata, or privacy hygiene checks failed:")
+        for entry in stale + obsolete + version_errors + privacy_errors:
             print(f"- {entry}")
         return 1
-    print("all generated adapters are current; version metadata is current")
+    print(
+        "all generated adapters are current; version metadata is current; privacy hygiene passed"
+    )
     return 0
 
 

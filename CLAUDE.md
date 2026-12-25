@@ -92,6 +92,7 @@ uv run python main.py orchestrate --workspace books/<book-slug> --resume --decis
 - **Orchestrator (`src/dich_truyen_agent/orchestrator/`):** Owns LangGraph phase routing (`graph.py`), adaptive token budgeting (`session_budget.py`), hybrid translation/chunking/glossary orchestration (`hybrid.py`, `hybrid_quality.py`, `hybrid_glossary.py`), quota governance (`quota.py`), attempt journals, SQLite checkpoints (`reports/runs/<run_id>/checkpoint.sqlite`), and workspace locking.
 - **Harness runners (`src/dich_truyen_agent/orchestrator/runners/agy.py`, `agy_stream.py`, `llama_server.py`):** Supervise Antigravity CLI and loopback `llama-server` processes and extract turn usage/context telemetry; never decide domain success independently.
 - **Forward-Only Storage Rule:** Never modify, compact, or delete `books/*` during development/testing; never commit `.worktrees/` or `.superpowers/`.
+- **Privacy & Path Hygiene:** Never commit OS usernames, machine-specific absolute paths, personal emails, or Cloud/Billing/Budget IDs/balances in code, specs, plans, or benchmark docs; use `%USERPROFILE%`, `$HOME`, `$PWD`, or `<PLACEHOLDER>`, keep personal notes under gitignored `docs/private/` / `.private/`, and keep `.githooks` enabled (`git config core.hooksPath .githooks`).
 
 ### Running Quality and Test Suites
 
@@ -100,9 +101,10 @@ $env:PYTHONUTF8=1
 $env:UV_CACHE_DIR="$PWD\.uv-cache"
 uv lock --check --offline
 uv run python -m pytest -q
-uv run ruff check src tests main.py tools/sync_harness_adapters.py .agents/hooks/check_external_llm.py .claude/hooks/check_external_llm.py
-uv run ruff format --check src tests main.py tools/sync_harness_adapters.py .agents/hooks/check_external_llm.py .claude/hooks/check_external_llm.py
+uv run ruff check src tests main.py tools/sync_harness_adapters.py tools/check_privacy_hygiene.py .agents/hooks/check_external_llm.py .claude/hooks/check_external_llm.py
+uv run ruff format --check src tests main.py tools/sync_harness_adapters.py tools/check_privacy_hygiene.py .agents/hooks/check_external_llm.py .claude/hooks/check_external_llm.py
 uv run python tools/sync_harness_adapters.py --check
+uv run python tools/check_privacy_hygiene.py
 ```
 
 ## Claude Code Capability Panel

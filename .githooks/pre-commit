@@ -1,0 +1,14 @@
+#!/usr/bin/env sh
+set -eu
+
+if [ -x ".venv/Scripts/python.exe" ]; then
+  PYTHON=".venv/Scripts/python.exe"
+elif [ -x ".venv/bin/python" ]; then
+  PYTHON=".venv/bin/python"
+elif command -v python3 >/dev/null 2>&1; then
+  PYTHON="python3"
+else
+  PYTHON="python"
+fi
+
+PYTHONUTF8=1 exec "$PYTHON" tools/check_privacy_hygiene.py --staged

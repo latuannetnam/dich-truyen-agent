@@ -2,7 +2,7 @@
 
 - **Date:** 2026-09-25
 - **Platform:** Windows 11 (win32, x86_64)
-- **Target CLI Executable:** `C:\Users\latuan\AppData\Local\agy\bin\agy.exe`
+- **Target CLI Executable:** `%LOCALAPPDATA%\agy\bin\agy.exe`
 - **Reported CLI Version:** `1.2.11`
 
 ---
