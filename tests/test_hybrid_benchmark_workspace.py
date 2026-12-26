@@ -108,7 +108,8 @@ def test_interrupted_clone(setup, monkeypatch):
     assert not (clone / "partial").exists()
 
 
-def test_freeze_seed(setup):
+@pytest.mark.parametrize("stop_change", ["none", "replace", "introduce"])
+def test_freeze_seed(setup, monkeypatch, stop_change):
     source, root, _, _ = setup
 
     def native(clone):
@@ -123,7 +124,8 @@ def test_freeze_seed(setup):
                 }
             )
         )
-        (clone / ws.STOP_LIST).write_text("rejected: [confirmed]")
+        if stop_change != "introduce":
+            (clone / ws.STOP_LIST).write_text("rejected: [confirmed]")
         assert len(state["chapters"]) == 3
         for ch in state["chapters"]:
             rel = ch["raw"]["canonical_path"].replace("raw/", "translations/")
@@ -136,6 +138,18 @@ def test_freeze_seed(setup):
 
     snapshot = ws.bootstrap_seed(source, root, native)
     spec = SliceSpec("kiem_lai_seed", source.name, 4, 5, "seed-0003.yaml", "kl_dev")
+    if stop_change != "none":
+        original = ws.clone_book_for_benchmark
+
+        def tamper(src, dst, *args, **kwargs):
+            original(src, dst, *args, **kwargs)
+            location = snapshot.parent if stop_change == "replace" else dst
+            (location / ws.STOP_LIST).write_text("rejected: [changed]")
+
+        monkeypatch.setattr(ws, "clone_book_for_benchmark", tamper)
+        with pytest.raises(ValueError, match="stop-list"):
+            ws.prepare_slice(source, root, spec, snapshot)
+        return
     clone = ws.prepare_slice(source, root, spec, snapshot)
     assert all(
         path.read_text() == "native seed" for path in (clone / "translations").iterdir()
@@ -146,3 +160,29 @@ def test_freeze_seed(setup):
     snapshot.write_text("terms: {}")
     with pytest.raises(ValueError, match="seed evidence"):
         ws.prepare_slice(source, root, spec, snapshot)
+
+
+@pytest.mark.parametrize("operation", ["regular", "bootstrap"])
+def test_changed_input_during_clone(setup, monkeypatch, operation):
+    source, root, spec, snapshot = setup
+    original = ws.clone_book_for_benchmark
+
+    def change_before_copy(src, dst, *args, **kwargs):
+        state = ws._read(src / "state.yaml")
+        record = state["chapters"][0][
+            "translation" if operation == "regular" else "raw"
+        ]
+        path = src / record["canonical_path"]
+        path.write_text(path.read_text(encoding="utf-8") + " changed", encoding="utf-8")
+        record["sha256"] = sha256_file(path)
+        (src / "state.yaml").write_text(yaml.safe_dump(state), encoding="utf-8")
+        original(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(ws, "clone_book_for_benchmark", change_before_copy)
+    with pytest.raises(ValueError, match="changed during clone"):
+        if operation == "regular":
+            ws.prepare_slice(source, root, spec, snapshot)
+        else:
+            ws.bootstrap_seed(
+                source, root, lambda _: pytest.fail("unexpected translation")
+            )

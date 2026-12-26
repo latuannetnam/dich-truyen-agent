@@ -138,7 +138,12 @@ def _source(source: Path, book: str) -> None:
 
 
 def _clone(
-    source: Path, target: Path, start: int, end: int, snapshot: Path | None
+    source: Path,
+    target: Path,
+    start: int,
+    end: int,
+    snapshot: Path | None,
+    source_records: list[dict],
 ) -> None:
     clone_book_for_benchmark(
         source,
@@ -151,7 +156,14 @@ def _clone(
         require_new=True,
     )
     _gate(target)
-    _prefix(target, end, start)
+    copied = _prefix(target, end, start)
+    for expected, actual in zip(source_records, copied, strict=True):
+        fields = ("raw", "translation") if expected["chapter_id"] < start else ("raw",)
+        for field in fields:
+            if actual[field]["sha256"] != expected[field]["sha256"]:
+                raise ValueError(
+                    f"chapter {expected['chapter_id']} {field} changed during clone"
+                )
     if sha256_file(target / "style.yaml") != sha256_file(source / "style.yaml"):
         raise ValueError("style mismatch")
 
@@ -162,9 +174,9 @@ def bootstrap_seed(
     """Run the native seed translation once and bind its inputs and promoted outputs."""
     book = _read(_straight(source / "book.yaml"))["book_slug"]
     _source(source, book)
-    _prefix(source, 3, 1)
+    source_records = _prefix(source, 3, 1)
     target = _new_target(source, root, "seed")
-    _clone(source, target, 1, 3, None)
+    _clone(source, target, 1, 3, None, source_records)
     run_native(target)
     _gate(target)
     records = _prefix(target, 3, 4)
@@ -229,11 +241,17 @@ def prepare_slice(source: Path, root: Path, spec: SliceSpec, snapshot: Path) -> 
         ):
             raise ValueError("reconstructed seed evidence changed")
     target = _new_target(source, root, spec.key)
-    _clone(source, target, start, spec.end, snapshot)
+    _clone(source, target, start, spec.end, snapshot, records)
     expected = _filter_glossary_for_start_chapter(glossary, spec.start)
     if reconstructed:
-        if stop.is_file():
-            shutil.copy2(stop, target / STOP_LIST)
+        copied_stop = _straight(target / STOP_LIST)
+        if evidence["stop_list"] is None:
+            if copied_stop.exists() or stop.exists():
+                raise ValueError("unexpected seed stop-list")
+        else:
+            shutil.copy2(stop, copied_stop)
+            if sha256_file(copied_stop) != evidence["stop_list"]:
+                raise ValueError("copied seed stop-list hash mismatch")
         state = _read(target / "state.yaml")
         for src, dst in zip(seeds, state["chapters"][:3], strict=True):
             record = src["translation"]
