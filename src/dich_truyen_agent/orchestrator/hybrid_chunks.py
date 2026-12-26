@@ -57,11 +57,11 @@ _END = frozenset("。！？.!?…")
 
 
 def _scan(raw: str, start: int, end: int) -> tuple[list[_Cut], list[SceneMarker]]:
-    stack: list[str] = []
+    # The flag marks an opener that could repeat a continued quotation.
+    stack: list[tuple[str, bool]] = []
     source = raw[start:end]
-    repeated_openings = {
-        opening: source.count(opening) - source.count(closing)
-        for opening, closing in SOURCE_QUOTE_PAIRS
+    final_closer = {
+        closing: start + source.rfind(closing) for _, closing in SOURCE_QUOTE_PAIRS
     }
     cuts: list[_Cut] = []
     markers: list[SceneMarker] = []
@@ -91,21 +91,25 @@ def _scan(raw: str, start: int, end: int) -> tuple[list[_Cut], list[SceneMarker]
                     cuts.append(_Cut(index, index, "sentence"))
                     sentence_end = False
                 if character in _OPEN:
-                    # A continued quotation may repeat its opening mark on each
-                    # paragraph. Balanced pairs still retain their nesting.
-                    if (
+                    closing = _OPEN[character]
+                    ambiguous = (
                         index == first_visible
-                        and stack == [_OPEN[character]]
-                        and repeated_openings.get(character, 0) > 0
-                    ):
-                        repeated_openings[character] -= 1
-                    else:
-                        stack.append(_OPEN[character])
-                elif stack and character == stack[-1]:
+                        and bool(stack)
+                        and stack[-1][0] == closing
+                        and closing in final_closer
+                    )
+                    stack.append((closing, ambiguous))
+                elif stack and character == stack[-1][0]:
+                    # Prefer nesting while a later closer could belong to the
+                    # outer quotation. At the final closer, repeated openers
+                    # on this stack can only be continuations in balanced text.
+                    if index == final_closer.get(character):
+                        while stack[-1] == (character, True):
+                            stack.pop()
                     stack.pop()
                     continue
                 elif character == '"':
-                    stack.append('"')
+                    stack.append(('"', False))
                 elif character in _END:
                     if (
                         character == "."

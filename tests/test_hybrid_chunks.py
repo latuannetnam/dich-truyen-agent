@@ -104,3 +104,13 @@ def test_matching_same_mark_nested_quote_is_not_a_continuation():
     left, right = split_for_retry(raw, root)
     assert raw[left.start : left.end] == "“甲。\n“乙。”\n丙。”\n"
     assert raw[right.start : right.end] == "丁。"
+
+
+def test_later_continuation_cannot_open_a_boundary_in_nested_dialogue():
+    first = "“甲。\n“乙。”\n丙。”\n"
+    second = "“丁。\n“戊。”"
+    raw = first + second
+    (root,) = plan_ranges(raw, 4000)
+    left, right = split_for_retry(raw, root)
+    assert raw[left.start : left.end] == first
+    assert raw[right.start : right.end] == second
