@@ -8,17 +8,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential git curl ca-certificates && rm -rf /var/lib/apt/lists/*
 
 # Pinned Unsloth + Gemma 4 stack (rebuilt explicitly via Cloud Build, never on A100 runtime).
-# Capture exact `pip freeze` lock after the first Cloud Build canary image.
+# unsloth==2026.12.16 resolves compatible unsloth_zoo, transformers, peft, trl, and bitsandbytes.
 RUN pip install --upgrade pip && pip install \
-    "unsloth==2026.4.4" \
-    "transformers>=4.57.0,<5.0.0" \
-    "peft>=0.15.0,<0.18.0" \
-    "trl>=0.16.0,<0.20.0" \
-    "bitsandbytes>=0.45.5" \
-    "accelerate>=1.5.0" \
-    "datasets>=3.4.0" \
-    "safetensors>=0.5.3" \
-    "google-cloud-storage>=3.0.0"
+    "unsloth==2026.12.16" \
+    "google-cloud-storage>=3.0.0" \
+    "hf_transfer>=0.1.9" && \
+    pip freeze > /app/pip-freeze.txt
 
 WORKDIR /app
 COPY tools/phase3_sft /app/tools/phase3_sft

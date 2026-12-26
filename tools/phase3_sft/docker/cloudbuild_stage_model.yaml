@@ -1,39 +1,33 @@
 steps:
   - name: python:3.12-slim
     entrypoint: bash
+    env:
+      - HF_HUB_ENABLE_HF_TRANSFER=1
     args:
       - -ceu
       - |
-        pip install --no-cache-dir "huggingface_hub>=0.29.0" "google-cloud-storage>=3.0.0"
+        pip install --no-cache-dir "huggingface_hub>=0.29.0" "hf_transfer>=0.1.9"
         python -c "
+        import shutil
+        from pathlib import Path
         from huggingface_hub import snapshot_download
+        local_dir = Path('/workspace/model')
         snapshot_download(
             repo_id='${_HF_REPO}',
-            local_dir='/workspace/model',
+            local_dir=str(local_dir),
             ignore_patterns=['*.msgpack', '*.h5', '*.ot'],
         )
+        cache_dir = local_dir / '.cache'
+        if cache_dir.exists():
+            shutil.rmtree(cache_dir)
         "
-        python -c "
-        import pathlib
-        from google.cloud import storage
-        dest = '${_GCS_MODEL_URI}'.removeprefix('gs://')
-        bucket_name, prefix = dest.split('/', 1)
-        prefix = prefix.rstrip('/')
-        client = storage.Client()
-        bucket = client.bucket(bucket_name)
-        root = pathlib.Path('/workspace/model')
-        for p in sorted(root.rglob('*')):
-            if not p.is_file():
-                continue
-            rel_parts = p.relative_to(root).parts
-            if '.cache' in rel_parts:
-                continue
-            rel = '/'.join(rel_parts)
-            blob = bucket.blob(f'{prefix}/{rel}')
-            blob.upload_from_filename(str(p), timeout=600)
-            print(f'uploaded {rel} ({p.stat().st_size} bytes)')
-        "
+  - name: gcr.io/google.com/cloudsdktool/google-cloud-cli:slim
+    entrypoint: bash
+    args:
+      - -ceu
+      - |
+        gcloud storage cp -r "/workspace/model/*" "${_GCS_MODEL_URI}/"
 options:
   machineType: E2_HIGHCPU_8
-  diskSizeGb: 100
+  diskSizeGb: 150
 timeout: 3600s

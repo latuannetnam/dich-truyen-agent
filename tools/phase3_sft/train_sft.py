@@ -135,11 +135,16 @@ def assert_response_only_mask_valid(labels: Sequence[int]) -> None:
 def copy_model_dir_to_local_ssd(
     gcs_fuse_dir: Path, local_ssd_dir: Path = Path("/tmp/model")
 ) -> Path:
-    """Copy staged 4-bit weights from same-region GCS FUSE mount onto local SSD once."""
+    """Copy staged model weights from same-region GCS FUSE mount onto local SSD once."""
     if local_ssd_dir.exists() and any(local_ssd_dir.iterdir()):
         return local_ssd_dir
     local_ssd_dir.mkdir(parents=True, exist_ok=True)
-    shutil.copytree(gcs_fuse_dir, local_ssd_dir, dirs_exist_ok=True)
+    shutil.copytree(
+        gcs_fuse_dir,
+        local_ssd_dir,
+        dirs_exist_ok=True,
+        copy_function=shutil.copyfile,
+    )
     return local_ssd_dir
 
 
@@ -237,21 +242,23 @@ def _run_single_training(
 ) -> dict[str, Any]:
     import torch
     from datasets import Dataset
-    from transformers import EarlyStoppingCallback, TrainingArguments
-    from trl import SFTTrainer
-    from unsloth import FastLanguageModel
+    from transformers import EarlyStoppingCallback
+    from trl import SFTConfig, SFTTrainer
+    from unsloth import FastModel
     from unsloth.chat_templates import train_on_responses_only
 
     torch.cuda.reset_peak_memory_stats()
-    model, tokenizer = FastLanguageModel.from_pretrained(
+    model, tokenizer = FastModel.from_pretrained(
         model_name=model_source,
         max_seq_length=max_seq_length,
         dtype=torch.bfloat16,
         load_in_4bit=True,
     )
     target_modules = select_gemma4_2d_lora_targets(model)
-    model = FastLanguageModel.get_peft_model(
+    model = FastModel.get_peft_model(
         model,
+        finetune_vision_layers=False,
+        finetune_language_layers=True,
         r=rank,
         lora_alpha=rank,
         lora_dropout=0.0,
@@ -272,8 +279,11 @@ def _run_single_training(
     val_ds = Dataset.from_list([_fmt(r) for r in val_rows]) if val_rows else None
     ckpt_dir = output_dir / "checkpoints"
     ckpt_dir.mkdir(parents=True, exist_ok=True)
-    args = TrainingArguments(
+    args = SFTConfig(
         output_dir=str(ckpt_dir),
+        dataset_text_field="text",
+        max_length=max_seq_length,
+        packing=False,
         per_device_train_batch_size=1,
         gradient_accumulation_steps=16,
         warmup_ratio=0.05,
@@ -308,19 +318,16 @@ def _run_single_training(
 
     trainer = SFTTrainer(
         model=model,
-        tokenizer=tokenizer,
+        processing_class=tokenizer,
         train_dataset=train_ds,
         eval_dataset=val_ds,
-        dataset_text_field="text",
-        max_seq_length=max_seq_length,
-        packing=False,
         args=args,
         callbacks=callbacks,
     )
     trainer = train_on_responses_only(
         trainer,
-        instruction_part="<start_of_turn>user\n",
-        response_part="<start_of_turn>model\n",
+        instruction_part="<|turn>user\n",
+        response_part="<|turn>model\n",
     )
     if len(trainer.train_dataset) > 0:
         assert_response_only_mask_valid(trainer.train_dataset[0]["labels"])

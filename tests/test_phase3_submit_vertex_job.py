@@ -20,12 +20,12 @@ def test_bucket_lifecycle_and_cost_estimate_guard() -> None:
     assert lifecycle["rule"][0]["condition"]["age"] == 7
 
     canary_cost = estimate_job_cost_usd(
-        timeout_s=1800, boot_disk_gb=150, region="us-central1"
+        timeout_s=1800, boot_disk_gb=200, region="us-central1"
     )
     assert 0.1 < canary_cost["total_usd"] <= 0.80
 
     full_cost = estimate_job_cost_usd(
-        timeout_s=9000, boot_disk_gb=150, region="us-central1"
+        timeout_s=9000, boot_disk_gb=200, region="us-central1"
     )
     assert full_cost["total_usd"] <= 4.50
 
@@ -40,7 +40,7 @@ def test_vertex_custom_job_spec_uses_spot_pd_ssd_and_hard_timeout() -> None:
         timeout_s=1800,
         rank=64,
         max_seq_length=8192,
-        boot_disk_gb=150,
+        boot_disk_gb=200,
     )
     assert "displayName" not in spec
     pool = spec["workerPoolSpecs"][0]
@@ -48,7 +48,7 @@ def test_vertex_custom_job_spec_uses_spot_pd_ssd_and_hard_timeout() -> None:
     assert pool["machineSpec"]["acceleratorType"] == "NVIDIA_TESLA_A100"
     assert pool["machineSpec"]["acceleratorCount"] == 1
     assert pool["diskSpec"]["bootDiskType"] == "pd-ssd"
-    assert pool["diskSpec"]["bootDiskSizeGb"] == 150
+    assert pool["diskSpec"]["bootDiskSizeGb"] == 200
     assert spec["scheduling"]["strategy"] == "SPOT"
     assert spec["scheduling"]["timeout"] == "1800s"
 
