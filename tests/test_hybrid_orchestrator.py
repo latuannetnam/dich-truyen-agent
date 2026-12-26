@@ -2945,10 +2945,12 @@ def balanced_case(tmp_path, monkeypatch):
             reason = "stop"
             if scenario == "collision_across_chunks":
                 text = _BAL_HEADER + "Kiếm Khí " + _BAL_BODY
-            if scenario in {"cut_left_cut_right_ok", "context"}:
+            if scenario == "unsent" and n == 1:
+                raise hybrid.LlamaContextOverflowError("preflight", sent=False)
+            if scenario in {"cut_left_cut_right_ok", "context", "unsent"}:
                 if n == 1 and scenario == "context":
                     raise hybrid.LlamaContextOverflowError("context")
-                if n <= 2 and scenario != "context":
+                if n <= 2 and scenario == "cut_left_cut_right_ok":
                     reason = "length"
                     text = "Bị cắt."
                 if n > 1:
@@ -2967,6 +2969,9 @@ def balanced_case(tmp_path, monkeypatch):
                 "quota",
                 "fallback",
                 "quota_whole",
+                "resume_whole",
+                "resume_preflight",
+                "post_crash",
                 "prequota",
             }:
                 text += "あ"
@@ -2979,7 +2984,9 @@ def balanced_case(tmp_path, monkeypatch):
 
         def repair(**kw):
             trace["repairs"] += 1
-            if scenario == "patch_crash":
+            if scenario == "patch_crash" or (
+                scenario == "post_crash" and trace["repairs"] == 2
+            ):
                 raise LlamaServerCrashError("transport")
             assert kw["balanced"] and len(kw["bad_lines"]) == 1
             patches = (
@@ -3007,6 +3014,7 @@ def balanced_case(tmp_path, monkeypatch):
                 if (
                     (scenario == "resume" and trace["agy_calls"] == 1)
                     or scenario == "quota"
+                    or (scenario == "resume_whole" and trace["agy_calls"] == 3)
                     or (scenario == "quota_whole" and not chunk)
                 ):
                     res.exit_code = 1
@@ -3021,8 +3029,14 @@ def balanced_case(tmp_path, monkeypatch):
                 text = _BAL_GOOD
                 if scenario == "cut_left_cut_right_ok":
                     text += "Đã nhận."
-                if scenario == "always_bad" or (
-                    scenario in {"fallback", "quota_whole", "post_patch"} and chunk
+                if (
+                    (
+                        scenario in {"resume_whole", "resume_preflight"}
+                        and trace["agy_calls"] <= 2
+                    )
+                    or (scenario == "post_crash" and chunk)
+                    or scenario == "always_bad"
+                    or (scenario in {"fallback", "quota_whole", "post_patch"} and chunk)
                 ):
                     text += "한"
                 path.write_text(text, encoding="utf-8")
@@ -3034,10 +3048,20 @@ def balanced_case(tmp_path, monkeypatch):
             local.observed_slot_context = lambda: 600
         pipe, tracer, journal = _make_pipeline(ws, cfg, manager, local, Agy())
         trace.update(pipe=pipe, tracer=tracer, journal=journal)
+        if scenario == "second":
+            journal.reserve(cfg.run_id, "chapter_1")
+        if scenario == "resume_preflight":
+            from unittest.mock import Mock
+
+            pipe._check_agy_quota = Mock(
+                side_effect=[None, None, dict(status="paused", phase="translate")]
+            )
         original = hybrid.promote_chapter_translation
 
         def promote(*args, **kw):
             trace["promotes"] += 1
+            trace["promoted_attempt"] = kw["attempt"]
+            trace["promoted_path"] = kw["staged_txt_path"].name
             if scenario == "io":
                 raise OSError("disk")
             if scenario == "hash":
@@ -3146,6 +3170,18 @@ def test_balanced_io_stops(balanced_case, seed):
     result, t = balanced_case.run("io", seed_chapters=seed)
     assert result["status"] == "blocked" and t["promotes"] == 1
     assert t["agy_calls"] == seed
+    inv = t["tracer"].summary.invocations
+    assert len(inv) == 1
+    rows = [
+        json.loads(line)
+        for line in (t["pipe"].run_dir / "hybrid-quality.jsonl")
+        .read_text()
+        .splitlines()
+    ]
+    assert len([r for r in rows if r.get("invocation_id") == inv[0]["id"]]) == 1
+    if seed:
+        assert inv[0]["status"] == "promote_failed"
+        assert inv[0]["usage"]["input_tokens"] == 100
 
 
 @pytest.mark.parametrize("seed", [0, 1])
@@ -3197,3 +3233,46 @@ def test_balanced_repair_crash_does_not_repeat_a_sent_patch(balanced_case):
     assert t["manager"].restarted == t["repairs"] == 1
     assert t["pipe"].hs["local_surgical_repairs"] == {"attempted": 1, "succeeded": 0}
     assert len(t["tracer"].summary.invocations) == 3
+
+
+@pytest.mark.parametrize("scenario", ["resume_whole", "resume_preflight"])
+def test_balanced_resume_final_whole_attempt(balanced_case, scenario):
+    result, t = balanced_case.run(scenario)
+    assert result["status"] in {"paused", "quota_wait_5h"}
+    old = t["pipe"]
+    assert t["journal"].get_attempts(old.config.run_id, "chapter_1") == 2
+    manager = _FakeManager()
+    pipe, tracer, journal = _make_pipeline(
+        t["ws"], old.config, manager, old.llama_runner, old.agy_runner
+    )
+    assert pipe.run_translation_loop()["status"] == "completed"
+    assert (
+        manager.started == 0
+        and t["local_translate"] == 1
+        and t["chunk_escalations"] == 1
+    )
+    assert journal.get_attempts(old.config.run_id, "chapter_1") == 3
+    assert [inv["attempt"] for inv in tracer.summary.invocations] == [3]
+    assert t["promoted_attempt"] == 3
+
+
+def test_balanced_local_uses_reservation(balanced_case):
+    result, t = balanced_case.run("second")
+    assert result["status"] == "completed"
+    assert t["promoted_attempt"] == 2
+    assert "attempt-02" in t["promoted_path"]
+
+
+def test_balanced_post_agy_crash_metadata(balanced_case):
+    result, t = balanced_case.run("post_crash")
+    assert result["status"] == "completed"
+    failed = [
+        inv for inv in t["tracer"].summary.invocations if inv["status"] == "failed"
+    ]
+    assert [inv["subphase"] for inv in failed] == ["post_agy_repair"]
+
+
+def test_balanced_unsent_overflow_no_usage(balanced_case):
+    result, t = balanced_case.run("unsent")
+    assert result["status"] == "completed"
+    assert len(t["tracer"].summary.invocations) == 2

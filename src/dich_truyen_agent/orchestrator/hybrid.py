@@ -660,7 +660,7 @@ class HybridTranslationPipeline:
                 restarted = True
                 try:
                     self.llama_manager.restart()
-                    if balanced_step == "repair":
+                    if balanced_step in ("repair", "post_agy_repair"):
                         # A sent patch consumes this route's one allowed edit.
                         return None, None
                 except LlamaServerUnavailableError as u_exc:
@@ -815,6 +815,44 @@ class HybridTranslationPipeline:
             return None, rq_stop
         return text, None
 
+    def _whole_pause_path(self, cid: int) -> Path:
+        return self.run_dir / f"balanced-whole-{cid}.json"
+
+    def _save_whole_pause(self, route: str, attempt: int) -> None:
+        state = self._state
+        atomic_write_text(
+            self._whole_pause_path(state.cid),
+            json.dumps(
+                dict(
+                    revision=self.config.hybrid_quality_revision,
+                    route=route,
+                    attempt=attempt,
+                    source_sha256=sha256(state.raw.encode()).hexdigest(),
+                    consumed=self.journal.get_attempts(
+                        self.config.run_id, f"chapter_{state.cid}"
+                    ),
+                )
+            ),
+        )
+
+    def _load_whole_pause(self, cid: int, raw: str) -> tuple[str, int] | None:
+        path = self._whole_pause_path(cid)
+        if not path.is_file():
+            return None
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if (
+            not isinstance(data, dict)
+            or data.get("revision") != self.config.hybrid_quality_revision
+            or data.get("source_sha256") != sha256(raw.encode()).hexdigest()
+            or data.get("route") not in ("seed", "extreme", "fallback")
+            or type(data.get("attempt")) is not int
+            or not 1 <= data["attempt"] <= self.config.max_chapter_attempts
+            or data.get("consumed")
+            != self.journal.get_attempts(self.config.run_id, f"chapter_{cid}")
+        ):
+            raise ValueError("invalid balanced whole chapter resume checkpoint")
+        return data["route"], data["attempt"]
+
     def _translate_full_chapter_via_agy(
         self,
         *,
@@ -822,6 +860,7 @@ class HybridTranslationPipeline:
         work_data: dict[str, Any],
         is_seed: bool,
         is_extreme: bool,
+        resume_attempt: int | None = None,
         snapshot_interval: int = 50,
     ) -> tuple[bool, dict[str, Any] | None]:
         if self.balanced:
@@ -844,7 +883,8 @@ class HybridTranslationPipeline:
         work_for_prompt = dict(work_data)
         if glossary_ctx_path:
             work_for_prompt["glossary_context_path"] = glossary_ctx_path
-        start_attempt = (
+        route = "seed" if is_seed else "extreme" if is_extreme else "fallback"
+        start_attempt = resume_attempt or (
             1 if (is_seed or is_extreme or self.config.max_chapter_attempts <= 1) else 2
         )
         last_err: str | None = None
@@ -861,10 +901,15 @@ class HybridTranslationPipeline:
             )
             q_stop = self._check_agy_quota("translate", model)
             if q_stop is not None:
+                if self.balanced and _is_pause_stop(q_stop):
+                    self._save_whole_pause(route, attempt)
                 return False, q_stop
             reserve_err = self._reserve_attempt(chapter_id)
             if reserve_err is not None:
                 return False, reserve_err
+            if self.balanced and resume_attempt is not None:
+                self._whole_pause_path(chapter_id).unlink(missing_ok=True)
+                resume_attempt = None
             staged_txt, staged_yaml = get_staging_paths(
                 self.paths, chapter_id, run_id=self.config.run_id, attempt=attempt
             )
@@ -912,7 +957,6 @@ class HybridTranslationPipeline:
                 and res.data.get("status") == "ERROR"
             ):
                 turn_ok = False
-            route = "seed" if is_seed else "extreme" if is_extreme else "fallback"
             if turn_ok and staged_txt.is_file():
                 record = None
                 if self.balanced:
@@ -943,16 +987,30 @@ class HybridTranslationPipeline:
                         if not isinstance(exc, _Rejected):
                             raise
                         continue
-                prom = promote_chapter_translation(
-                    self.workspace_root,
-                    chapter_id,
-                    run_id=self.config.run_id,
-                    attempt=attempt,
-                    staged_txt_path=staged_txt,
-                    staged_yaml_path=staged_yaml,
-                    snapshot_interval=snapshot_interval,
-                    **({"quality_record": record} if record else {}),
-                )
+                try:
+                    prom = promote_chapter_translation(
+                        self.workspace_root,
+                        chapter_id,
+                        run_id=self.config.run_id,
+                        attempt=attempt,
+                        staged_txt_path=staged_txt,
+                        staged_yaml_path=staged_yaml,
+                        snapshot_interval=snapshot_interval,
+                        **({"quality_record": record} if record else {}),
+                    )
+                except Exception as exc:
+                    if self.balanced:
+                        inv = self._record_agy_invocation(
+                            "chapter_translation",
+                            res,
+                            model=model,
+                            chapter_id=chapter_id,
+                            attempt=attempt,
+                            status="promote_failed",
+                            failure_reason=str(exc),
+                        )
+                        self._event(route, "translate", inv=inv, action="block")
+                    raise
                 if prom.status is OperationStatus.OK:
                     if not self.balanced:
                         clear_adherence_warning(self.workspace_root, chapter_id)
@@ -1007,6 +1065,8 @@ class HybridTranslationPipeline:
                     if self.balanced:
                         self._event(route, "translate", inv=inv)
                     self._release_attempt(chapter_id)
+                    if self.balanced:
+                        self._save_whole_pause(route, attempt)
                     return False, rq_stop
                 last_err = err_detail or (
                     "staged translation file missing" if turn_ok else "turn failed"
@@ -1294,17 +1354,21 @@ class HybridTranslationPipeline:
         return self._slot
 
     def _failed_local_call(self, step, reason):
-        repair = step == "repair"
+        repair = step in ("repair", "post_agy_repair")
         inv = self._record_local_invocation(
             chapter_id=self._state.cid,
-            subphase="local_repair" if repair else "chunk",
+            subphase="post_agy_repair"
+            if step == "post_agy_repair"
+            else "local_repair"
+            if repair
+            else "chunk",
             res=None,
             status="failed",
             failure_reason=reason,
         )
         self._event(
             "local",
-            step,
+            "repair" if repair else step,
             inv=inv,
             finish_reason=reason,
             attempted=repair,
@@ -1398,9 +1462,10 @@ class HybridTranslationPipeline:
                             ),
                             balanced_step="translate",
                         )
-                    except LlamaContextOverflowError:
+                    except LlamaContextOverflowError as exc:
                         stop = None
-                        self._failed_local_call("translate", "overflow")
+                        if exc.sent:
+                            self._failed_local_call("translate", "overflow")
                     if stop:
                         return ChunkOutcome("stop", stop=stop)
                 if result is None:
@@ -1468,6 +1533,7 @@ class HybridTranslationPipeline:
             bad = repair_targets(decision, text.splitlines())
             if bad and repairs < self.config.max_repair_attempts:
                 repairs += 1
+                repair_step = "repair" if route == "local" else "post_agy_repair"
                 try:
                     repair, stop = self._call_local_with_crash_breaker(
                         lambda: self.llama_runner.repair_lines(
@@ -1480,11 +1546,11 @@ class HybridTranslationPipeline:
                             balanced=True,
                             slot_ctx=state.slot,
                         ),
-                        balanced_step="repair",
+                        balanced_step=repair_step,
                     )
                 except LlamaContextOverflowError as exc:
                     if exc.sent:
-                        self._failed_local_call("repair", "overflow")
+                        self._failed_local_call(repair_step, "overflow")
                     else:
                         repairs -= 1
                     repair, stop = None, None
@@ -1771,10 +1837,16 @@ class HybridTranslationPipeline:
                     self.config.hybrid_max_local_cjk > 0
                     and raw_cjk > self.config.hybrid_max_local_cjk
                 )
+                paused = (
+                    self._load_whole_pause(cid, raw_text) if self.balanced else None
+                )
+                if paused:
+                    is_seed = paused[0] == "seed"
+                    is_extreme = paused[0] == "extreme"
                 if self.balanced:
                     self._state = None
                     self._part = None
-                    if is_seed or is_extreme:
+                    if is_seed or is_extreme or paused:
                         self._state = BalancedChapter(
                             cid,
                             raw_text,
@@ -1783,14 +1855,22 @@ class HybridTranslationPipeline:
                             ),
                             style_data,
                         )
-                if is_seed or is_extreme:
-                    key = "seed" if is_seed else "extreme_length"
-                    self.hs["agy_chapters_routed"][key] += 1
+                if is_seed or is_extreme or paused:
+                    key = (
+                        "seed"
+                        if is_seed
+                        else "extreme_length"
+                        if is_extreme
+                        else "chapter_escalated"
+                    )
+                    if not paused:
+                        self.hs["agy_chapters_routed"][key] += 1
                     ok, stop = self._translate_full_chapter_via_agy(
                         chapter_id=cid,
                         work_data=work_data,
                         is_seed=is_seed,
                         is_extreme=is_extreme,
+                        resume_attempt=paused[1] if paused else None,
                         snapshot_interval=snapshot_interval,
                     )
                     if stop is not None:
@@ -2019,12 +2099,16 @@ class HybridTranslationPipeline:
                     translated_chunks.append(text.strip())
                     prev_chunk_tail = text[-LOCAL_CHUNK_PREV_TAIL_CHARS:]
 
+                local_attempt = self._attempt if self.balanced else 1
                 if not need_full_agy:
                     joined = "\n\n".join(translated_chunks)
                     joined = normalize_cjk_punctuation(joined)
                     joined = normalize_staged_chapter_header(joined, cid)
                     staged_txt, staged_yaml = get_staging_paths(
-                        self.paths, cid, run_id=self.config.run_id, attempt=1
+                        self.paths,
+                        cid,
+                        run_id=self.config.run_id,
+                        attempt=local_attempt,
                     )
                     staged_txt.parent.mkdir(parents=True, exist_ok=True)
                     if self.balanced:
@@ -2039,7 +2123,7 @@ class HybridTranslationPipeline:
                         self.workspace_root,
                         cid,
                         run_id=self.config.run_id,
-                        attempt=1,
+                        attempt=local_attempt,
                         staged_txt_path=staged_txt,
                     )
                     g_res = validate_staged_glossary_consistency(
@@ -2061,7 +2145,7 @@ class HybridTranslationPipeline:
                             self.workspace_root,
                             cid,
                             run_id=self.config.run_id,
-                            attempt=1,
+                            attempt=local_attempt,
                             staged_txt_path=staged_txt,
                             staged_yaml_path=staged_yaml,
                             snapshot_interval=snapshot_interval,
