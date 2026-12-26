@@ -102,9 +102,8 @@ def test_clone_book_for_benchmark(tmp_path: Path):
     assert (target_dir / "checkpoints" / "crawl-approved.yaml").exists()
 
 
-def test_clone_book_range_slice_with_snapshot(tmp_path: Path):
+def make_slice_source(tmp_path: Path):
     source_dir = tmp_path / "source"
-    target_dir = tmp_path / "target"
     source_dir.mkdir()
     (source_dir / "raw").mkdir()
     (source_dir / "translations").mkdir()
@@ -204,6 +203,12 @@ def test_clone_book_range_slice_with_snapshot(tmp_path: Path):
     with open(source_dir / "glossary.yaml", "w", encoding="utf-8") as f:
         yaml.safe_dump(snapshot_glossary, f, allow_unicode=True, sort_keys=False)
 
+    return source_dir
+
+
+def test_clone_book_range_slice_with_snapshot(tmp_path: Path):
+    source_dir = make_slice_source(tmp_path)
+    target_dir = tmp_path / "target"
     clone_book_for_benchmark(
         source_dir,
         target_dir,

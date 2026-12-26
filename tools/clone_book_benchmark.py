@@ -22,7 +22,7 @@ from dich_truyen_agent.models import (  # noqa: E402
     OperationStatus,
 )
 from dich_truyen_agent.paths import find_project_root  # noqa: E402
-from dich_truyen_agent.storage import sha256_file  # noqa: E402
+from dich_truyen_agent.storage import atomic_write_yaml, sha256_file  # noqa: E402
 
 _PROPOSAL_SOURCE_RE = re.compile(r"^chapter_(\d+)_proposal$")
 
@@ -85,6 +85,7 @@ def clone_book_for_benchmark(
     start_chapter: int = 1,
     end_chapter: int | None = None,
     glossary_snapshot: Path | None = None,
+    require_new: bool = False,
 ) -> None:
     """Clone an existing novel workspace into a new target workspace for benchmarking."""
     if start_chapter < 1:
@@ -95,12 +96,15 @@ def clone_book_for_benchmark(
         )
 
     source_dir = Path(source_dir).resolve()
-    target_dir = Path(target_dir).resolve()
+    target_dir = Path(target_dir).absolute()
     is_sliced = start_chapter > 1 or end_chapter is not None
 
-    if target_dir.exists():
-        shutil.rmtree(target_dir)
-    target_dir.mkdir(parents=True, exist_ok=True)
+    if require_new:
+        target_dir.mkdir(parents=True, exist_ok=False)
+    else:
+        if target_dir.exists():
+            shutil.rmtree(target_dir)
+        target_dir.mkdir(parents=True, exist_ok=True)
 
     # Load chapters.yaml if present to support slicing
     src_chapters_path = source_dir / "chapters.yaml"
@@ -187,7 +191,9 @@ def clone_book_for_benchmark(
         if glossary_snapshot is not None
         else source_dir / "glossary.yaml"
     )
-    if not glossary_src.exists():
+    if require_new and reset_glossary and glossary_snapshot is None:
+        g_data = {"schema_version": 1, "terms": {}}
+    elif not glossary_src.exists():
         if glossary_snapshot is not None:
             raise FileNotFoundError(f"glossary snapshot not found: {glossary_src}")
         g_data: dict = {"schema_version": 1, "terms": {}}
@@ -265,8 +271,17 @@ def clone_book_for_benchmark(
 
     # 8. Rebuild crawl report and fresh crawl-approved checkpoint when sliced
     if is_sliced:
-        profile = _resolve_crawl_profile(target_dir, source_url)
+        profile = (
+            load_active_crawl_profile(
+                find_project_root(target_dir), target_dir, source_url
+            ).profile
+            if require_new
+            else _resolve_crawl_profile(target_dir, source_url)
+        )
         report = build_crawl_report(target_dir, profile, CrawlSettings(max_chapters=0))
+        if require_new and report.warnings:
+            atomic_write_yaml(target_dir / "reports" / "crawl.yaml", report)
+            raise ValueError("sliced crawl report requires review before approval")
         result = approve_full_crawl(target_dir, report=report)
         if result.status != OperationStatus.OK:
             raise RuntimeError(
