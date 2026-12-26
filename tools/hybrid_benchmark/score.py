@@ -58,7 +58,13 @@ def review_score(rating):
     first, second = rating["reviews"]
     a, x = _rating(first)
     b, y = _rating(second)
-    if x != y or abs(a - b) >= 1 or first.get("findings") != second.get("findings"):
+    gap = abs(a - b)
+    if (
+        x != y
+        or gap >= 1
+        or math.isclose(gap, 1, rel_tol=0, abs_tol=1e-12)
+        or first.get("findings") != second.get("findings")
+    ):
         if not rating.get("adjudication"):
             raise ValueError("adjudication required")
         return _rating(rating["adjudication"])
@@ -242,14 +248,21 @@ def evaluate(rows: list[dict], slices: tuple[SliceSpec, ...]) -> dict:
         by_key[key] = row
     pairs = {}
     for spec in slices:
+        slice_pairs = {}
+        input_digests = set()
         for cid in range(spec.start, spec.end + 1):
             key = (spec.book, cid)
             try:
                 batch = [by_key[(*key, branch)] for branch in BRANCHES]
-                pairs[key] = _pair(batch, spec, cid, digest)
+                slice_pairs[key] = _pair(batch, spec, cid, digest)
+                input_digests.add(batch[0]["input_digest"])
             except (KeyError, TypeError, ValueError, AttributeError, OverflowError):
                 # Invalid or missing data never enter the mean as zeros.
                 continue
+
+        # Conflicting chapter digests make the entire slice ambiguous.
+        if len(input_digests) == 1:
+            pairs.update(slice_pairs)
 
     def report(keys):
         result = _metrics([pairs[k] for k in keys if k in pairs], len(keys))

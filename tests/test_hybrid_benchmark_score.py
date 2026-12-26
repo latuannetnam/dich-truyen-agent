@@ -324,3 +324,22 @@ def test_blind_files_separate_key(monkeypatch, tmp_path):
     key = json.loads(next(root.glob("key-*.json")).read_text())
     assert json.loads(path.read_text()) == blind(outputs, seed=key["seed"])[0]
     assert "selected" not in path.read_text()
+
+
+def test_shared_digest_within_independent_slice(rows):
+    spec = SLICES[3]
+    for row in rows:
+        if row["book_slug"] == spec.book and row["chapter_id"] == spec.start:
+            row["input_digest"] = "b" * 64
+    result = evaluate(rows, SLICES)
+    assert not result["passed"]
+    assert not result["groups"]["kl_eval"]["passed"]
+    assert not result["slices"][spec.key]["complete"]
+    assert result["groups"]["kl_dev"]["passed"]
+
+
+def test_fractional_adjudication_boundary():
+    rating = {"reviews": [review(8.2), review(7.2)]}
+    with pytest.raises(ValueError, match="adjudication"):
+        review_score(rating)
+    assert review_score(dict(rating, adjudication=review(7))) == (7, 0)
