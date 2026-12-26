@@ -90,3 +90,15 @@ def test_exact_collision_and_unseen_alias():
     assert alias_collisions(ctx, "Liên Hoa") == [("崔瀺", "魏檗", "Liên Hoa")]
     assert alias_collisions(ctx, "Nam An") == []
     assert review_alias_collisions(ctx, "Nam An") == []
+
+
+def test_alias_collision_with_location_stem_from_another_chunk():
+    ctx = context(
+        魏檗=term("Ngụy Bách", "Lý Nam"),
+        何黄城=term("Huyện Lý Nam", category="location"),
+    )
+    assert count_terms("何黄城", "Lý Nam", ctx)["何黄城"].ambiguous
+    collision = [("魏檗", "何黄城", "Lý Nam")]
+    assert alias_collisions(ctx, "Lý Nam") == collision
+    assert alias_collisions(ctx, "lí nam") == []
+    assert review_alias_collisions(ctx, "lí nam") == collision

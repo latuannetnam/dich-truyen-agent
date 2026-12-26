@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 import jieba.posseg as pseg
 
 from dich_truyen_agent.glossary import find_rejected_alias_usages
-from dich_truyen_agent.models import GlossaryContext
+from dich_truyen_agent.models import GlossaryContext, GlossaryContextTerm
 from dich_truyen_agent.orchestrator.hybrid_quality import (
     _PROPER_NOUN_POS,
     expected_term_forms,
@@ -28,6 +28,13 @@ class TermCount:
 
 def _fold(text: str) -> str:
     return fold_vietnamese_iy(unicodedata.normalize("NFC", text).casefold())
+
+
+def _accepted_forms(term: GlossaryContextTerm) -> set[str]:
+    forms = expected_term_forms(
+        term.translation.strip(), allow_classifier=term.category == "location"
+    )
+    return {_fold(form) for form in forms if form}
 
 
 def _pattern(forms, *, bounded: bool) -> re.Pattern[str]:
@@ -72,12 +79,8 @@ def count_terms(raw: str, vi: str, ctx: GlossaryContext) -> dict[str, TermCount]
         return rows
     owners = defaultdict(set)
     for key, term in ctx.terms.items():
-        forms = expected_term_forms(
-            term.translation.strip(), allow_classifier=term.category == "location"
-        )
-        for form in forms:
-            if form:
-                owners[_fold(form)].add((key, "expected"))
+        for form in _accepted_forms(term):
+            owners[form].add((key, "expected"))
         for alias in term.rejected_aliases:
             if alias.strip() and alias != term.translation:
                 owners[_fold(alias.strip())].add((key, "rejected"))
@@ -110,7 +113,8 @@ def count_terms(raw: str, vi: str, ctx: GlossaryContext) -> dict[str, TermCount]
 def _collision_candidates(chapter_ctx: GlossaryContext):
     names = defaultdict(list)
     for key, term in chapter_ctx.terms.items():
-        names[_fold(term.translation.strip())].append(key)
+        for form in _accepted_forms(term):
+            names[form].append(key)
     for key, term in chapter_ctx.terms.items():
         for alias in sorted(set(term.rejected_aliases)):
             if not alias or alias == term.translation:
