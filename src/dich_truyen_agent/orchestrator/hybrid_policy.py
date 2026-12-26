@@ -205,7 +205,10 @@ def _soft_signals(raw, body):
 
 
 _SOURCE_HEADER = re.compile(
-    r"^[ \t]*(?:#+[ \t]*)?第[ \t]*(?:\d+|[零〇一二两三四五六七八九十百千万]+)[ \t]*[章回]"
+    # Unmarked ordinals can start prose ("第一回见他时"). Only skip them
+    # when the chapter number ends at a clear title delimiter.
+    r"^[ \t]*(?P<marker>#+[ \t]*)?第[ \t]*(?:\d+|[零〇一二两三四五六七八九十百千万]+)[ \t]*[章回]"
+    r"(?(marker)|(?=[\s:：]))"
 )
 
 

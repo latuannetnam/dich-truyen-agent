@@ -200,3 +200,20 @@ def test_reverse_case_collision_never_repairs_exact_rejected_alias():
     q = check("魏檗。", "ngụy bấn.\nNgụy Ban.", names(), chapter_ctx=chapter)
     assert q.status == "FAIL" and q.action == "repair"
     assert [f.target_line for f in q.findings if f.code == "rejected_alias"] == [2]
+
+
+@pytest.mark.parametrize("scope", ["first", "chapter"])
+def test_narrative_opening_does_not_hide_loss_or_terms(scope):
+    raw = "第一回见他时，魏檗" + "甲" * 200 + "\n乙。"
+    q = check(raw, HEADER + "Đây.", names(), scope=scope)
+    assert q.status == "FAIL" and q.reason == "length_ratio"
+    missing = next(f for f in q.findings if f.code == "glossary_adherence_missing")
+    assert missing.source_spans == ((7, 9),)
+
+
+@pytest.mark.parametrize(
+    "heading", ["第一回 见他时", "第1章：见他时", "第一回", "# 第一章见他时"]
+)
+def test_explicit_or_delimited_heading_is_excluded(heading):
+    q = check(heading + "\n" + "甲" * 200, HEADER + "a" * 360, scope="chapter")
+    assert q.status == "PASS" and q.observations["char_ratio"] == 1.8
