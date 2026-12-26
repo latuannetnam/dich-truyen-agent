@@ -4,6 +4,17 @@ import re
 
 CJK_IDEOGRAPH_RE = re.compile(r"[\u4e00-\u9fff]")
 
+EAST_ASIAN_SCRIPT_RE = re.compile(
+    r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff"  # CJK Unified + Ext A + Compat
+    r"\u1100-\u11ff\u3130-\u318f\ua960-\ua97f\uac00-\ud7af\ud7b0-\ud7ff"  # Hangul
+    r"\u3040-\u309f\u30a0-\u30ff\u31f0-\u31ff]"  # Hiragana + Katakana
+)
+BALANCED_RESIDUE_RE = re.compile(
+    EAST_ASIAN_SCRIPT_RE.pattern
+    + r"|[\u3000-\u303f\uff00-\uffef\U00020000-\U0002FA1F\U00030000-\U0003347F"
+    r"\U0001aff0-\U0001afff\U0001b000-\U0001b16f]"
+)
+
 _PUNCT_MAP = str.maketrans(
     {
         "，": ", ",

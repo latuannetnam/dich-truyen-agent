@@ -6,6 +6,8 @@ import re
 import struct
 from typing import BinaryIO
 
+from dich_truyen_agent.text_norm import EAST_ASIAN_SCRIPT_RE
+
 _GGUF_MAGIC = b"GGUF"
 _SUPPORTED_VERSIONS = (2, 3)
 _TOKENS_KEY = "tokenizer.ggml.tokens"
@@ -38,11 +40,6 @@ _FIXED_SCALAR_SIZES: dict[int, int] = {
     _GGUF_TYPE_FLOAT64: 8,
 }
 
-EAST_ASIAN_SCRIPT_RE = re.compile(
-    r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff"  # CJK Unified + Ext A + Compat
-    r"\u1100-\u11ff\u3130-\u318f\ua960-\ua97f\uac00-\ud7af\ud7b0-\ud7ff"  # Hangul
-    r"\u3040-\u309f\u30a0-\u30ff\u31f0-\u31ff]"  # Hiragana + Katakana
-)
 _CJK_VOCAB_RE = EAST_ASIAN_SCRIPT_RE
 _RAW_BYTE_TOKEN_RE = re.compile(r"^<0x[0-9A-Fa-f]{2}>$")
 

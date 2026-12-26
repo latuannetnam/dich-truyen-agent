@@ -13,11 +13,11 @@ import yaml
 
 from dich_truyen_agent.glossary import _find_phrase_lines, find_rejected_alias_usages
 from dich_truyen_agent.models import GlossaryContext
-from dich_truyen_agent.orchestrator.runners.gguf_vocab import EAST_ASIAN_SCRIPT_RE
 from dich_truyen_agent.qa import _find_archaic_modern_pronoun_hits
 from dich_truyen_agent.storage import atomic_write_text
 from dich_truyen_agent.text_norm import (
     CJK_IDEOGRAPH_RE,
+    EAST_ASIAN_SCRIPT_RE,
     normalize_staged_chapter_header,
 )
 

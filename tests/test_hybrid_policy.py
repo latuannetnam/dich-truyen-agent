@@ -1,0 +1,174 @@
+import pytest
+
+from dich_truyen_agent.models import GlossaryContext, GlossaryContextTerm
+from dich_truyen_agent.orchestrator.hybrid_policy import assess
+from dich_truyen_agent.text_norm import normalize_cjk_punctuation
+
+HEADER = "# Chương 1\n\n"
+
+
+@pytest.fixture
+def empty_ctx():
+    return GlossaryContext(chapter_id=1)
+
+
+def check(raw, vi, ctx=None, *, scope="continuation", tone="archaic", **kwargs):
+    ctx = ctx or GlossaryContext(chapter_id=1)
+    return assess(
+        raw,
+        vi,
+        ctx,
+        chapter_ctx=kwargs.pop("chapter_ctx", ctx),
+        tone=tone,
+        scope=scope,
+        **kwargs,
+    )
+
+
+def test_missing_both_dividers_fails(empty_ctx):
+    q = check("甲\n————\n————\n乙", "Một.\nHai.", empty_ctx)
+    assert q.status == "FAIL" and "missing_scene_dividers" in q.codes
+    assert q.findings[0].target_line is None
+    assert normalize_cjk_punctuation("【A 12】 và 【B】") == "[A 12] và [B]"
+    assert check("甲", "【A 12】 và 【B】").status == "PASS"
+
+
+@pytest.mark.parametrize(
+    ("vi", "scope", "code"),
+    [
+        ("", "continuation", "empty_translation"),
+        (HEADER, "chapter", "empty_translation"),
+        ("# Chương 2\n\nĐây.", "first", "bad_header"),
+        (HEADER + HEADER + "Đây.", "chapter", "duplicate_header"),
+        (HEADER + "Đây.", "continuation", "duplicate_header"),
+        ("Một.\n***\nHai.", "continuation", "extra_scene_dividers"),
+    ],
+)
+def test_structure(vi, scope, code):
+    q = check("甲", vi, scope=scope)
+    assert q.status == "FAIL" and code in q.codes
+
+
+@pytest.mark.parametrize("script", ["字", "한", "あ", "カ", "㐀", "𠀀", "Ａ", "〆"])
+def test_residue(script):
+    q = check("甲", "Một.\n" + script)
+    assert q.status == "FAIL" and q.findings[0].target_line == 2
+
+
+@pytest.mark.parametrize("text", ["‘Chào.", "”Chào.“", "“‘Chào.”’", "(Chào.", "[Chào."])
+def test_ordered_pairs(text):
+    assert check("甲。", HEADER + text, scope="chapter").status == "FAIL"
+
+
+def test_boundary_source_and_apostrophe():
+    assert check("甲。", "‘D’Artagnan.’").status == "PASS"
+    assert check("“甲", "“Một").status == "REVIEW"
+    assert check("“甲乙”", HEADER + "“Một\nhai.”", scope="chapter").status == "PASS"
+    assert (
+        "source_unbalanced_quotes"
+        in check("“甲", HEADER + "Một.", scope="chapter").codes
+    )
+    assert check("甲。", "Một").status == "REVIEW"
+    assert check("甲", "Một").status == "PASS"
+
+
+@pytest.mark.parametrize("phrase", ["Anh ta", "Cô ấy", "Chúng tôi"])
+def test_modern(phrase):
+    vi = phrase + " về."
+    q = check("甲。", vi)
+    assert (
+        q.status == "REVIEW" and q.action == "repair" and q.findings[0].target_line == 1
+    )
+    assert check("甲。", vi, repaired=True).status == "FAIL"
+    assert check("甲。", vi, tone="modern").status == "PASS"
+    assert check("甲。", "Tôi luyện thép.").status == "PASS"
+    assert (
+        check(
+            "甲。", HEADER.replace("1", "1: " + phrase) + "Một.", scope="first"
+        ).status
+        == "PASS"
+    )
+
+
+def names(collision=False):
+    terms = {
+        "魏檗": GlossaryContextTerm(
+            translation="Ngụy Bách", category="character", rejected_aliases=["Ngụy Bấn"]
+        )
+    }
+    if collision:
+        terms["乙"] = GlossaryContextTerm(translation="Ngụy Bấn", category="character")
+    return GlossaryContext(chapter_id=1, terms=terms)
+
+
+@pytest.mark.parametrize(
+    ("n", "hits", "status"), [(1, 0, "REVIEW"), (17, 1, "REVIEW"), (4, 2, "PASS")]
+)
+def test_unlocked_character(n, hits, status):
+    q = check("魏檗。" * n, "Ngụy Bách. " * hits + "Về.", names())
+    assert q.status == status
+    if status == "REVIEW":
+        assert q.findings[0].evidence["n_expected"] == hits
+        assert len(q.findings[0].source_spans) == n
+        assert q.findings[0].target_line is None
+
+
+def test_precedence():
+    vi = "Anh ta về.\nNgụy Bấn."
+    q = check("魏檗。", vi, names())
+    assert q.status == "FAIL" and q.reason == "rejected_alias"
+    assert check("魏檗。", vi, names(), cut=True).action == "resplit"
+    q = check("魏檗。", vi, names(), chapter_ctx=names(True), cut=True)
+    assert (
+        q.status == "FAIL"
+        and q.reason == "glossary_alias_collision"
+        and q.action == "block"
+    )
+    assert q.findings[0].target_line == 2
+    q = check("魏檗。", "ngụy bấn.", names(), chapter_ctx=names(True))
+    assert q.status == "REVIEW" and q.action == "review"
+
+
+def test_hard_length_and_observations():
+    for length in (299, 1201):
+        assert "length_ratio" in check("甲" * 200, "a" * length).codes
+    assert "dropped_content" in check("甲" * 1000, "a" * 2199).codes
+    raw = "\n".join(["甲" * 125] * 8)
+    assert "dropped_content" in check(raw, "a" * 3000).codes
+    q = check(raw, "\n".join(["a" * 460] * 6))
+    assert q.status == "PASS" and not q.codes
+    assert q.observations["low_char_ratio"] and q.observations["low_paragraph_ratio"]
+
+
+def test_soft_signals_never_authorize_repair():
+    for raw, vi, code in [
+        ("她来了。", "Hắn đến.", "suspected_gender"),
+        ("他来了。", "Nàng đến.", "suspected_gender"),
+        ("甲" * 200, "a" * 319 + ".", "low_length_ratio"),
+    ]:
+        q = check(raw, vi, repaired=True)
+        assert q.status == "REVIEW" and q.action == "review" and code in q.codes
+    assert check("他与她。", "Hắn và nàng.").status == "PASS"
+
+
+def test_ambiguous_name_and_header_exclusion():
+    ctx = names()
+    ctx.terms["乙"] = ctx.terms["魏檗"]
+    q = check("魏檗。乙。", "Ngụy Bách.", ctx)
+    assert q.status == "REVIEW" and "ambiguous_term" in q.codes
+    q = check("魏檗。", "# Chương 1: Ngụy Bách\n\nĐây.", names(), scope="chapter")
+    assert q.status == "REVIEW" and q.findings[0].evidence["n_expected"] == 0
+
+
+def test_fresh_repair_and_line_number():
+    q = check("甲。", HEADER + "Một.\nAnh ta về.", scope="chapter")
+    assert q.findings[0].target_line == 4
+    assert (
+        check("甲。", HEADER + "Một.\nHắn về.", scope="chapter", repaired=True).status
+        == "PASS"
+    )
+    assert check("甲。", "Anh ta về. 한", repaired=False).status == "FAIL"
+
+
+def test_nonfinal_divider_is_not_a_chapter_trailer():
+    assert check("甲\n乙\n————", "Một.\nHai.\n————").status == "PASS"

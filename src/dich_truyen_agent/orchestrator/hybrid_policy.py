@@ -1,0 +1,332 @@
+"""Pure balanced checks. No runner, retry budget or promotion state lives here."""
+
+from dataclasses import dataclass, field
+import re
+from typing import Literal
+
+from dich_truyen_agent.glossary import find_rejected_alias_usages
+from dich_truyen_agent.models import GlossaryContext
+from dich_truyen_agent.qa import (
+    _RAW_TERMINAL_PUNCT,
+    _VI_TERMINAL_PUNCT,
+    _strip_terminal_wrappers,
+)
+from dich_truyen_agent.text_norm import BALANCED_RESIDUE_RE, normalize_cjk_punctuation
+from .hybrid_quality import (
+    _cjk_count,
+    _count_prose_paragraphs,
+    _count_scene_dividers,
+    verify_chunk_translation,
+)
+from .hybrid_terms import alias_collisions, review_alias_collisions, count_terms
+
+Action = Literal["block", "resplit", "escalate", "repair", "review", "accept"]
+
+
+@dataclass(frozen=True)
+class Finding:
+    code: str
+    severity: Literal["FAIL", "REVIEW"]
+    action: Action
+    target_line: int | None = None
+    evidence: dict[str, object] = field(default_factory=dict)
+    source_spans: tuple[tuple[int, int], ...] = ()
+
+
+@dataclass(frozen=True)
+class QualityDecision:
+    status: Literal["PASS", "REVIEW", "FAIL"]
+    findings: tuple[Finding, ...]
+    action: Action
+    reason: str
+    observations: dict[str, float | bool]
+
+    @property
+    def codes(self) -> tuple[str, ...]:
+        return tuple(dict.fromkeys(f.code for f in self.findings))
+
+
+def _decide(findings, observations):
+    if not findings:
+        return QualityDecision("PASS", (), "accept", "clean", observations)
+    priority = ("block", "resplit", "escalate", "repair", "review")
+    findings.sort(key=lambda f: (f.severity == "REVIEW", priority.index(f.action)))
+    top = findings[0]
+    return QualityDecision(
+        top.severity, tuple(findings), top.action, top.code, observations
+    )
+
+
+_PAIRS = {
+    "“": "”",
+    "‘": "’",
+    "(": ")",
+    "[": "]",
+    "{": "}",
+    "「": "」",
+    "『": "』",
+    "（": "）",
+    "【": "】",
+}
+_HEADER = re.compile(r"^\s*#+\s*(?:Chương|Chuong)\b", re.I)
+
+
+def _unpaired(text):
+    stack = []
+    for number, line in enumerate(text.splitlines(), 1):
+        for i, ch in enumerate(line):
+            if (
+                ch in "’'"
+                and i
+                and line[i - 1].isalnum()
+                and line[i + 1 : i + 2].isalnum()
+            ):
+                continue
+            if stack and ch == stack[-1][0]:
+                stack.pop()
+            elif ch in _PAIRS or ch in "\"'":
+                stack.append((_PAIRS.get(ch, ch), number))
+            elif ch in _PAIRS.values():
+                return number
+    return stack[-1][1] if stack else None
+
+
+def _observations(raw, body):
+    cjk = _cjk_count(raw)
+    if cjk < 200:
+        return {}
+    ratio = len(body.strip()) / cjk
+    result = {"char_ratio": ratio, "low_char_ratio": ratio < 2.90}
+    paragraphs = _count_prose_paragraphs(raw)
+    if paragraphs >= 8:
+        fraction = _count_prose_paragraphs(body) / paragraphs
+        result.update(paragraph_ratio=fraction, low_paragraph_ratio=fraction < 0.78)
+    return result
+
+
+def _terms(raw, vi, body, chapter_ctx):
+    blocked = set()
+    for code, collisions, severity, action in (
+        (
+            "glossary_alias_collision",
+            alias_collisions(chapter_ctx, vi),
+            "FAIL",
+            "block",
+        ),
+        (
+            "folded_alias_collision",
+            review_alias_collisions(chapter_ctx, vi),
+            "REVIEW",
+            "review",
+        ),
+    ):
+        for key, owner, alias in collisions:
+            evidence = {"term": key, "owner": owner, "alias": alias}
+            if action == "block":
+                blocked.add((key, alias))
+                for number in _matching_lines(vi, alias) or [None]:
+                    yield Finding(code, severity, action, number, evidence)
+            else:
+                yield Finding(code, severity, action, evidence=evidence)
+
+    for usage in find_rejected_alias_usages(chapter_ctx, vi):
+        if (usage["term"], usage["rejected_alias"]) in blocked:
+            continue
+        numbers = _matching_lines(vi, usage["rejected_alias"])
+        if not numbers:
+            yield Finding("rejected_alias", "FAIL", "escalate", evidence=usage)
+        for number in numbers:
+            yield Finding("rejected_alias", "FAIL", "repair", number, usage)
+
+    for key, row in count_terms(raw, body, chapter_ctx).items():
+        evidence = {
+            "term": key,
+            "n_src": row.n_src,
+            "n_expected": row.n_expected,
+            "n_rejected": row.n_rejected,
+            "target_lines": row.target_lines,
+            "ambiguous": row.ambiguous,
+        }
+        if row.n_rejected:
+            # Exact aliases are already localized above. Fold-only matches
+            # provide evidence but never justify a broad replacement.
+            if not any(
+                _matching_lines(vi, a)
+                for a in chapter_ctx.terms[key].rejected_aliases
+                if a
+            ):
+                yield Finding(
+                    "suspected_alias",
+                    "REVIEW",
+                    "review",
+                    evidence=evidence,
+                    source_spans=tuple(row.source_spans),
+                )
+        if row.n_expected == 0 or (row.n_src >= 2 and 2 * row.n_expected < row.n_src):
+            yield Finding(
+                "ambiguous_term" if row.ambiguous else "glossary_adherence_missing",
+                "REVIEW",
+                "review",
+                evidence=evidence,
+                source_spans=tuple(row.source_spans),
+            )
+
+
+def _matching_lines(vi, alias):
+    pattern = re.compile(rf"(?<!\w){re.escape(alias)}(?!\w)")
+    return [i for i, line in enumerate(vi.splitlines(), 1) if pattern.search(line)]
+
+
+def _soft_signals(raw, body):
+    # Reuse QA's short-output signal independently of the 2.90/78% experiment.
+    if _cjk_count(raw) >= 100:
+        ratio = len(body.strip()) / len(raw.strip())
+        if 1.5 <= ratio < 1.8:
+            yield Finding(
+                "low_length_ratio", "REVIEW", "review", evidence={"ratio": ratio}
+            )
+
+    # A single conflicting opening subject is a suspicion only. Never persist
+    # a gender assignment or infer alignment in a multi-speaker passage.
+    subject = re.match(r"\s*([她他])(?!们)", raw)
+    if subject and len(re.findall("[她他]", raw)) == 1:
+        opposite = "hắn" if subject[1] == "她" else "nàng"
+        hit = re.match(rf"\s*({opposite})\b", body, re.I)
+        if hit:
+            yield Finding(
+                "suspected_gender",
+                "REVIEW",
+                "review",
+                body.count("\n", 0, hit.start(1)) + 1,
+                {"pronoun": hit[1]},
+                (subject.span(1),),
+            )
+
+
+def assess(
+    raw: str,
+    vi: str,
+    ctx: GlossaryContext,
+    *,
+    chapter_ctx: GlossaryContext,
+    tone: str,
+    scope: str,
+    cut: bool = False,
+    repaired: bool = False,
+) -> QualityDecision:
+    """Evaluate a candidate afresh. The caller supplies the runner's cut signal."""
+    if scope not in {"first", "continuation", "chapter"}:
+        raise ValueError("invalid quality scope")
+    # Only whole chapters should lose orphan trailing dividers. A chunk's
+    # last line may still be an interior scene boundary after assembly.
+    if scope == "chapter":
+        vi = normalize_cjk_punctuation(vi)
+    else:
+        vi = "\n".join(normalize_cjk_punctuation(line) for line in vi.splitlines())
+    lines = vi.splitlines()
+    continuation = scope == "continuation"
+    has_header = bool(lines and not continuation and _HEADER.match(lines[0]))
+    # Preserve normalized line numbers while excluding title text from body checks.
+    body = "\n" + "\n".join(lines[1:]) if has_header else vi
+    ver = verify_chunk_translation(
+        raw,
+        vi,
+        ctx,
+        is_continuation=continuation,
+        style_tone=tone,
+        chapter_id=ctx.chapter_id,
+    )
+    findings = list(_terms(raw, vi, body, chapter_ctx))
+    if cut:
+        findings.append(Finding("cut", "FAIL", "resplit"))
+    if not body.strip():
+        findings.append(Finding("empty_translation", "FAIL", "resplit"))
+    for reason in ver.reasons:
+        if reason.startswith("length_ratio:"):
+            findings.append(
+                Finding(
+                    "length_ratio",
+                    "FAIL",
+                    "resplit",
+                    evidence={"ratio": len(vi.strip()) / len(raw.strip())},
+                )
+            )
+    if ver.dropped_content:
+        findings.append(Finding("dropped_content", "FAIL", "resplit"))
+    if not ver.header_ok and lines:
+        findings.append(Finding("bad_header", "FAIL", "repair", 1))
+    for number, line in enumerate(lines, 1):
+        if (number > 1 or continuation) and _HEADER.match(line):
+            findings.append(Finding("duplicate_header", "FAIL", "repair", number))
+        if match := BALANCED_RESIDUE_RE.search(line):
+            findings.append(
+                Finding(
+                    "cjk_residue",
+                    "FAIL",
+                    "repair",
+                    number,
+                    {"character": match.group()},
+                )
+            )
+    for bad in ver.bad_lines:
+        for reason in bad["reason"].split(";"):
+            if reason.startswith("modern_pronoun:"):
+                findings.append(
+                    Finding(
+                        "modern_pronoun",
+                        "FAIL" if repaired else "REVIEW",
+                        "escalate" if repaired else "repair",
+                        bad["line"],
+                        {"phrase": reason.partition(":")[2]},
+                    )
+                )
+
+    expected = _count_scene_dividers(raw)
+    actual = _count_scene_dividers(body)
+    if actual != expected:
+        code = "missing_scene_dividers" if actual < expected else "extra_scene_dividers"
+        findings.append(
+            Finding(
+                code,
+                "FAIL",
+                "escalate",
+                evidence={"expected": expected, "actual": actual},
+            )
+        )
+
+    source_line = _unpaired(raw)
+    if source_line:
+        findings.append(
+            Finding(
+                "source_unbalanced_quotes",
+                "REVIEW",
+                "review",
+                evidence={"source_line": source_line},
+            )
+        )
+    if line := _unpaired(body):
+        defer = scope != "chapter" and bool(source_line)
+        findings.append(
+            Finding(
+                "unbalanced_quotes",
+                "REVIEW" if defer else "FAIL",
+                "review" if defer else "repair",
+                line,
+            )
+        )
+    findings.extend(_soft_signals(raw, body))
+    end = _strip_terminal_wrappers(body)
+    if (
+        end
+        and not end.endswith(_VI_TERMINAL_PUNCT)
+        and _strip_terminal_wrappers(raw).endswith(_RAW_TERMINAL_PUNCT)
+    ):
+        findings.append(
+            Finding(
+                "missing_terminal_punctuation",
+                "REVIEW",
+                "review",
+                len(body.rstrip().splitlines()),
+            )
+        )
+    return _decide(findings, _observations(raw, body))
