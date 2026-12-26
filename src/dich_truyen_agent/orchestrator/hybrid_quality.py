@@ -81,7 +81,7 @@ _NUCLEAR_IY_SYLLABLE_RE = re.compile(
     r"(?<!\w)(qu|ngh|ng|nh|ch|gh|gi|kh|ph|th|tr|[bcdđghklmnpqrstvx])([iíìỉĩịyýỳỷỹỵ])(?!\w)",
     re.IGNORECASE,
 )
-_QUOTE_PAIRS = (("“", "”"), ("「", "」"), ("『", "』"))
+SOURCE_QUOTE_PAIRS = (("“", "”"), ("「", "」"), ("『", "』"))
 _DOUBLE_QUOTE_CHARS = frozenset(('"', "“", "”"))
 _MAX_QUOTE_BAD_LINES = 6
 _PROPER_NOUN_POS = frozenset({"nr", "ns", "nz", "nt"})
@@ -174,7 +174,7 @@ def _cjk_count(text: str) -> int:
 
 
 def _update_quote_depth(text: str, depth: dict[str, int]) -> None:
-    for open_q, close_q in _QUOTE_PAIRS:
+    for open_q, close_q in SOURCE_QUOTE_PAIRS:
         depth[open_q] = max(
             0, depth.get(open_q, 0) + text.count(open_q) - text.count(close_q)
         )
@@ -261,7 +261,7 @@ def strip_duplicate_continuation_header(text: str) -> str:
     return _DUP_HEADER_RE.sub("", text, count=1)
 
 
-def _is_divider_line(line: str) -> bool:
+def is_scene_divider_line(line: str) -> bool:
     return bool(_EMDASH_DIVIDER_RE.match(line) or _ALT_DIVIDER_RE.match(line))
 
 
@@ -269,12 +269,12 @@ def _count_prose_paragraphs(text: str) -> int:
     return sum(
         1
         for line in re.split(r"\r?\n+", text)
-        if line.strip() and not _is_divider_line(line)
+        if line.strip() and not is_scene_divider_line(line)
     )
 
 
 def _count_scene_dividers(text: str) -> int:
-    return sum(1 for line in text.splitlines() if _is_divider_line(line))
+    return sum(1 for line in text.splitlines() if is_scene_divider_line(line))
 
 
 def normalize_scene_dividers(raw_text: str, translated_text: str) -> str:
