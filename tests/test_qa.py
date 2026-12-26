@@ -1219,3 +1219,25 @@ def test_quality_warning_pauses_auto_approve(balanced_qa):
     )
     outcome = GraphRunner(WorkspaceOps(), MockRunner(), config).run()
     assert outcome.status == "paused" and outcome.pending_approval == "qa_approval"
+
+
+@pytest.mark.parametrize("tag", ["!!bool", "!!timestamp"])
+@pytest.mark.parametrize(
+    ("filename", "code"),
+    [
+        ("hybrid-quality-warnings.yaml", "invalid_quality_sidecar"),
+        ("glossary-adherence-warnings.yaml", "invalid_adherence_sidecar"),
+    ],
+)
+def test_invalid_yaml_constructor_is_read_only_qa_error(
+    balanced_qa, tag, filename, code
+):
+    wf, sidecar, _ = balanced_qa
+    path = sidecar.with_name(filename)
+    raw = f"chapters: {tag} invalid\n".encode()
+    path.write_bytes(raw)
+    report = run_qa_check(wf.root)
+    assert [(f.details.get("code"), f.severity) for f in report.findings] == [
+        (code, "error")
+    ]
+    assert path.read_bytes() == raw

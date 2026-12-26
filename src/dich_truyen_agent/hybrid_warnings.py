@@ -83,6 +83,11 @@ def _read(root: Path, relative: str):
         return {"chapters": {}}, None
     try:
         data = yaml.load(raw, Loader=_UniqueLoader)
+    except Exception as exc:
+        # Explicit YAML tags can raise constructor-specific exceptions outside
+        # YAMLError (e.g. KeyError for !!bool, AttributeError for !!timestamp).
+        raise ValueError(f"invalid warning sidecar: {relative}") from exc
+    try:
         if not isinstance(data, dict) or not isinstance(data.get("chapters"), dict):
             raise ValueError
         if relative == QUALITY and set(data) != {"chapters"}:
@@ -110,7 +115,6 @@ def _read(root: Path, relative: str):
     except (
         ValueError,
         TypeError,
-        yaml.YAMLError,
         RecursionError,
         OverflowError,
     ) as exc:
