@@ -1,0 +1,7 @@
+# Upload only tools/phase3_sft/ for Cloud Build Docker builds (never books/, .env, .tmp/, .venv/).
+*
+!tools/
+!tools/phase3_sft/
+!tools/phase3_sft/**
+tools/phase3_sft/**/__pycache__/
+tools/phase3_sft/**/*.pyc
