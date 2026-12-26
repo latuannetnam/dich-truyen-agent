@@ -1,0 +1,533 @@
+"""Run one isolated benchmark slice. Only private artifacts contain chapter text."""
+
+from collections import defaultdict
+from collections.abc import Callable
+from contextlib import contextmanager
+from copy import copy
+from dataclasses import asdict
+from hashlib import sha256
+import inspect
+import json
+from pathlib import Path
+import re
+import subprocess
+from time import monotonic
+from unittest.mock import patch
+from uuid import uuid4
+
+from dich_truyen_agent.orchestrator import hybrid
+from dich_truyen_agent.orchestrator.models import OrchestratorConfig
+from dich_truyen_agent.orchestrator.orchestrator import BookOrchestrator
+from dich_truyen_agent.storage import sha256_file
+from tools.hybrid_benchmark import workspace as ws
+from tools.hybrid_benchmark.manifest import (
+    SliceSpec,
+    default_slices,
+    guard_open,
+    manifest_digest,
+)
+
+
+def _digest(value):
+    return sha256(
+        json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+
+
+def _save(path, data):
+    with ws._straight(path).open("x", encoding="utf8") as stream:
+        json.dump(data, stream, indent=2)
+    return path
+
+
+def _load(path):
+    return json.loads(ws._straight(path).read_text(encoding="utf8"))
+
+
+def record_stage(root: Path, book: str, chapter: int, stage: str, text: str) -> Path:
+    if chapter < 1 or not all(
+        re.fullmatch("[a-z0-9][a-z0-9_-]*", part) for part in (book, stage)
+    ):
+        raise ValueError("invalid artifact key")
+    path = ws._straight(root / "private" / book / str(chapter) / f"{stage}.txt")
+    if not path.is_relative_to(ws._straight(ws.PROJECT_ROOT / ".tmp-bench")):
+        raise ValueError("private artifact outside benchmark")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("x", encoding="utf8", newline="") as stream:
+        stream.write(text)
+    return path
+
+
+def summarize_calls(calls: list[dict]) -> dict:
+    """Normalized input_tokens already includes cached tokens."""
+    unique = {}
+    for call in calls:
+        key = call.get("id")
+        if not key or unique.setdefault(key, call) != call:
+            raise ValueError("missing or conflicting invocation id")
+    totals = {}
+    for name, backend in (("agy", "agy"), ("local", "llama_server")):
+        group = [c for c in unique.values() if c["backend"] == backend]
+        totals[name + "_calls"] = len(group)
+        for suffix, fields in (
+            ("total", ("input_tokens", "output_tokens")),
+            ("cached", ("cached_tokens",)),
+            ("input", ("input_tokens",)),
+            ("output", ("output_tokens",)),
+        ):
+            values = [c.get(k) for c in group for k in fields]
+            totals[name + "_" + suffix] = (
+                sum(values)
+                if values and all(type(v) is int and v >= 0 for v in values)
+                else None
+            )
+    return totals
+
+
+def _call(inv):
+    out = {
+        k: inv[k]
+        for k in (
+            "id",
+            "phase",
+            "subphase",
+            "chapter_id",
+            "attempt",
+            "status",
+            "model",
+            "duration_seconds",
+            "source_span",
+            "chunk_index",
+            "agy_tail",
+            "llm_call_count",
+        )
+        if k in inv
+    }
+    usage = inv.get("usage") or {}
+    backend = inv.get("backend", "agy")
+    cached = usage.get("cache_read_tokens")
+    prompt = usage.get("input_tokens")
+    # Agy stream exposes uncached input separately. llama reports inclusive input.
+    if backend == "agy":
+        prompt = (
+            prompt + cached if type(prompt) is int and type(cached) is int else None
+        )
+    if prompt == 0 and usage.get("output_tokens") == 0:
+        # Some runners fill absent usage with an all-zero record.
+        prompt = cached = None
+        usage = {}
+    out.update(
+        backend=backend,
+        input_tokens=prompt,
+        cached_tokens=cached,
+        output_tokens=usage.get("output_tokens"),
+    )
+    return out
+
+
+def _spans(raw, chunks):
+    cursor = 0
+    spans = []
+    for chunk in chunks:
+        # The legacy paragraph splitter may collapse blank lines.
+        start = None
+        for line in chunk.splitlines():
+            if not line:
+                continue
+            pos = raw.index(line, cursor)
+            if start is None:
+                start = pos
+            cursor = pos + len(line)
+        spans.append([cursor if start is None else start, cursor])
+    return spans
+
+
+class StageCollector:
+    def __init__(self, root, book):
+        self.root = root
+        self.book = book
+        self.artifacts = defaultdict(dict)
+        self.pending = {}
+        self.attempts = defaultdict(int)
+        self.replay_calls = []
+        self.replaying = False
+        self.replayed = set()
+        self.meta = {}
+
+    def save(self, cid, stage, text):
+        path = record_stage(
+            self.root, self.book, cid, f"attempt-{self.attempts[cid]}-{stage}", text
+        )
+        return path.relative_to(self.root).as_posix()
+
+    def __call__(self, event, pipe, **data):
+        if event == "chapter":
+            cid = self.cid = data["chapter"]
+            self.attempts[cid] += 1
+            self.artifacts[cid] = {}
+            self.spans = _spans(data["raw"], data["chunks"])
+            self.before = []
+            self.after = []
+            self.inputs = data
+            self.meta = {}
+        elif event == "chunk":
+            self.idx = data["index"]
+            self.meta = dict(
+                chunk_index=self.idx,
+                source_span=self.spans[self.idx],
+                agy_tail=data["agy_tail"],
+            )
+        elif event == "crash":
+            pipe.tracer.record_invocation(
+                dict(
+                    phase="chapter_translation",
+                    backend="llama_server",
+                    status="crashed",
+                    chapter_id=self.cid,
+                    **self.meta,
+                )
+            )
+        elif event == "call":
+            inv = data["inv"]
+            if inv.get("backend") == "llama_server" and inv.get("usage"):
+                raw = getattr(data.get("res"), "raw_usage", {}) or {}
+                usage = inv["usage"]
+                if not usage["cache_read_tokens"] and "cached_tokens" not in (
+                    raw.get("prompt_tokens_details") or {}
+                ):
+                    usage["cache_read_tokens"] = None
+                if not usage["input_tokens"] and "prompt_tokens" not in raw:
+                    usage["input_tokens"] = None
+                if not usage["output_tokens"] and "completion_tokens" not in raw:
+                    usage["output_tokens"] = None
+            if inv.get("chapter_id") == getattr(self, "cid", None) and (
+                inv["phase"] == "chunk_escalation"
+                or inv.get("subphase")
+                in ("chunk", "translate", "local_repair", "post_agy_repair")
+            ):
+                inv.update(self.meta)
+        elif event in ("normalized", "processed"):
+            self.save(self.cid, f"chunk-{self.idx}-{event}", data["text"])
+            if event == "normalized":
+                self.before.append(data["text"])
+            elif (
+                not data["accepted"]
+                and not self.replaying
+                and self.cid not in self.pending
+            ):
+                # Freeze before any agy rescue can update the glossary or tail.
+                contexts = [
+                    hybrid.build_chapter_glossary_context(
+                        pipe.workspace_root, self.cid, c
+                    )
+                    for c in self.inputs["chunks"]
+                ]
+                self.pending[self.cid] = (pipe, self.inputs, contexts)
+        elif event == "accepted":
+            self.after.append(data["text"])
+            if len(self.after) == len(self.spans):
+                for key, parts in (("normalized", self.before), ("local", self.after)):
+                    joined = hybrid.normalize_cjk_punctuation(
+                        "\n\n".join(s.strip() for s in parts)
+                    )
+                    joined = hybrid.normalize_staged_chapter_header(joined, self.cid)
+                    self.artifacts[self.cid][key] = self.save(self.cid, key, joined)
+                self.pending.pop(self.cid, None)
+
+    def record_invocation(self, inv):
+        self.replay_calls.append(_call(dict(inv, id=str(uuid4()))))
+
+    def replay(self):
+        """A separate local-only pass after operational timing. No staging, agy or promotion."""
+        self.replaying = True
+        for cid, (original, inputs, contexts) in list(self.pending.items()):
+            pipe = copy(original)
+            pipe.hs = hybrid._ensure_hybrid_summary(
+                original.tracer.summary.model_copy(deep=True), "hybrid"
+            )
+            pipe.tracer = self
+            pipe._wall_samples = []
+            pipe._decode_samples = []
+            pipe._llama_started = False
+            pipe._consecutive_crashes = 0
+            self("chapter", pipe, **inputs)
+            tail = inputs["tail"]
+            style = inputs["style"]
+            try:
+                if pipe._ensure_llama_started():
+                    continue
+                self.replayed.add(cid)
+                for idx, (raw, ctx) in enumerate(
+                    zip(inputs["chunks"], contexts, strict=True)
+                ):
+                    self("chunk", pipe, index=idx, agy_tail=False)
+                    text, ver, _, stop = pipe._local_chunk(
+                        cid,
+                        raw,
+                        ctx,
+                        hybrid._format_local_glossary_compact(ctx),
+                        inputs["glossary"],
+                        tail,
+                        idx > 0,
+                        inputs["chunked"],
+                        style,
+                        str(style.get("tone") or ""),
+                    )
+                    if stop or ver is None:
+                        break
+                    text, _ = hybrid.replace_residual_multiword_rejected_aliases(
+                        text, ctx
+                    )
+                    self("accepted", pipe, text=text)
+                    tail = text[-hybrid.LOCAL_CHUNK_PREV_TAIL_CHARS :]
+            finally:
+                pipe.llama_manager.stop()
+
+
+@contextmanager
+def observe(observer):
+    original = hybrid.HybridTranslationPipeline.__init__
+
+    def create(self, **kwargs):
+        if kwargs["workspace_root"] == observer.root:
+            kwargs["observer"] = observer
+        return original(self, **kwargs)
+
+    with patch.object(hybrid.HybridTranslationPipeline, "__init__", create):
+        yield
+
+
+def _config(clone, branch, env_file):
+    cls = OrchestratorConfig
+    global_model, translation = cls.resolve_models(env_file=env_file)
+    fallback, explicit = cls.resolve_fallback_model(env_file=env_file)
+    floor, weekly, wait = cls.resolve_quota_settings(env_file=env_file)
+    settings = cls.resolve_hybrid_settings(
+        explicit_engine="hybrid" if branch == "L0" else "agy", env_file=env_file
+    )
+    if "hybrid_quality_profile" in cls.model_fields:
+        settings["hybrid_quality_profile"] = "legacy"
+    return cls(
+        workspace_root=clone,
+        start_at="translate",
+        stop_after="translate",
+        global_model=global_model,
+        translation_model=translation,
+        escalation_model=cls.resolve_escalation_model(env_file=env_file),
+        fallback_model=fallback,
+        fallback_model_explicit=explicit,
+        batch_size=cls.resolve_batch_size(env_file=env_file),
+        quota_floor_5h=floor,
+        quota_floor_weekly=weekly,
+        quota_auto_wait_5h=wait,
+        **settings,
+    )
+
+
+def _start(config):
+    outcome = BookOrchestrator().start(config)
+    if outcome.status != "completed":
+        raise RuntimeError(
+            f"benchmark {outcome.run_id}: {outcome.status} ({outcome.error_code})"
+        )
+
+
+def _snapshot(source, output, spec, native):
+    directory = source / "checkpoints" / "glossary-snapshots"
+    if spec.snapshot != "seed-0003.yaml":
+        return directory / spec.snapshot
+    index = ws._straight(output / "seed.json")
+    if index.exists():
+        path = ws._straight(output / _load(index)["snapshot"])
+        if not path.is_relative_to(output.absolute()) or path.name != spec.snapshot:
+            raise ValueError("invalid seed index")
+        return path
+    historical = directory / "chapter-0003.yaml"
+    if historical.exists():
+        return historical
+    output.mkdir(parents=True, exist_ok=True)
+    # Exclusive reservation prevents simultaneous branches from generating different seeds.
+    lock = ws._straight(output / "seed.lock")
+    with lock.open("x"):
+        pass
+    try:
+        if index.exists():
+            return _snapshot(source, output, spec, native)
+        path = ws.bootstrap_seed(source, output, native)
+        _save(index, {"snapshot": path.relative_to(output.absolute()).as_posix()})
+        return path
+    finally:
+        lock.unlink()
+
+
+def _guard(spec, branch, source, output, frozen_digest, manifest):
+    if branch not in {"L0", "A"}:
+        raise ValueError("benchmark variant is not implemented")
+    digest = manifest_digest(manifest)
+    if (
+        spec not in manifest
+        or tuple(row for row in manifest if row.group == "kl_dev")
+        != default_slices()[:3]
+    ):
+        raise ValueError("slice outside approved development manifest")
+    ws.check_target(source, output, output / f"event-{uuid4()}.json")
+    actual = None
+    locked = None
+    if spec.group != "kl_dev" or frozen_digest is not None:
+        if not frozen_digest:
+            raise ValueError("independent slice requires freeze")
+        freeze = _load(output / "freeze.json")
+        actual = _digest(_load(output / "candidate.json"))
+        if freeze.get("invalidated") or freeze.get("config_digest") != actual:
+            raise ValueError("invalid configuration freeze")
+        locked = freeze.get("manifest_digest")
+    guard_open(
+        spec,
+        branch,
+        frozen_digest=frozen_digest,
+        actual_digest=actual or "",
+        frozen_manifest_digest=locked,
+        actual_manifest_digest=digest,
+        record_event=lambda event: _save(output / f"open-{uuid4()}.json", event),
+    )
+    return digest
+
+
+def _manifest(spec, branch, clone, snapshot, config, digest):
+    rows = ws._prefix(clone, spec.end, spec.start)
+    inputs = {
+        "snapshot": sha256_file(snapshot),
+        "style": sha256_file(clone / "style.yaml"),
+        "glossary": sha256_file(clone / "glossary.yaml"),
+        "stop_list": sha256_file(clone / ws.STOP_LIST)
+        if (clone / ws.STOP_LIST).is_file()
+        else None,
+        "predecessor": rows[spec.predecessor - 1]["translation"]["sha256"],
+        "raw": [row["raw"]["sha256"] for row in rows[spec.start - 1 :]],
+    }
+    settings = config.model_dump(
+        mode="json", exclude={"workspace_root", "run_id", "llama_url"}
+    )
+    files = {}
+    for key in ("llama_bin", "llama_model", "llama_mtp_model", "llama_lora"):
+        value = settings.pop(key)
+        files[key] = sha256_file(Path(value)) if value and branch == "L0" else None
+    if branch == "L0" and not all(
+        files[k] for k in ("llama_bin", "llama_model", "llama_mtp_model")
+    ):
+        raise ValueError("L0 requires explicit server, model and MTP paths")
+    revision = subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], cwd=Path(__file__).parent, text=True
+    ).strip()
+    return dict(
+        slice=asdict(spec),
+        branch=branch,
+        run_id=config.run_id,
+        manifest_digest=digest,
+        revision=revision,
+        inputs=inputs,
+        input_digest=_digest(inputs),
+        settings=settings,
+        file_hashes=files,
+        template=sha256_file(Path(inspect.getfile(hybrid.LlamaServerRunner))),
+        seed=None,
+        reconstructed_seed=snapshot.name == "seed-0003.yaml",
+        sampling=dict(temperature=0.2, top_p=0.95, top_k=64, min_p=0.05)
+        if branch == "L0"
+        else None,
+    )
+
+
+def run_slice(
+    spec: SliceSpec,
+    branch: str,
+    workspace: Path,
+    output: Path,
+    *,
+    frozen_digest: str | None = None,
+    manifest: tuple[SliceSpec, ...] | None = None,
+    env_file: Path | None = None,
+    run_native: Callable[[Path], None] | None = None,
+) -> Path:
+    """Use a shared private output root and a read-only source book directory."""
+    output = output.absolute()
+    digest = _guard(
+        spec,
+        branch,
+        workspace,
+        output,
+        frozen_digest,
+        default_slices() if manifest is None else manifest,
+    )
+    native = run_native or (lambda target: _start(_config(target, "A", env_file)))
+    snapshot = _snapshot(workspace, output, spec, native)
+    clone = ws.prepare_slice(workspace, output, spec, snapshot)
+    config = _config(clone, branch, env_file)
+    evidence = _manifest(spec, branch, clone, snapshot, config, digest)
+    _save(clone.parent / "manifest.json", evidence)
+    observer = StageCollector(clone, spec.book)
+    begin = monotonic()
+    with observe(observer):
+        _start(config)
+    elapsed = monotonic() - begin
+    trace = _load(clone / "reports" / "runs" / config.run_id / "run_summary.json")
+    calls = [_call(inv) for inv in trace["invocations"]]
+    waits = [
+        event.get("actual_seconds", event.get("wait_seconds"))
+        for event in trace.get("quota_wait_events", [])
+    ]
+    wait = sum(waits) if all(isinstance(t, (float, int)) for t in waits) else None
+    records = ws._prefix(clone, spec.end, spec.end + 1)
+    replay_start = monotonic()
+    observer.replay()
+    replay_time = monotonic() - replay_start
+    rows = []
+    for rec in records[spec.start - 1 :]:
+        cid = rec["chapter_id"]
+        final = (clone / rec["translation"]["canonical_path"]).read_text(
+            encoding="utf8"
+        )
+        raw = (clone / rec["raw"]["canonical_path"]).read_text(encoding="utf8")
+        for call in calls:
+            if call.get("chapter_id") == cid and call["phase"] == "chapter_translation":
+                call.setdefault("source_span", [0, len(raw)])
+        artifacts = observer.artifacts[cid]
+        artifacts["final"] = observer.save(cid, "final", final)
+        status = (
+            "complete"
+            if "local" in artifacts
+            else ("local_failed" if cid in observer.replayed else "not_measured")
+        )
+        rows.append(
+            dict(
+                book_slug=spec.book,
+                chapter_id=cid,
+                branch=branch,
+                raw_cjk=hybrid.count_cjk_chars(raw),
+                local_status=status,
+                local_score=None,
+                local_replayed=cid in observer.replayed,
+                artifacts={
+                    key: f"{clone.name}/{path}" for key, path in artifacts.items()
+                },
+            )
+        )
+    return _save(
+        clone.parent / "summary.json",
+        dict(
+            run_id=config.run_id,
+            manifest_digest=digest,
+            input_digest=evidence["input_digest"],
+            group=spec.group,
+            slice_key=spec.key,
+            book_slug=spec.book,
+            branch=branch,
+            rows=rows,
+            calls=calls,
+            totals=summarize_calls(calls),
+            wall_seconds=elapsed,
+            wait_seconds=wait,
+            replay_calls=observer.replay_calls,
+            replay_seconds=replay_time,
+        ),
+    )

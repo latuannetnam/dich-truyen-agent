@@ -96,6 +96,8 @@ def test_activity_tracer_sanitizes_secrets_in_invocations(tmp_path: Path) -> Non
     assert "sk-proj" not in inv["auth_header"]
     assert "[REDACTED]" in inv["auth_header"]
     assert inv["chapter_id"] == 1
+    tracer.record_invocation({"phase": "translate", "chapter_id": 1})
+    assert inv["id"] != summary.invocations[-1]["id"]
 
 
 def test_activity_tracer_allocates_distinct_log_paths(tmp_path: Path) -> None:

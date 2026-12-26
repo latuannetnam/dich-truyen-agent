@@ -5,6 +5,7 @@ from pathlib import Path
 import re
 import threading
 from typing import Any
+from uuid import uuid4
 
 from dich_truyen_agent.orchestrator.models import RunSummary
 from dich_truyen_agent.orchestrator.process import scrub_sensitive_text
@@ -234,6 +235,7 @@ class ActivityTracer:
                 else None
             )
             sanitized = _sanitize_value(invocation_data)
+            sanitized.setdefault("id", str(uuid4()))
             if "failure_reason" in sanitized and isinstance(
                 sanitized["failure_reason"], str
             ):

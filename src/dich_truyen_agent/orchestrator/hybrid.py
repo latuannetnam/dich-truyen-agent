@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 import json
 from pathlib import Path
 from typing import Any
@@ -208,7 +209,9 @@ class HybridTranslationPipeline:
         quota_guard: UltraQuotaGuard | None = None,
         llama_manager: Any = None,
         llama_runner: Any = None,
+        observer: Callable[..., None] | None = None,
     ) -> None:
+        self.observer = observer
         self.config = config
         self.workspace_root = Path(workspace_root)
         self.paths = workspace_paths(
@@ -395,10 +398,13 @@ class HybridTranslationPipeline:
             inv["usage"] = {
                 "input_tokens": res.prompt_tokens,
                 "output_tokens": res.completion_tokens,
+                "cache_read_tokens": getattr(res, "cached_tokens", None),
                 "total_tokens": res.prompt_tokens + res.completion_tokens,
             }
         if failure_reason:
             inv["failure_reason"] = failure_reason
+        if self.observer:
+            self.observer("call", self, inv=inv, res=res)
         self.tracer.record_invocation(inv)
 
     def _record_agy_invocation(
@@ -459,6 +465,8 @@ class HybridTranslationPipeline:
             inv["duration_seconds"] = round(
                 max(0.0, (res.ended_at - res.started_at).total_seconds()), 3
             )
+        if self.observer:
+            self.observer("call", self, inv=inv)
         self.tracer.record_invocation(inv)
 
     def _postprocess_chunk_text(
@@ -495,6 +503,8 @@ class HybridTranslationPipeline:
             try:
                 return fn(), None
             except LlamaServerCrashError as exc:
+                if self.observer:
+                    self.observer("crash", self)
                 self._consecutive_crashes += 1
                 if self._consecutive_crashes >= MAX_CONSECUTIVE_LOCAL_CRASHES:
                     return None, {
@@ -932,6 +942,120 @@ class HybridTranslationPipeline:
         gm["warnings"] += stats["warnings"]
         return None
 
+    def _local_chunk(
+        self,
+        cid: int,
+        chunk_raw: str,
+        ctx: Any,
+        ctx_compact: str,
+        chapter_ctx_compact: str,
+        prev_chunk_tail: str,
+        is_cont: bool,
+        is_chunked: bool,
+        style_data: dict[str, Any],
+        style_tone: str,
+    ) -> tuple[str, Any, bool, dict[str, Any] | None]:
+        """Run only the local translation and repair steps, without promotion."""
+        res, stop = self._call_local_with_crash_breaker(
+            lambda c=chunk_raw, cc=ctx_compact, scc=chapter_ctx_compact, pt=prev_chunk_tail, ic=is_cont: (
+                self.llama_runner.translate_text(
+                    chapter_id=cid,
+                    style_data=style_data,
+                    glossary_context_text=cc,
+                    system_glossary_context_text=scc,
+                    prev_tail_text=pt,
+                    raw_text=c,
+                    is_continuation=ic,
+                )
+            )
+        )
+        if stop is not None:
+            return "", None, False, stop
+        self._record_local_invocation(
+            chapter_id=cid,
+            subphase="chunk" if is_chunked else "translate",
+            res=res,
+        )
+        text = self._postprocess_chunk_text(
+            res.content,
+            chapter_id=cid,
+            is_continuation=is_cont,
+            ctx=ctx,
+            raw_text=chunk_raw,
+        )
+        if self.observer:
+            self.observer("normalized", self, text=text)
+        ver = verify_chunk_translation(
+            chunk_raw,
+            text,
+            ctx,
+            is_continuation=is_cont,
+            style_tone=style_tone,
+            chapter_id=None if is_cont else cid,
+        )
+
+        has_bad_lines = 0 < len(ver.bad_lines) <= MAX_SURGICAL_BAD_LINES
+        only_missing_terms = (
+            len(ver.bad_lines) == 0
+            and 0 < len(ver.missing_terms) <= MAX_SURGICAL_BAD_LINES
+        )
+        repaired = False
+        repaired_attempted = False
+        if not ver.ok and ver.length_ratio_ok and (has_bad_lines or only_missing_terms):
+            repaired_attempted = True
+            self.hs["local_surgical_repairs"]["attempted"] += 1
+            (patches, rep_res), stop = self._call_local_with_crash_breaker(
+                lambda bl=ver.bad_lines, cc=ctx_compact, mt=ver.missing_terms, tl=text.splitlines(), rt=chunk_raw: (
+                    self.llama_runner.repair_lines(
+                        chapter_id=cid,
+                        bad_lines=bl,
+                        glossary_context_text=cc,
+                        style_data=style_data,
+                        missing_terms=mt or None,
+                        translated_lines=tl,
+                        raw_text=rt,
+                    )
+                )
+            )
+            if stop is not None:
+                return "", None, False, stop
+            self._record_local_invocation(
+                chapter_id=cid, subphase="local_repair", res=rep_res
+            )
+            if patches:
+                text = _apply_line_patches(text, patches)
+            text = self._postprocess_chunk_text(
+                text,
+                chapter_id=cid,
+                is_continuation=is_cont,
+                ctx=ctx,
+                raw_text=chunk_raw,
+            )
+            ver = verify_chunk_translation(
+                chunk_raw,
+                text,
+                ctx,
+                is_continuation=is_cont,
+                style_tone=style_tone,
+                chapter_id=None if is_cont else cid,
+            )
+            if ver.ok or _is_adherence_acceptable(ver, after_repair=True):
+                self.hs["local_surgical_repairs"]["succeeded"] += 1
+                self.hs["local_chunks"]["repaired"] += 1
+                repaired = True
+
+        skip_repair_quote_only = (
+            not repaired_attempted
+            and len(ver.bad_lines) > MAX_SURGICAL_BAD_LINES
+            and _is_adherence_acceptable(ver, after_repair=True)
+        )
+        accepted = _is_adherence_acceptable(
+            ver, after_repair=repaired_attempted or skip_repair_quote_only
+        )
+        if self.observer:
+            self.observer("processed", self, text=text, accepted=accepted)
+        return text, ver if accepted else None, repaired, None
+
     def run_translation_loop(self) -> dict[str, Any]:
         project_root = find_project_root(self.workspace_root)
         try:
@@ -1063,6 +1187,18 @@ class HybridTranslationPipeline:
                 need_full_agy = False
                 prev_chunk_tail = prev_tail_chapter
 
+                if self.observer:
+                    self.observer(
+                        "chapter",
+                        self,
+                        chapter=cid,
+                        raw=raw_text,
+                        chunks=chunks,
+                        glossary=chapter_ctx_compact,
+                        tail=prev_tail_chapter,
+                        style=style_data,
+                        chunked=is_chunked,
+                    )
                 for idx, chunk_raw in enumerate(chunks):
                     self.hs["local_chunks"]["total"] += 1
                     ctx = build_chapter_glossary_context(
@@ -1070,109 +1206,28 @@ class HybridTranslationPipeline:
                     )
                     ctx_compact = _format_local_glossary_compact(ctx)
                     is_cont = idx > 0
-                    res, stop = self._call_local_with_crash_breaker(
-                        lambda c=chunk_raw, cc=ctx_compact, scc=chapter_ctx_compact, pt=prev_chunk_tail, ic=is_cont: (
-                            self.llama_runner.translate_text(
-                                chapter_id=cid,
-                                style_data=style_data,
-                                glossary_context_text=cc,
-                                system_glossary_context_text=scc,
-                                prev_tail_text=pt,
-                                raw_text=c,
-                                is_continuation=ic,
-                            )
+                    if self.observer:
+                        self.observer(
+                            "chunk", self, index=idx, agy_tail=ch_escalated_chunks > 0
                         )
+                    text, ver, repaired, stop = self._local_chunk(
+                        cid,
+                        chunk_raw,
+                        ctx,
+                        ctx_compact,
+                        chapter_ctx_compact,
+                        prev_chunk_tail,
+                        is_cont,
+                        is_chunked,
+                        style_data,
+                        style_tone,
                     )
                     if stop is not None:
                         if _is_pause_stop(stop):
                             self._release_attempt(cid)
                         return stop
-                    self._record_local_invocation(
-                        chapter_id=cid,
-                        subphase="chunk" if is_chunked else "translate",
-                        res=res,
-                    )
-                    text = self._postprocess_chunk_text(
-                        res.content,
-                        chapter_id=cid,
-                        is_continuation=is_cont,
-                        ctx=ctx,
-                        raw_text=chunk_raw,
-                    )
-                    ver = verify_chunk_translation(
-                        chunk_raw,
-                        text,
-                        ctx,
-                        is_continuation=is_cont,
-                        style_tone=style_tone,
-                        chapter_id=None if is_cont else cid,
-                    )
-
-                    has_bad_lines = 0 < len(ver.bad_lines) <= MAX_SURGICAL_BAD_LINES
-                    only_missing_terms = (
-                        len(ver.bad_lines) == 0
-                        and 0 < len(ver.missing_terms) <= MAX_SURGICAL_BAD_LINES
-                    )
-                    repaired_attempted = False
-                    if (
-                        not ver.ok
-                        and ver.length_ratio_ok
-                        and (has_bad_lines or only_missing_terms)
-                    ):
-                        repaired_attempted = True
-                        self.hs["local_surgical_repairs"]["attempted"] += 1
-                        (patches, rep_res), stop = self._call_local_with_crash_breaker(
-                            lambda bl=ver.bad_lines, cc=ctx_compact, mt=ver.missing_terms, tl=text.splitlines(), rt=chunk_raw: (
-                                self.llama_runner.repair_lines(
-                                    chapter_id=cid,
-                                    bad_lines=bl,
-                                    glossary_context_text=cc,
-                                    style_data=style_data,
-                                    missing_terms=mt or None,
-                                    translated_lines=tl,
-                                    raw_text=rt,
-                                )
-                            )
-                        )
-                        if stop is not None:
-                            if _is_pause_stop(stop):
-                                self._release_attempt(cid)
-                            return stop
-                        self._record_local_invocation(
-                            chapter_id=cid, subphase="local_repair", res=rep_res
-                        )
-                        if patches:
-                            text = _apply_line_patches(text, patches)
-                        text = self._postprocess_chunk_text(
-                            text,
-                            chapter_id=cid,
-                            is_continuation=is_cont,
-                            ctx=ctx,
-                            raw_text=chunk_raw,
-                        )
-                        ver = verify_chunk_translation(
-                            chunk_raw,
-                            text,
-                            ctx,
-                            is_continuation=is_cont,
-                            style_tone=style_tone,
-                            chapter_id=None if is_cont else cid,
-                        )
-                        if ver.ok or _is_adherence_acceptable(ver, after_repair=True):
-                            self.hs["local_surgical_repairs"]["succeeded"] += 1
-                            self.hs["local_chunks"]["repaired"] += 1
-                            ch_repaired_chunks += 1
-
-                    skip_repair_quote_only = (
-                        not repaired_attempted
-                        and len(ver.bad_lines) > MAX_SURGICAL_BAD_LINES
-                        and _is_adherence_acceptable(ver, after_repair=True)
-                    )
-                    chunk_missing_terms: list[dict[str, str]] = []
-                    # Accept <=2 missing terms, residual modern pronouns, and residual unbalanced quotes after repair; escalate otherwise
-                    if _is_adherence_acceptable(
-                        ver, after_repair=repaired_attempted or skip_repair_quote_only
-                    ):
+                    ch_repaired_chunks += int(repaired)
+                    if ver is not None:
                         chunk_missing_terms = ver.missing_terms
                     else:
                         ctx_yaml = _format_glossary_yaml(ctx)
@@ -1282,6 +1337,8 @@ class HybridTranslationPipeline:
                         )
                         if remaining_missing:
                             ch_adherence_warnings.extend(remaining_missing)
+                    if self.observer and not ch_escalated_chunks:
+                        self.observer("accepted", self, text=text)
                     translated_chunks.append(text.strip())
                     prev_chunk_tail = text[-LOCAL_CHUNK_PREV_TAIL_CHARS:]
 
