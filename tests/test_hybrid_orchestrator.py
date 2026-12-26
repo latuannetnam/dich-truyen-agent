@@ -2886,3 +2886,314 @@ def test_resume_persists_disabled_mtp_and_lora_flags(
     assert captured_cfg["config"].llama_mtp_disabled is True
     assert captured_cfg["config"].llama_lora is None
     assert captured_cfg["config"].llama_lora_disabled is True
+
+
+_BAL_HEADER = "# Chương 1: Mở\n\n"
+_BAL_BODY = "Gió nhẹ thổi qua đồng. " * 17
+_BAL_GOOD = _BAL_HEADER + _BAL_BODY
+
+
+@pytest.fixture
+def balanced_case(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from dich_truyen_agent.orchestrator import hybrid
+
+    def run(scenario, **opts):
+        raw = "风" * 100 + "。\n\n" + "雨" * 100 + "。"
+        conflicts = []
+        if scenario == "warning":
+            raw = "陈平安" + raw
+        if scenario == "collision_across_chunks":
+            raw = "陈平安" + raw + "剑气"
+            conflicts.append(
+                GlossaryConflict(
+                    term="陈平安",
+                    existing_translation="Trần Bình An",
+                    existing_source="manual",
+                    proposed_translation="Kiếm Khí",
+                    proposed_source="chapter_1_proposal",
+                    chapter_id=1,
+                )
+            )
+            opts.update(hybrid_chunk_threshold_cjk=110, hybrid_chunk_target_cjk=105)
+        ws = _setup_workspace(tmp_path, {1: raw}, conflicts=conflicts)
+        cfg = OrchestratorConfig(
+            workspace_root=ws,
+            engine="hybrid",
+            hybrid_quality_profile="balanced",
+            hybrid_glossary_mode="off",
+            stop_after="translate",
+            seed_chapters=opts.pop("seed_chapters", 0),
+            **opts,
+        )
+        manager = _FakeManager()
+        trace = dict(
+            local_translate=0,
+            chunk_escalations=0,
+            agy_calls=0,
+            promotes=0,
+            repairs=0,
+            releases=0,
+            ws=ws,
+            manager=manager,
+        )
+
+        def translate(**kw):
+            trace["local_translate"] += 1
+            n = trace["local_translate"]
+            text = _BAL_GOOD
+            reason = "stop"
+            if scenario == "collision_across_chunks":
+                text = _BAL_HEADER + "Kiếm Khí " + _BAL_BODY
+            if scenario in {"cut_left_cut_right_ok", "context"}:
+                if n == 1 and scenario == "context":
+                    raise hybrid.LlamaContextOverflowError("context")
+                if n <= 2 and scenario != "context":
+                    reason = "length"
+                    text = "Bị cắt."
+                if n > 1:
+                    text = (_BAL_HEADER if n == 2 else "") + _BAL_BODY
+                if n == 3:
+                    assert "Bị cắt" not in str(kw["messages"])
+                    trace["right_tail_source"] = (
+                        "accepted_left" if "Đã nhận" in str(kw["messages"]) else "other"
+                    )
+            if scenario in {
+                "patch",
+                "post_patch",
+                "patch_crash",
+                "resume",
+                "noop",
+                "quota",
+                "fallback",
+                "quota_whole",
+                "prequota",
+            }:
+                text += "あ"
+            return LocalCompletionResult(
+                content=text,
+                wall_seconds=0.1,
+                finish_reason=reason,
+                requested_max_tokens=kw["max_tokens"],
+            )
+
+        def repair(**kw):
+            trace["repairs"] += 1
+            if scenario == "patch_crash":
+                raise LlamaServerCrashError("transport")
+            assert kw["balanced"] and len(kw["bad_lines"]) == 1
+            patches = (
+                [dict(line=3, text=_BAL_BODY)]
+                if scenario == "patch"
+                or (scenario == "post_patch" and trace["repairs"] == 2)
+                else []
+            )
+            return patches, LocalCompletionResult(
+                content=json.dumps(dict(patches=patches)), wall_seconds=0.1
+            )
+
+        class Agy:
+            def open_translation_session(self, **kw):
+                return self
+
+            def close(self):
+                pass
+
+            def send_turn(self, prompt, **kw):
+                trace["agy_calls"] += 1
+                chunk = "[CHUNK ESCALATION]" in prompt
+                trace["chunk_escalations"] += int(chunk)
+                res = _make_turn_result()
+                if (
+                    (scenario == "resume" and trace["agy_calls"] == 1)
+                    or scenario == "quota"
+                    or (scenario == "quota_whole" and not chunk)
+                ):
+                    res.exit_code = 1
+                    res.failure_detail = "HTTP 429 quota exceeded"
+                    res.data = {"status": "ERROR"}
+                    return res
+                path = next(
+                    Path(row.partition(":")[2].strip())
+                    for row in prompt.splitlines()
+                    if row.startswith(("output_txt:", "staged_txt:"))
+                )
+                text = _BAL_GOOD
+                if scenario == "cut_left_cut_right_ok":
+                    text += "Đã nhận."
+                if scenario == "always_bad" or (
+                    scenario in {"fallback", "quota_whole", "post_patch"} and chunk
+                ):
+                    text += "한"
+                path.write_text(text, encoding="utf-8")
+                return res
+
+        local = _FakeLocalRunner(translate, repair)
+        local.translate_balanced = translate
+        if scenario == "budget":
+            local.observed_slot_context = lambda: 600
+        pipe, tracer, journal = _make_pipeline(ws, cfg, manager, local, Agy())
+        trace.update(pipe=pipe, tracer=tracer, journal=journal)
+        original = hybrid.promote_chapter_translation
+
+        def promote(*args, **kw):
+            trace["promotes"] += 1
+            if scenario == "io":
+                raise OSError("disk")
+            if scenario == "hash":
+                return SimpleNamespace(
+                    status="error", reason="Promotion failed: hash mismatch"
+                )
+            return original(*args, **kw)
+
+        monkeypatch.setattr(hybrid, "promote_chapter_translation", promote)
+        release = pipe._release_attempt
+
+        def count_release(cid):
+            trace["releases"] += 1
+            release(cid)
+
+        monkeypatch.setattr(pipe, "_release_attempt", count_release)
+        if scenario == "prequota":
+            monkeypatch.setattr(
+                pipe,
+                "_check_agy_quota",
+                lambda *a: dict(status="paused", phase="translate"),
+            )
+        return pipe.run_translation_loop(), trace
+
+    return SimpleNamespace(run=run)
+
+
+def test_no_escalation_loop_or_alias_corruption(balanced_case):
+    result, trace = balanced_case.run("collision_across_chunks")
+    assert result["status"] == "blocked"
+    assert result["error_code"] == "glossary_alias_collision"
+    assert trace["promotes"] == trace["agy_calls"] == trace["repairs"] == 0
+    assert (
+        trace["pipe"].run_translation_loop()["error_code"] == "glossary_alias_collision"
+    )
+    assert trace["local_translate"] == 1
+
+
+def test_cut_then_child_cut(balanced_case):
+    result, trace = balanced_case.run("cut_left_cut_right_ok")
+    assert result["status"] == "completed"
+    assert trace["local_translate"] == 3 and trace["chunk_escalations"] == 1
+    assert trace["right_tail_source"] == "accepted_left"
+
+
+@pytest.mark.parametrize(
+    "scenario, calls, repairs",
+    [
+        ("clean", 0, 0),
+        ("patch", 0, 1),
+        ("noop", 1, 1),
+        ("fallback", 2, 2),
+        ("context", 0, 0),
+    ],
+)
+def test_balanced_routes(balanced_case, scenario, calls, repairs):
+    import yaml
+
+    result, t = balanced_case.run(scenario)
+    assert result["status"] == "completed"
+    assert (t["agy_calls"], t["repairs"], t["promotes"]) == (calls, repairs, 1)
+    assert t["manager"].restarted == 0
+    record = yaml.safe_load(
+        (t["ws"] / "reports/hybrid-quality-warnings.yaml").read_text(encoding="utf-8")
+    )["chapters"]["1"]
+    assert record["findings"] == []
+    assert record["sha256"] == sha256_file(t["ws"] / "translations/0001-ch1.txt")
+    events = [
+        json.loads(row)
+        for row in (t["pipe"].run_dir / "hybrid-quality.jsonl").read_text().splitlines()
+    ]
+    assert {ev["invocation_id"] for ev in events if ev.get("invocation_id")} == {
+        inv["id"] for inv in t["tracer"].summary.invocations
+    }
+    assert sum(ev["resolved"] for ev in events) == int(scenario == "patch")
+
+
+@pytest.mark.parametrize("opts", [{"seed_chapters": 1}, {"hybrid_max_local_cjk": 10}])
+def test_balanced_whole_guard(balanced_case, opts):
+    result, t = balanced_case.run("always_bad", **opts)
+    assert result["status"] == "blocked"
+    assert t["promotes"] == t["manager"].started == 0
+    assert t["agy_calls"] == 3
+
+
+@pytest.mark.parametrize(
+    "scenario,attempts", [("prequota", 0), ("quota", 0), ("quota_whole", 1)]
+)
+def test_balanced_pause_releases_only_interrupted_attempt(
+    balanced_case, scenario, attempts
+):
+    result, t = balanced_case.run(scenario)
+    assert result["status"] in {"paused", "quota_wait_5h"}
+    assert t["releases"] == 1 and t["promotes"] == 0
+    assert t["journal"].get_attempts(t["pipe"].config.run_id, "chapter_1") == attempts
+
+
+def test_balanced_storage_failure_is_not_retried(balanced_case):
+    result, t = balanced_case.run("hash")
+    assert result["status"] == "blocked"
+    assert t["promotes"] == 1 and not t["agy_calls"]
+
+
+@pytest.mark.parametrize("seed", [0, 1])
+def test_balanced_io_stops(balanced_case, seed):
+    result, t = balanced_case.run("io", seed_chapters=seed)
+    assert result["status"] == "blocked" and t["promotes"] == 1
+    assert t["agy_calls"] == seed
+
+
+@pytest.mark.parametrize("seed", [0, 1])
+def test_balanced_warning_is_journaled(balanced_case, seed):
+    import yaml
+
+    result, t = balanced_case.run("warning", seed_chapters=seed)
+    assert result["status"] == "completed"
+    warnings = yaml.safe_load(
+        (t["ws"] / "reports/hybrid-quality-warnings.yaml").read_text(encoding="utf-8")
+    )
+    assert (
+        warnings["chapters"]["1"]["findings"][0]["code"] == "glossary_adherence_missing"
+    )
+    assert not (t["ws"] / "reports/glossary-adherence-warnings.yaml").exists()
+
+
+@pytest.mark.parametrize("limit, calls", [(1, 2), (2, 1)])
+def test_balanced_post_agy_patch_cap(balanced_case, limit, calls):
+    result, t = balanced_case.run("post_patch", max_repair_attempts=limit)
+    assert result["status"] == "completed"
+    assert t["repairs"] == limit and t["agy_calls"] == calls
+
+
+def test_balanced_budget_splits_before_model(balanced_case):
+    result, t = balanced_case.run("budget")
+    assert not t["local_translate"] and t["chunk_escalations"] == 2
+    assert t["pipe"].hs["slot_context"]["source"] == "props"
+    assert result["status"] == "completed"
+
+
+def test_balanced_resume_restarts_pending_chapter(balanced_case):
+    result, t = balanced_case.run("resume")
+    assert result["status"] in {"paused", "quota_wait_5h"}
+    pipe = t["pipe"]
+    assert pipe.run_translation_loop()["status"] == "completed"
+    assert t["promotes"] == 1 and t["local_translate"] == 2
+    events = [
+        json.loads(row)
+        for row in (pipe.run_dir / "hybrid-quality.jsonl").read_text().splitlines()
+    ]
+    assert len({row["attempt_id"] for row in events}) == 2
+    assert t["releases"] == 1
+
+
+def test_balanced_repair_crash_does_not_repeat_a_sent_patch(balanced_case):
+    result, t = balanced_case.run("patch_crash")
+    assert result["status"] == "completed"
+    assert t["manager"].restarted == t["repairs"] == 1
+    assert t["pipe"].hs["local_surgical_repairs"] == {"attempted": 1, "succeeded": 0}
+    assert len(t["tracer"].summary.invocations) == 3

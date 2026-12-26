@@ -1,6 +1,23 @@
 from __future__ import annotations
 
+from collections import Counter, deque
 from collections.abc import Callable
+from dataclasses import dataclass, field
+from hashlib import sha256
+from uuid import uuid4
+
+from dich_truyen_agent.hybrid_warnings import QualityRecord
+from .hybrid_budget import budget, is_cut, prompt_tokens
+from .hybrid_chunks import (
+    ChunkPlan,
+    rebuild_source,
+    split_for_budget,
+    split_for_retry,
+    plan_ranges,
+)
+from .hybrid_policy import QualityDecision, assess
+from .hybrid_repair import accept_edit, repair_targets, validate_patches
+from .hybrid_terms import alias_collisions, review_alias_collisions
 import json
 from pathlib import Path
 from typing import Any
@@ -17,6 +34,7 @@ from dich_truyen_agent.glossary import (
 )
 from dich_truyen_agent.models import (
     BookState,
+    GlossaryContext,
     ChapterCatalog,
     OperationStatus,
     StageStatus,
@@ -57,6 +75,7 @@ from dich_truyen_agent.orchestrator.quota import (
 from dich_truyen_agent.orchestrator.runners import resolve_model_for_phase
 from dich_truyen_agent.orchestrator.runners.llama_server import (
     LlamaServerCrashError,
+    LlamaContextOverflowError,
     LlamaServerManager,
     LlamaServerRunner,
     LlamaServerUnavailableError,
@@ -76,6 +95,7 @@ from dich_truyen_agent.text_norm import (
 )
 from dich_truyen_agent.workspace import (
     get_staging_paths,
+    canonical_chapter_text,
     next_translation_work_item,
     promote_chapter_translation,
     recover_chapter_promotion,
@@ -194,6 +214,106 @@ def _is_pause_stop(stop: dict[str, Any] | None) -> bool:
     return stop is not None and stop.get("status") in _PAUSE_STATUSES
 
 
+@dataclass
+class BalancedChapter:
+    cid: int
+    raw: str
+    ctx: GlossaryContext
+    style: dict[str, Any]
+    tail: str = ""
+    slot: int = 16384
+    accepted: list[ChunkPlan] = field(default_factory=list)
+    texts: list[str] = field(default_factory=list)
+    escalated: int = 0
+    repaired: int = 0
+    complete: bool = False
+
+    @property
+    def tone(self):
+        return str(self.style.get("tone") or "")
+
+
+@dataclass
+class ChunkOutcome:
+    action: str
+    text: str = ""
+    decision: QualityDecision | None = None
+    stop: dict | None = None
+    children: tuple[ChunkPlan, ChunkPlan] | None = None
+
+
+def _initial_ranges(state: BalancedChapter, chunks: list[str]) -> list[ChunkPlan]:
+    """Recover original offsets despite legacy joining of expanded paragraphs."""
+    raw = state.raw
+    markers = plan_ranges(raw, len(raw), chapter_id=state.cid)[0].markers
+    plans = []
+    start = 0
+    consumed = 0
+    for i, chunk in enumerate(chunks):
+        consumed += len(chunk.replace("\n", ""))
+        if i == len(chunks) - 1:
+            end = len(raw)
+        else:
+            end = start
+            left = len(chunk.replace("\n", ""))
+            while left:
+                left -= raw[end] != "\n"
+                end += 1
+            while end < len(raw) and raw[end] == "\n":
+                end += 1
+        if end > start:
+            plans.append(
+                ChunkPlan(
+                    state.cid,
+                    start,
+                    end,
+                    (len(plans),),
+                    count_cjk_chars(raw[start:end]),
+                    bool(plans),
+                    "threshold",
+                    tuple(m for m in markers if start <= m.start and m.end <= end),
+                )
+            )
+        start = end
+    if consumed != len(raw.replace("\n", "")):
+        raise ValueError("invalid legacy split")
+    rebuild_source(raw, plans)
+    return plans
+
+
+def _generation_failure(result: Any) -> bool:
+    # Positive list: storage, journal, path, hash and unknown errors are fatal.
+    return (getattr(result, "data", None) or {}).get("error_kind") in {
+        "bad_header",
+        "cjk_residue",
+        "length_ratio",
+        "glossary_and_alias",
+        "glossary_proposal_conflict",
+        "rejected_alias",
+    } or result.reason.startswith(
+        (
+            "invalid staged proposals YAML syntax:",
+            "staged translation file is empty or too short:",
+        )
+    )
+
+
+def _blocked(reason: str, code: str = "hybrid_operation_failed") -> dict:
+    return dict(
+        status="blocked", phase="translate", error_code=code, error_message=reason
+    )
+
+
+class _Collision(Exception):
+    pass
+
+
+class _Rejected(Exception):
+    def __init__(self, decision):
+        self.decision = decision
+        super().__init__(decision.reason)
+
+
 class HybridTranslationPipeline:
     """Orchestrates hybrid translation combining loopback llama-server and agy."""
 
@@ -213,6 +333,12 @@ class HybridTranslationPipeline:
     ) -> None:
         self.observer = observer
         self.config = config
+        self.balanced = config.hybrid_quality_profile == "balanced"
+        self._state: BalancedChapter | None = None
+        self._part: ChunkPlan | None = None
+        self._attempt = 1
+        self._attempt_id = ""
+        self._slot = None
         self.workspace_root = Path(workspace_root)
         self.paths = workspace_paths(
             self.workspace_root.parent, self.workspace_root.name
@@ -260,11 +386,14 @@ class HybridTranslationPipeline:
 
     def _reserve_attempt(self, chapter_id: int) -> dict[str, Any] | None:
         try:
-            self.journal.reserve(
+            reserved = self.journal.reserve(
                 self.config.run_id,
                 f"chapter_{chapter_id}",
                 limit=self._attempt_limit(),
             )
+            if self.balanced:
+                self._attempt = reserved
+                self._attempt_id = str(uuid4())
             return None
         except RuntimeError as exc:
             return {
@@ -357,7 +486,7 @@ class HybridTranslationPipeline:
         res: Any,
         status: str = "completed",
         failure_reason: str | None = None,
-    ) -> None:
+    ) -> dict[str, Any] | None:
         if res is not None:
             if res.decode_tok_per_s > 0:
                 self._decode_samples.append(res.decode_tok_per_s)
@@ -403,9 +532,11 @@ class HybridTranslationPipeline:
             }
         if failure_reason:
             inv["failure_reason"] = failure_reason
+        self._tag_invocation(inv, res)
         if self.observer:
             self.observer("call", self, inv=inv, res=res)
         self.tracer.record_invocation(inv)
+        return inv
 
     def _record_agy_invocation(
         self,
@@ -417,7 +548,7 @@ class HybridTranslationPipeline:
         attempt: int | None = None,
         status: str | None = None,
         failure_reason: str | None = None,
-    ) -> None:
+    ) -> dict[str, Any] | None:
         if res is None:
             return
         res_data = res.data if isinstance(getattr(res, "data", None), dict) else {}
@@ -465,9 +596,11 @@ class HybridTranslationPipeline:
             inv["duration_seconds"] = round(
                 max(0.0, (res.ended_at - res.started_at).total_seconds()), 3
             )
+        self._tag_invocation(inv, res)
         if self.observer:
             self.observer("call", self, inv=inv)
         self.tracer.record_invocation(inv)
+        return inv
 
     def _postprocess_chunk_text(
         self,
@@ -496,14 +629,16 @@ class HybridTranslationPipeline:
             fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
 
     def _call_local_with_crash_breaker(
-        self, fn: Any
+        self, fn: Any, *, balanced_step: str | None = None
     ) -> tuple[Any, dict[str, Any] | None]:
         restarted = False
         while True:
             try:
                 return fn(), None
             except LlamaServerCrashError as exc:
-                if self.observer:
+                if balanced_step:
+                    self._failed_local_call(balanced_step, "error")
+                if self.observer and not balanced_step:
                     self.observer("crash", self)
                 self._consecutive_crashes += 1
                 if self._consecutive_crashes >= MAX_CONSECUTIVE_LOCAL_CRASHES:
@@ -525,6 +660,9 @@ class HybridTranslationPipeline:
                 restarted = True
                 try:
                     self.llama_manager.restart()
+                    if balanced_step == "repair":
+                        # A sent patch consumes this route's one allowed edit.
+                        return None, None
                 except LlamaServerUnavailableError as u_exc:
                     self._llama_started = False
                     return None, {
@@ -574,6 +712,7 @@ class HybridTranslationPipeline:
         prev_tail_text: str,
         is_continuation: bool,
         style_data: dict[str, Any] | None = None,
+        invocation: dict | None = None,
     ) -> tuple[str | None, dict[str, Any] | None]:
         if self.agy_runner is None or not hasattr(
             self.agy_runner, "open_translation_session"
@@ -637,6 +776,7 @@ class HybridTranslationPipeline:
             getattr(res, "exit_code", 0) not in (None, 0)
             or getattr(res, "timed_out", False)
             or getattr(res, "cancelled", False)
+            or (self.balanced and res_data.get("status") == "ERROR")
         )
         file_exists = out_txt.is_file()
         text = ""
@@ -649,7 +789,7 @@ class HybridTranslationPipeline:
             if turn_failed
             else None
         )
-        self._record_agy_invocation(
+        recorded = self._record_agy_invocation(
             "chunk_escalation",
             res,
             model=model,
@@ -661,6 +801,8 @@ class HybridTranslationPipeline:
             ),
             failure_reason=_combine_error_text(res) if turn_failed else None,
         )
+        if invocation is not None and recorded:
+            invocation.update(recorded)
         if failed:
             if self._esc_session is not None:
                 try:
@@ -682,6 +824,8 @@ class HybridTranslationPipeline:
         is_extreme: bool,
         snapshot_interval: int = 50,
     ) -> tuple[bool, dict[str, Any] | None]:
+        if self.balanced:
+            self._check_previous_collision(self._state)
         if self.agy_runner is None:
             return False, {
                 "status": "blocked",
@@ -762,7 +906,43 @@ class HybridTranslationPipeline:
                 and not getattr(res, "timed_out", False)
                 and not getattr(res, "cancelled", False)
             )
+            if (
+                self.balanced
+                and isinstance(getattr(res, "data", None), dict)
+                and res.data.get("status") == "ERROR"
+            ):
+                turn_ok = False
+            route = "seed" if is_seed else "extreme" if is_extreme else "fallback"
             if turn_ok and staged_txt.is_file():
+                record = None
+                if self.balanced:
+                    try:
+                        record = self._prepare_quality_record(
+                            chapter_id,
+                            self._state.raw,
+                            staged_txt.read_text(encoding="utf-8"),
+                        )
+                    except (_Rejected, _Collision, OSError, UnicodeError) as exc:
+                        last_err = str(exc)
+                        inv = self._record_agy_invocation(
+                            "chapter_translation",
+                            res,
+                            model=model,
+                            chapter_id=chapter_id,
+                            attempt=attempt,
+                            status="verify_failed",
+                            failure_reason=last_err,
+                        )
+                        self._event(
+                            route,
+                            "translate",
+                            getattr(exc, "decision", None),
+                            inv=inv,
+                            action="retry" if isinstance(exc, _Rejected) else "block",
+                        )
+                        if not isinstance(exc, _Rejected):
+                            raise
+                        continue
                 prom = promote_chapter_translation(
                     self.workspace_root,
                     chapter_id,
@@ -771,10 +951,12 @@ class HybridTranslationPipeline:
                     staged_txt_path=staged_txt,
                     staged_yaml_path=staged_yaml,
                     snapshot_interval=snapshot_interval,
+                    **({"quality_record": record} if record else {}),
                 )
                 if prom.status is OperationStatus.OK:
-                    clear_adherence_warning(self.workspace_root, chapter_id)
-                    self._record_agy_invocation(
+                    if not self.balanced:
+                        clear_adherence_warning(self.workspace_root, chapter_id)
+                    inv = self._record_agy_invocation(
                         "chapter_translation",
                         res,
                         model=model,
@@ -782,9 +964,17 @@ class HybridTranslationPipeline:
                         attempt=attempt,
                         status="promoted",
                     )
+                    if self.balanced:
+                        self._event(
+                            route,
+                            "translate",
+                            inv=inv,
+                            action="promote",
+                            accepted_with_warning=bool(record.findings),
+                        )
                     return True, None
                 last_err = prom.reason
-                self._record_agy_invocation(
+                inv = self._record_agy_invocation(
                     "chapter_translation",
                     res,
                     model=model,
@@ -793,6 +983,10 @@ class HybridTranslationPipeline:
                     status="promote_failed",
                     failure_reason=prom.reason,
                 )
+                if self.balanced:
+                    self._event(route, "translate", inv=inv, action="reject")
+                    if not _generation_failure(prom):
+                        return False, _blocked(prom.reason)
             else:
                 err_detail = _combine_error_text(res)
                 rq_stop = (
@@ -801,7 +995,7 @@ class HybridTranslationPipeline:
                     else None
                 )
                 if rq_stop is not None:
-                    self._record_agy_invocation(
+                    inv = self._record_agy_invocation(
                         "chapter_translation",
                         res,
                         model=model,
@@ -810,12 +1004,14 @@ class HybridTranslationPipeline:
                         status="quota_exhausted",
                         failure_reason=err_detail,
                     )
+                    if self.balanced:
+                        self._event(route, "translate", inv=inv)
                     self._release_attempt(chapter_id)
                     return False, rq_stop
                 last_err = err_detail or (
                     "staged translation file missing" if turn_ok else "turn failed"
                 )
-                self._record_agy_invocation(
+                inv = self._record_agy_invocation(
                     "chapter_translation",
                     res,
                     model=model,
@@ -824,6 +1020,8 @@ class HybridTranslationPipeline:
                     status="failed",
                     failure_reason=last_err,
                 )
+                if self.balanced:
+                    self._event(route, "translate", inv=inv)
         return False, {
             "status": "blocked",
             "phase": "translate",
@@ -942,6 +1140,446 @@ class HybridTranslationPipeline:
         gm["warnings"] += stats["warnings"]
         return None
 
+    def _tag_invocation(self, inv: dict, res: Any):
+        if not self.balanced or not self._state:
+            return
+        inv.update(id=str(uuid4()), attempt_id=self._attempt_id, range=self._span())
+        if self._part:
+            inv.update(
+                order=list(self._part.order),
+                source_span=self._span(),
+                agy_tail=self._state.escalated > 0,
+                chunk_index=len(self._state.accepted),
+            )
+        if inv["backend"] == "llama_server":
+            inv["slot_context"] = self.hs.get("slot_context")
+            for key in ("finish_reason", "requested_max_tokens", "truncated"):
+                inv[key] = getattr(res, key, None)
+
+    def _span(self):
+        return (
+            [self._part.start, self._part.end]
+            if self._part
+            else [0, len(self._state.raw)]
+        )
+
+    def _event(
+        self, route, step, decision=None, *, before=None, inv=None, action=None, **flags
+    ):
+        row = dict(
+            revision=self.config.hybrid_quality_revision,
+            chapter_id=self._state.cid,
+            attempt=self._attempt,
+            attempt_id=self._attempt_id,
+            range=self._span(),
+            route=route,
+            step=step,
+            action=action or (decision.action if decision else "reject"),
+            **flags,
+        )
+        if inv:
+            row.update(
+                invocation_id=inv["id"],
+                wall_seconds=inv.get("duration_seconds"),
+                finish_reason=inv.get("finish_reason") or flags.get("finish_reason"),
+                requested_max_tokens=inv.get("requested_max_tokens"),
+            )
+            row.update(
+                {
+                    k: v
+                    for k, v in inv.get("usage", {}).items()
+                    if k
+                    in {
+                        "input_tokens",
+                        "output_tokens",
+                        "cache_read_tokens",
+                        "total_tokens",
+                        "thinking_tokens",
+                    }
+                }
+            )
+        if before:
+            row.update(decision_before=before.status, codes_before=before.codes)
+        if decision:
+            row.update(decision_after=decision.status, codes_after=decision.codes)
+        self.tracer.record_quality(row)
+
+    def _collision(self, decision, text):
+        if decision.action != "block":
+            return
+        state = self._state
+        stem = f"collision-{state.cid}-{self._attempt_id}"
+        atomic_write_text(self.run_dir / "staging" / (stem + ".txt"), text)
+        atomic_write_text(
+            self.run_dir / (stem + ".yaml"),
+            yaml.safe_dump(
+                dict(
+                    source_sha256=sha256(state.raw.encode()).hexdigest(),
+                    chapter_id=state.cid,
+                    range=self._span(),
+                    snapshot_sha256=sha256(
+                        state.ctx.model_dump_json().encode()
+                    ).hexdigest(),
+                    collisions=[
+                        dict(**f.evidence, line=f.target_line)
+                        for f in decision.findings
+                        if f.action == "block"
+                    ],
+                ),
+                allow_unicode=True,
+            ),
+        )
+        raise _Collision(decision.reason)
+
+    def _check_previous_collision(self, state):
+        for path in self.run_dir.glob(f"collision-{state.cid}-*.yaml"):
+            prior = yaml.safe_load(path.read_text(encoding="utf-8"))
+            if not isinstance(prior, dict):
+                raise ValueError("invalid collision report")
+            if (
+                prior.get("snapshot_sha256")
+                == sha256(state.ctx.model_dump_json().encode()).hexdigest()
+                and prior.get("source_sha256") == sha256(state.raw.encode()).hexdigest()
+            ):
+                raise _Collision("glossary_alias_collision")
+
+    def _prepare_quality_record(
+        self, chapter_id: int, raw: str, text: str
+    ) -> QualityRecord | None:
+        if not self.balanced:
+            return None
+        state = self._state
+        canonical = canonical_chapter_text(text, chapter_id)
+        decision = assess(
+            raw,
+            canonical,
+            state.ctx,
+            chapter_ctx=state.ctx,
+            tone=state.tone,
+            scope="chapter",
+            repaired=True,
+        )
+        self._event("deterministic", "assemble", decision)
+        self._collision(decision, canonical)
+        if decision.status == "FAIL":
+            raise _Rejected(decision)
+        counts = Counter()
+        for finding in decision.findings:
+            line = finding.evidence.get("source_line")
+            if not line and finding.source_spans:
+                line = raw.count("\n", 0, finding.source_spans[0][0]) + 1
+            counts[(finding.code, finding.target_line, line)] += 1
+        return QualityRecord(
+            chapter_id=chapter_id,
+            sha256=sha256(canonical.encode()).hexdigest(),
+            revision=self.config.hybrid_quality_revision,
+            findings=[
+                dict(code=code, target_line=target, source_line=source, count=count)
+                for (code, target, source), count in counts.items()
+            ],
+        )
+
+    def _slot_context(self):
+        if self._slot is None:
+            configured = getattr(self.llama_runner, "ctx_size", 16384)
+            probe = getattr(self.llama_runner, "observed_slot_context", None)
+            observed = probe() if probe else None
+            self._slot = min(configured, observed) if observed else configured
+            self.hs["slot_context"] = dict(
+                configured=configured,
+                observed=observed,
+                effective=self._slot,
+                source="props" if observed and observed <= configured else "configured",
+            )
+        return self._slot
+
+    def _failed_local_call(self, step, reason):
+        repair = step == "repair"
+        inv = self._record_local_invocation(
+            chapter_id=self._state.cid,
+            subphase="local_repair" if repair else "chunk",
+            res=None,
+            status="failed",
+            failure_reason=reason,
+        )
+        self._event(
+            "local",
+            step,
+            inv=inv,
+            finish_reason=reason,
+            attempted=repair,
+            action="reject"
+            if repair
+            else "resplit"
+            if reason == "overflow"
+            else "retry",
+        )
+
+    def _run_balanced_chunk(
+        self, part: ChunkPlan, state: BalancedChapter
+    ) -> ChunkOutcome:
+        self._part = part
+        raw = state.raw[part.start : part.end]
+        ctx = GlossaryContext(
+            chapter_id=state.cid,
+            terms={k: v for k, v in state.ctx.terms.items() if k in raw},
+        )
+        compact = _format_local_glossary_compact(ctx)
+        messages = LlamaServerRunner.translation_messages(
+            chapter_id=state.cid,
+            style_data=state.style,
+            glossary_context_text=compact,
+            system_glossary_context_text=_format_local_glossary_compact(state.ctx),
+            prev_tail_text=state.tail,
+            raw_text=raw,
+            is_continuation=part.continuation,
+        )
+        planned = budget(state.slot, prompt_tokens(messages), part.cjk_count, len(raw))
+        repairs = 0
+        repaired = False
+
+        def check(text, **kwargs):
+            return assess(
+                raw,
+                text,
+                ctx,
+                chapter_ctx=state.ctx,
+                tone=state.tone,
+                scope="continuation" if part.continuation else "first",
+                **kwargs,
+            )
+
+        def normalize(text, model_step=None):
+            # Protect names even before orthography and duplicate-heading edits.
+            if alias_collisions(state.ctx, text):
+                decision = check(text)
+                self._event(
+                    ("local" if model_step == "repair" else route)
+                    if model_step
+                    else "deterministic",
+                    model_step or "assess",
+                    decision,
+                    inv=inv if model_step else None,
+                    attempted=model_step == "repair",
+                )
+                self._collision(decision, text)
+            clean = (
+                strip_duplicate_continuation_header(text)
+                if part.continuation
+                else normalize_hybrid_chunk0_header(text, state.cid)
+            )
+            clean = normalize_scene_dividers(raw, clean)
+            clean = normalize_chunk_quotes(
+                "\n".join(
+                    normalize_cjk_punctuation(line) for line in clean.splitlines()
+                )
+            )
+            if not (
+                alias_collisions(state.ctx, clean)
+                or review_alias_collisions(state.ctx, clean)
+            ):
+                clean = canonicalize_glossary_orthography(clean, state.ctx)
+            return clean
+
+        for route in ("local", "agy_chunk"):
+            inv = {}
+            cut = False
+            if route == "local":
+                result = None
+                if planned.fits:
+                    try:
+                        result, stop = self._call_local_with_crash_breaker(
+                            lambda: self.llama_runner.translate_balanced(
+                                messages=messages,
+                                cjk=part.cjk_count,
+                                chars=len(raw),
+                                slot_ctx=state.slot,
+                                max_tokens=planned.max_tokens,
+                            ),
+                            balanced_step="translate",
+                        )
+                    except LlamaContextOverflowError:
+                        stop = None
+                        self._failed_local_call("translate", "overflow")
+                    if stop:
+                        return ChunkOutcome("stop", stop=stop)
+                if result is None:
+                    children = split_for_budget(state.raw, part)
+                    if children:
+                        self._event("deterministic", "split", action="resplit")
+                        return ChunkOutcome("split", children=children)
+                    continue
+                inv = self._record_local_invocation(
+                    chapter_id=state.cid,
+                    subphase="chunk"
+                    if part.parent_id or part.start or part.end < len(state.raw)
+                    else "translate",
+                    res=result,
+                )
+                cut = is_cut(result)
+                candidate = result.content
+            else:
+                candidate, stop = self._escalate_chunk_to_agy(
+                    chapter_id=state.cid,
+                    chunk_idx=len(state.accepted),
+                    raw_chunk=raw,
+                    glossary_yaml=_format_glossary_yaml(ctx),
+                    prev_tail_text=state.tail,
+                    is_continuation=part.continuation,
+                    style_data=state.style,
+                    invocation=inv,
+                )
+                if inv:
+                    self.hs["local_chunks"]["escalated_to_agy"] += 1
+                    self._event(
+                        "deterministic", "escalate", action="escalate", escalated=True
+                    )
+                if not candidate:
+                    if inv:
+                        self._event(route, "translate", inv=inv)
+                    return ChunkOutcome("fallback", stop=stop)
+            text = normalize(candidate, "translate")
+            decision = check(text, cut=cut)
+            self._event(route, "translate", decision, inv=inv)
+            self._collision(decision, text)
+            if decision.action == "resplit":
+                children = (
+                    split_for_retry(state.raw, part) if route == "local" else None
+                )
+                if children:
+                    self._event("deterministic", "split", decision, action="resplit")
+                    return ChunkOutcome("split", children=children)
+                continue
+            if (
+                "rejected_alias" in decision.codes
+                and "folded_alias_collision" not in decision.codes
+            ):
+                edited, count = replace_residual_multiword_rejected_aliases(
+                    text, state.ctx
+                )
+                if count:
+                    edited = normalize(edited)
+                    after = check(edited)
+                    self._event("deterministic", "alias", after, before=decision)
+                    self._collision(after, edited)
+                    if accept_edit(decision, after, {"rejected_alias"}):
+                        text, decision = edited, after
+                        self.hs["residual_alias_replacements"] += count
+            bad = repair_targets(decision, text.splitlines())
+            if bad and repairs < self.config.max_repair_attempts:
+                repairs += 1
+                try:
+                    repair, stop = self._call_local_with_crash_breaker(
+                        lambda: self.llama_runner.repair_lines(
+                            chapter_id=state.cid,
+                            bad_lines=bad,
+                            glossary_context_text=compact,
+                            style_data=state.style,
+                            translated_lines=text.splitlines(),
+                            raw_text=raw,
+                            balanced=True,
+                            slot_ctx=state.slot,
+                        ),
+                        balanced_step="repair",
+                    )
+                except LlamaContextOverflowError as exc:
+                    if exc.sent:
+                        self._failed_local_call("repair", "overflow")
+                    else:
+                        repairs -= 1
+                    repair, stop = None, None
+                if stop:
+                    return ChunkOutcome("stop", stop=stop)
+                if repair:
+                    patches, res = repair
+                    inv = self._record_local_invocation(
+                        chapter_id=state.cid,
+                        subphase="local_repair"
+                        if route == "local"
+                        else "post_agy_repair",
+                        res=res,
+                    )
+                    targets = {
+                        f.code for f in decision.findings if f.action == "repair"
+                    }
+                    before = decision
+                    applied = False
+                    if validate_patches(
+                        json.dumps(dict(patches=patches)),
+                        {b["line"] for b in bad},
+                        cut=is_cut(res),
+                    ):
+                        edited = normalize(_apply_line_patches(text, patches), "repair")
+                        after = check(edited)
+                        if after.action == "block":
+                            self._event(
+                                "local",
+                                "repair",
+                                after,
+                                before=before,
+                                inv=inv,
+                                attempted=True,
+                            )
+                            self._collision(after, edited)
+                        if accept_edit(decision, after, targets):
+                            applied = True
+                            text, decision = edited, after
+                    decision = check(text, repaired=True)
+                    resolved = (
+                        applied
+                        and not targets.intersection(decision.codes)
+                        and decision.status != "FAIL"
+                    )
+                    self._event(
+                        "local",
+                        "repair",
+                        decision,
+                        before=before,
+                        inv=inv,
+                        attempted=True,
+                        patch_applied=applied,
+                        resolved=resolved,
+                        action="accept" if applied else "rollback",
+                    )
+                    repaired |= resolved
+            if "modern_pronoun" in decision.codes and decision.status != "FAIL":
+                decision = check(text, repaired=True)
+                self._event("deterministic", "assess", decision)
+            if decision.status != "FAIL":
+                state.escalated += int(route == "agy_chunk")
+                state.repaired += int(repaired)
+                self.hs["local_chunks"]["repaired"] += int(repaired)
+                return ChunkOutcome("accept", text, decision)
+        return ChunkOutcome("fallback")
+
+    def _balanced_ranges(self, state, chunks):
+        state.slot = self._slot_context()
+        pending = deque(_initial_ranges(state, chunks))
+        while pending:
+            part = pending.popleft()
+            result = self._run_balanced_chunk(part, state)
+            if result.stop:
+                if _is_pause_stop(result.stop):
+                    self._release_attempt(state.cid)
+                return result.stop
+            if result.children:
+                pending.extendleft(reversed(result.children))
+                continue
+            self.hs["local_chunks"]["total"] += 1
+            if result.action != "accept":
+                self._part = None
+                return None
+            state.accepted.append(part)
+            text = result.text.strip()
+            if marker := part.boundary_after:
+                text += "\n\n" + state.raw[marker.start : marker.end].strip()
+            state.texts.append(text)
+            state.tail = text[-LOCAL_CHUNK_PREV_TAIL_CHARS:]
+        self._part = None
+        rebuild_source(state.raw, state.accepted)
+        state.complete = True
+        return None
+
     def _local_chunk(
         self,
         cid: int,
@@ -1058,6 +1696,14 @@ class HybridTranslationPipeline:
         return text, ver if accepted else None, repaired, None
 
     def run_translation_loop(self) -> dict[str, Any]:
+        try:
+            return self._translation_loop()
+        except (OSError, ValueError, yaml.YAMLError) as exc:
+            if not self.balanced:
+                raise
+            return _blocked(str(exc))
+
+    def _translation_loop(self) -> dict[str, Any]:
         project_root = find_project_root(self.workspace_root)
         try:
             snapshot_interval = TranslationSettings(
@@ -1125,6 +1771,18 @@ class HybridTranslationPipeline:
                     self.config.hybrid_max_local_cjk > 0
                     and raw_cjk > self.config.hybrid_max_local_cjk
                 )
+                if self.balanced:
+                    self._state = None
+                    self._part = None
+                    if is_seed or is_extreme:
+                        self._state = BalancedChapter(
+                            cid,
+                            raw_text,
+                            build_chapter_glossary_context(
+                                self.workspace_root, cid, raw_text
+                            ),
+                            style_data,
+                        )
                 if is_seed or is_extreme:
                     key = "seed" if is_seed else "extreme_length"
                     self.hs["agy_chapters_routed"][key] += 1
@@ -1153,6 +1811,14 @@ class HybridTranslationPipeline:
                 if mine_stop is not None:
                     return mine_stop
 
+                if self.balanced:
+                    chapter_ctx = build_chapter_glossary_context(
+                        self.workspace_root, cid, raw_text
+                    )
+                    self._state = BalancedChapter(
+                        cid, raw_text, chapter_ctx, style_data
+                    )
+                    self._check_previous_collision(self._state)
                 start_stop = self._ensure_llama_started()
                 if start_stop is not None:
                     return start_stop
@@ -1177,9 +1843,10 @@ class HybridTranslationPipeline:
                         -CHAPTER_PREV_TAIL_CHARS:
                     ]
 
-                chapter_ctx = build_chapter_glossary_context(
-                    self.workspace_root, cid, raw_text
-                )
+                if not self.balanced:
+                    chapter_ctx = build_chapter_glossary_context(
+                        self.workspace_root, cid, raw_text
+                    )
                 chapter_ctx_compact = _format_local_glossary_compact(chapter_ctx)
                 translated_chunks: list[str] = []
                 ch_adherence_warnings: list[dict[str, str]] = []
@@ -1200,7 +1867,17 @@ class HybridTranslationPipeline:
                         style=style_data,
                         chunked=is_chunked,
                     )
-                for idx, chunk_raw in enumerate(chunks):
+                if self.balanced:
+                    self._state.tail = prev_tail_chapter
+                    stop = self._balanced_ranges(self._state, chunks)
+                    if stop:
+                        return stop
+                    need_full_agy = not self._state.complete
+                    translated_chunks = self._state.texts
+                    ch_escalated_chunks = self._state.escalated
+                    ch_repaired_chunks = self._state.repaired
+                    is_chunked = len(translated_chunks) > 1
+                for idx, chunk_raw in enumerate(() if self.balanced else chunks):
                     self.hs["local_chunks"]["total"] += 1
                     ctx = build_chapter_glossary_context(
                         self.workspace_root, cid, chunk_raw
@@ -1350,7 +2027,14 @@ class HybridTranslationPipeline:
                         self.paths, cid, run_id=self.config.run_id, attempt=1
                     )
                     staged_txt.parent.mkdir(parents=True, exist_ok=True)
+                    if self.balanced:
+                        staged_yaml.unlink(missing_ok=True)
                     atomic_write_text(staged_txt, joined)
+                    try:
+                        record = self._prepare_quality_record(cid, raw_text, joined)
+                    except _Rejected:
+                        need_full_agy = True
+                if not need_full_agy:
                     v_res = verify_staged_chapter(
                         self.workspace_root,
                         cid,
@@ -1365,6 +2049,14 @@ class HybridTranslationPipeline:
                         v_res.status is OperationStatus.OK
                         and g_res.status is OperationStatus.OK
                     ):
+                        if self.balanced and self.observer:
+                            self.observer(
+                                "balanced_chapter",
+                                self,
+                                chapter=cid,
+                                text=canonical_chapter_text(joined, cid),
+                                source_clean=not ch_escalated_chunks,
+                            )
                         prom = promote_chapter_translation(
                             self.workspace_root,
                             cid,
@@ -1373,10 +2065,30 @@ class HybridTranslationPipeline:
                             staged_txt_path=staged_txt,
                             staged_yaml_path=staged_yaml,
                             snapshot_interval=snapshot_interval,
+                            **({"quality_record": record} if record else {}),
                         )
+                        if (
+                            self.balanced
+                            and prom.status is not OperationStatus.OK
+                            and not _generation_failure(prom)
+                        ):
+                            return _blocked(prom.reason)
                         if prom.status is OperationStatus.OK:
                             self._consecutive_crashes = 0
-                            if ch_adherence_warnings:
+                            if self.balanced:
+                                self._event(
+                                    "deterministic",
+                                    "promote",
+                                    action="promote",
+                                    accepted_with_warning=bool(record.findings),
+                                )
+                                self.hs["glossary_adherence_warnings"] += int(
+                                    any(
+                                        f["code"] == "glossary_adherence_missing"
+                                        for f in record.findings
+                                    )
+                                )
+                            elif ch_adherence_warnings:
                                 self.hs["glossary_adherence_warnings"] += 1
                                 record_adherence_warning(
                                     self.workspace_root, cid, ch_adherence_warnings
@@ -1392,19 +2104,38 @@ class HybridTranslationPipeline:
                                     "chapter_id": cid,
                                     "route": bucket,
                                     "raw_cjk": raw_cjk,
-                                    "chunks": len(chunks),
+                                    "chunks": len(translated_chunks)
+                                    if self.balanced
+                                    else len(chunks),
                                     "repaired_chunks": ch_repaired_chunks,
                                     "escalated_chunks": ch_escalated_chunks,
-                                    "adherence_warnings": len(ch_adherence_warnings),
+                                    "adherence_warnings": sum(
+                                        f["count"]
+                                        for f in record.findings
+                                        if f["code"] == "glossary_adherence_missing"
+                                    )
+                                    if self.balanced
+                                    else len(ch_adherence_warnings),
                                 }
                             )
                             if self.config.hybrid_glossary_mode == "local":
                                 self._mine_local_chapter_glossary(cid, raw_text)
                             self.tracer.write_summary()
                             continue
+                    elif self.balanced:
+                        for check in (v_res, g_res):
+                            if (
+                                check.status is not OperationStatus.OK
+                                and not _generation_failure(check)
+                            ):
+                                return _blocked(check.reason)
                     need_full_agy = True
 
                 # Step 4: full-chapter agy retry ladder
+                if self.balanced:
+                    self._event(
+                        "deterministic", "fallback", action="escalate", escalated=True
+                    )
                 self.hs["agy_chapters_routed"]["chapter_escalated"] += 1
                 ok, stop = self._translate_full_chapter_via_agy(
                     chapter_id=cid,
@@ -1414,7 +2145,7 @@ class HybridTranslationPipeline:
                     snapshot_interval=snapshot_interval,
                 )
                 if stop is not None:
-                    if _is_pause_stop(stop):
+                    if not self.balanced and _is_pause_stop(stop):
                         self._release_attempt(cid)
                     return stop
                 if not ok:
@@ -1431,6 +2162,8 @@ class HybridTranslationPipeline:
                     }
                 )
                 self.tracer.write_summary()
+        except _Collision as exc:
+            return _blocked(str(exc), "glossary_alias_collision")
         finally:
             self._close_aux_sessions()
             self.llama_manager.stop()

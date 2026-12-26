@@ -90,6 +90,10 @@ class LlamaServerUnavailableError(LlamaServerError):
 class LlamaContextOverflowError(LlamaServerError):
     """The prompt or requested output does not fit the slot."""
 
+    def __init__(self, message: str, *, sent: bool = True):
+        super().__init__(message)
+        self.sent = sent
+
 
 def _context_overflow(response: httpx.Response) -> bool:
     if response.status_code != 400:
@@ -699,7 +703,9 @@ class LlamaServerRunner:
         ctx = self.ctx_size if slot_ctx is None else min(self.ctx_size, slot_ctx)
         planned = budget(ctx, prompt_tokens(messages), cjk, chars, max_tokens)
         if not planned.fits:
-            raise LlamaContextOverflowError("translation exceeds slot budget")
+            raise LlamaContextOverflowError(
+                "translation exceeds slot budget", sent=False
+            )
         return self._chat_complete(
             messages,
             max_tokens=planned.max_tokens,
@@ -712,8 +718,28 @@ class LlamaServerRunner:
             logit_bias=self._ensure_cjk_logit_bias(),
         )
 
-    def translate_text(
-        self,
+    def observed_slot_context(self) -> int | None:
+        """llama-server /props reports n_ctx per slot in default settings."""
+        try:
+            with httpx.Client(
+                base_url=self.base_url,
+                trust_env=False,
+                timeout=2.0,
+                transport=self._transport,
+            ) as client:
+                data = client.get("/props").raise_for_status().json()
+            settings = (
+                data.get("default_generation_settings")
+                if isinstance(data, dict)
+                else None
+            )
+            value = settings.get("n_ctx") if isinstance(settings, dict) else None
+            return value if type(value) is int and value > 0 else None
+        except (ValueError, httpx.HTTPError):
+            return None
+
+    @staticmethod
+    def translation_messages(
         *,
         chapter_id: int,
         style_data: dict[str, Any],
@@ -722,12 +748,7 @@ class LlamaServerRunner:
         raw_text: str,
         is_continuation: bool = False,
         system_glossary_context_text: str | None = None,
-        max_tokens: int = 12288,
-        temperature: float = 0.2,
-        top_p: float = 0.95,
-        top_k: int = 64,
-        min_p: float = 0.05,
-    ) -> LocalCompletionResult:
+    ) -> list[dict[str, str]]:
         style_block = _format_style_block(style_data)
         static_glossary_candidate = (
             system_glossary_context_text
@@ -776,15 +797,43 @@ class LlamaServerRunner:
         user_parts.append(f"### Nguyên tác tiếng Trung\n{raw_text.strip()}")
         user_content = "\n\n".join(user_parts)
 
+        return [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_content},
+        ]
+
+    def translate_text(
+        self,
+        *,
+        chapter_id: int,
+        style_data: dict[str, Any],
+        glossary_context_text: str,
+        prev_tail_text: str,
+        raw_text: str,
+        is_continuation: bool = False,
+        system_glossary_context_text: str | None = None,
+        max_tokens: int = 12288,
+        temperature: float = 0.2,
+        top_p: float = 0.95,
+        top_k: int = 64,
+        min_p: float = 0.05,
+    ) -> LocalCompletionResult:
+        messages = self.translation_messages(
+            chapter_id=chapter_id,
+            style_data=style_data,
+            glossary_context_text=glossary_context_text,
+            prev_tail_text=prev_tail_text,
+            raw_text=raw_text,
+            is_continuation=is_continuation,
+            system_glossary_context_text=system_glossary_context_text,
+        )
+        system_prompt, user_content = (m["content"] for m in messages)
         est_prompt_tokens = _estimate_prompt_tokens(system_prompt + "\n" + user_content)
         safe_max_tokens = max(
             2048, min(max_tokens, self.ctx_size - est_prompt_tokens - 512)
         )
         return self._chat_complete(
-            [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_content},
-            ],
+            messages,
             max_tokens=safe_max_tokens,
             temperature=temperature,
             top_p=top_p,
@@ -934,7 +983,7 @@ class LlamaServerRunner:
             ctx = self.ctx_size if slot_ctx is None else min(self.ctx_size, slot_ctx)
             planned = patch_budget(ctx, prompt_tokens(messages), expected, max_tokens)
             if not planned.fits:
-                raise LlamaContextOverflowError("patch exceeds slot budget")
+                raise LlamaContextOverflowError("patch exceeds slot budget", sent=False)
             max_tokens = planned.max_tokens
         res = self._chat_complete(
             messages,
