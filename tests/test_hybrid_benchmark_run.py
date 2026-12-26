@@ -206,8 +206,13 @@ def test_guard_logs_before_clone_and_handles_exception(tmp_path, monkeypatch):
     assert hybrid.HybridTranslationPipeline.__init__ is original
 
 
-@pytest.mark.parametrize("branch", ["L0", "A"])
-def test_run_slice_uses_real_clone_and_private_final(tmp_path, monkeypatch, branch):
+@pytest.mark.parametrize(
+    ("branch", "waits", "expected"),
+    [("L0", [{"wait_seconds": 30}], 30), ("A", [], 0), ("A", None, None)],
+)
+def test_run_slice_uses_real_clone_and_private_final(
+    tmp_path, monkeypatch, branch, waits, expected
+):
     import yaml
     from types import SimpleNamespace
     from test_clone_book_benchmark import make_slice_source
@@ -270,7 +275,10 @@ def test_run_slice_uses_real_clone_and_private_final(tmp_path, monkeypatch, bran
         ]
         run._save(
             directory / "run_summary.json",
-            dict(invocations=calls, quota_wait_events=[{"wait_seconds": 30}]),
+            dict(
+                invocations=calls,
+                **({} if waits is None else {"quota_wait_events": waits}),
+            ),
         )
         return SimpleNamespace(status="completed")
 
@@ -279,7 +287,7 @@ def test_run_slice_uses_real_clone_and_private_final(tmp_path, monkeypatch, bran
     summary = run._load(result)
     assert "private translation" not in result.read_text()
     assert summary["totals"]["agy_total"] == 44
-    assert summary["wait_seconds"] == 30
+    assert summary["wait_seconds"] == expected
     assert [row["chapter_id"] for row in summary["rows"]] == [3, 4]
     for row in summary["rows"]:
         assert (
@@ -308,3 +316,62 @@ def test_seed_callback_runs_only_once(tmp_path, monkeypatch):
     ]
     assert paths[0] == paths[1]
     assert calls == [paths[0].parent]
+
+
+@pytest.mark.parametrize("route", ["local", "rescue", "replay"])
+def test_repeated_repair_crash_never_promotes(tmp_path, monkeypatch, route):
+    monkeypatch.setattr(run.ws, "PROJECT_ROOT", tmp_path)
+    raw = "陈平安" + "走" * 250
+    ws = _setup_workspace(tmp_path / ".tmp-bench", {1: raw})
+    cfg = OrchestratorConfig(
+        workspace_root=ws,
+        engine="hybrid",
+        seed_chapters=0,
+        hybrid_glossary_mode="off",
+        stop_after="translate",
+    )
+    bad = "# Chương 1: Mở\n\n" + "Trần Bình An 走. " + "Hắn bước đi. " * 40
+
+    def translate(**kwargs):
+        return LocalCompletionResult(
+            content="x" if route == "rescue" else bad,
+            wall_seconds=1,
+            completion_tokens=100,
+        )
+
+    def crash(**kwargs):
+        raise hybrid.LlamaServerCrashError("repair")
+
+    observer = run.StageCollector(ws, "kiem-lai")
+    with run.observe(observer):
+        pipe, tracer, journal = _make_pipeline(
+            ws, cfg, _FakeManager(), _FakeLocalRunner(translate, crash)
+        )
+        if route == "replay":
+            ctx = hybrid.build_chapter_glossary_context(ws, 1, raw)
+            inputs = dict(
+                chapter=1,
+                raw=raw,
+                chunks=[raw],
+                style=pipe._load_style_data(),
+                tail="",
+                glossary=hybrid._format_local_glossary_compact(ctx),
+                chunked=False,
+            )
+            observer.pending[1] = (pipe, inputs, [ctx])
+            observer.replay()
+            assert 1 in observer.replayed and 1 in observer.pending
+            assert not tracer.summary.invocations
+            calls = observer.replay_calls
+        else:
+            if route == "rescue":
+                monkeypatch.setattr(
+                    pipe, "_escalate_chunk_to_agy", lambda **kwargs: (bad, None)
+                )
+            result = pipe.run_translation_loop()
+            assert result["status"] == "paused"
+            assert result["error_code"] == "llama_server_repeated_crash"
+            assert journal.get_attempts(cfg.run_id, "chapter_1") == 0
+            calls = tracer.summary.invocations
+        assert [call["status"] for call in calls[-2:]] == ["crashed", "crashed"]
+        assert not list((ws / "translations").iterdir())

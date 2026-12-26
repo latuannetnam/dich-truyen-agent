@@ -472,11 +472,14 @@ def run_slice(
     elapsed = monotonic() - begin
     trace = _load(clone / "reports" / "runs" / config.run_id / "run_summary.json")
     calls = [_call(inv) for inv in trace["invocations"]]
-    waits = [
-        event.get("actual_seconds", event.get("wait_seconds"))
-        for event in trace.get("quota_wait_events", [])
-    ]
-    wait = sum(waits) if all(isinstance(t, (float, int)) for t in waits) else None
+    events = trace.get("quota_wait_events")
+    wait = None
+    if isinstance(events, list):
+        waits = [
+            event.get("actual_seconds", event.get("wait_seconds")) for event in events
+        ]
+        if all(type(t) in (float, int) and t >= 0 for t in waits):
+            wait = sum(waits)
     records = ws._prefix(clone, spec.end, spec.end + 1)
     replay_start = monotonic()
     observer.replay()

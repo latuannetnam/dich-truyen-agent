@@ -1004,7 +1004,7 @@ class HybridTranslationPipeline:
         if not ver.ok and ver.length_ratio_ok and (has_bad_lines or only_missing_terms):
             repaired_attempted = True
             self.hs["local_surgical_repairs"]["attempted"] += 1
-            (patches, rep_res), stop = self._call_local_with_crash_breaker(
+            repair_result, stop = self._call_local_with_crash_breaker(
                 lambda bl=ver.bad_lines, cc=ctx_compact, mt=ver.missing_terms, tl=text.splitlines(), rt=chunk_raw: (
                     self.llama_runner.repair_lines(
                         chapter_id=cid,
@@ -1019,6 +1019,7 @@ class HybridTranslationPipeline:
             )
             if stop is not None:
                 return "", None, False, stop
+            patches, rep_res = repair_result
             self._record_local_invocation(
                 chapter_id=cid, subphase="local_repair", res=rep_res
             )
@@ -1268,18 +1269,16 @@ class HybridTranslationPipeline:
                             and 0 < len(esc_ver.bad_lines) <= MAX_SURGICAL_BAD_LINES
                         ):
                             self.hs["local_surgical_repairs"]["attempted"] += 1
-                            (esc_patches, esc_rep_res), stop = (
-                                self._call_local_with_crash_breaker(
-                                    lambda bl=esc_ver.bad_lines, cc=ctx_compact, mt=esc_ver.missing_terms, tl=text.splitlines(), rt=chunk_raw: (
-                                        self.llama_runner.repair_lines(
-                                            chapter_id=cid,
-                                            bad_lines=bl,
-                                            glossary_context_text=cc,
-                                            style_data=style_data,
-                                            missing_terms=mt or None,
-                                            translated_lines=tl,
-                                            raw_text=rt,
-                                        )
+                            repair_result, stop = self._call_local_with_crash_breaker(
+                                lambda bl=esc_ver.bad_lines, cc=ctx_compact, mt=esc_ver.missing_terms, tl=text.splitlines(), rt=chunk_raw: (
+                                    self.llama_runner.repair_lines(
+                                        chapter_id=cid,
+                                        bad_lines=bl,
+                                        glossary_context_text=cc,
+                                        style_data=style_data,
+                                        missing_terms=mt or None,
+                                        translated_lines=tl,
+                                        raw_text=rt,
                                     )
                                 )
                             )
@@ -1287,6 +1286,7 @@ class HybridTranslationPipeline:
                                 if _is_pause_stop(stop):
                                     self._release_attempt(cid)
                                 return stop
+                            esc_patches, esc_rep_res = repair_result
                             self._record_local_invocation(
                                 chapter_id=cid,
                                 subphase="local_repair",
