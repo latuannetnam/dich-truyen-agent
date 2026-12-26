@@ -392,3 +392,57 @@ def test_resolve_hybrid_settings_lora_and_mtp_none(tmp_path: Path) -> None:
     assert legacy.llama_lora is None
     assert legacy.llama_mtp_disabled is False
     assert legacy.llama_lora_disabled is False
+
+
+def test_quality_policy_provenance(tmp_path, monkeypatch):
+    from dich_truyen_agent.orchestrator.models import resolve_quality_policy
+
+    for key in ("QUALITY_PROFILE", "CHUNK_TARGET", "CHUNK_THRESHOLD"):
+        monkeypatch.delenv("DICH_TRUYEN_HYBRID_" + key, raising=False)
+    resolve = OrchestratorConfig.resolve_hybrid_settings
+    assert not resolve()["hybrid_chunk_target_explicit"]
+    env = tmp_path / ".env"
+    env.write_text(
+        "DICH_TRUYEN_HYBRID_QUALITY_PROFILE=balanced\nDICH_TRUYEN_HYBRID_CHUNK_THRESHOLD=6500"
+    )
+    assert resolve(env_file=env)["hybrid_quality_revision"] == "balanced-v1"
+    monkeypatch.setenv("DICH_TRUYEN_HYBRID_QUALITY_PROFILE", " Legacy ")
+    monkeypatch.setenv("DICH_TRUYEN_HYBRID_CHUNK_TARGET", "4000")
+    cfg = OrchestratorConfig(workspace_root=tmp_path, **resolve(env_file=env))
+    assert cfg.hybrid_quality_revision == "legacy-v2112"
+    assert cfg.hybrid_chunk_threshold_explicit and cfg.hybrid_chunk_target_explicit
+    monkeypatch.setenv("DICH_TRUYEN_HYBRID_QUALITY_PROFILE", "invalid")
+    with pytest.raises(ValueError):
+        resolve()
+    assert (
+        resolve(explicit_quality_profile="balanced")["hybrid_quality_revision"]
+        == "balanced-v1"
+    )
+    direct = OrchestratorConfig(
+        workspace_root=tmp_path,
+        hybrid_chunk_target_cjk=4000,
+        hybrid_quality_profile="balanced",
+    )
+    saved = RunPolicy.from_config(direct).model_dump()
+    assert (
+        saved["hybrid_chunk_target_explicit"]
+        and not saved["hybrid_chunk_threshold_explicit"]
+    )
+    assert resolve_quality_policy(saved, {})["hybrid_chunk_target_explicit"]
+    old = resolve_quality_policy(
+        {"hybrid_chunk_target_cjk": 4000, "hybrid_chunk_threshold_cjk": 6000}, {}
+    )
+    assert old["hybrid_quality_profile"] == "legacy"
+    assert (
+        not old["hybrid_chunk_target_explicit"]
+        and old["hybrid_chunk_threshold_explicit"]
+    )
+    saved["hybrid_quality_revision"] = "unknown"
+    with pytest.raises(ValueError, match="--hybrid-quality-profile"):
+        resolve_quality_policy(saved, {})
+    assert (
+        resolve_quality_policy(saved, {"hybrid_quality_profile": "balanced"})[
+            "hybrid_quality_revision"
+        ]
+        == "balanced-v1"
+    )

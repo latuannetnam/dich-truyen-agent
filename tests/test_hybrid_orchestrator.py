@@ -1224,9 +1224,29 @@ def test_cli_allows_engine_override_on_resume_and_orchestrator_switches_both_way
         )(),
     )
 
+    summary_file = run_dir / "run_summary.json"
+    monkeypatch.setenv("DICH_TRUYEN_HYBRID_QUALITY_PROFILE", "balanced")
+    orch.resume(ws)
+    decoded = json.loads(summary_file.read_text())
+    assert decoded["run_policy"]["hybrid_quality_revision"] == "legacy-v2112"
+    assert not decoded["run_policy"]["hybrid_chunk_target_explicit"]
+    decoded["run_policy"]["hybrid_quality_revision"] = "future-v9"
+    summary_file.write_text(json.dumps(decoded))
+    bad = orch.resume(ws)
+    assert bad.exit_code == 3 and "--hybrid-quality-profile" in bad.error_message
+    assert json.loads(summary_file.read_text()) == decoded
+
     # agy -> hybrid
     orch.resume(
-        ws, engine_override="hybrid", hybrid_overrides={"hybrid_glossary_mode": "off"}
+        ws,
+        engine_override="hybrid",
+        hybrid_overrides={
+            "hybrid_glossary_mode": "off",
+            "hybrid_chunk_target_cjk": 4000,
+            "hybrid_quality_profile": "balanced",
+            "llama_lora": "none",
+            "llama_mtp_model": "none",
+        },
     )
     saved = json.loads((run_dir / "run_summary.json").read_text(encoding="utf-8"))
     assert saved["run_policy"]["engine"] == "hybrid"
@@ -1240,6 +1260,19 @@ def test_cli_allows_engine_override_on_resume_and_orchestrator_switches_both_way
     assert saved2["run_policy"]["engine"] == "agy"
     assert saved2["hybrid_summary"]["engine_switches"][-1]["from_engine"] == "hybrid"
     assert saved2["hybrid_summary"]["engine_switches"][-1]["to_engine"] == "agy"
+
+    monkeypatch.setenv("DICH_TRUYEN_HYBRID_QUALITY_PROFILE", "invalid")
+    monkeypatch.setenv("DICH_TRUYEN_HYBRID_CHUNK_THRESHOLD", "bad")
+    orch.resume(ws, engine_override="hybrid")
+    again = json.loads((run_dir / "run_summary.json").read_text())
+    policy = again["run_policy"]
+    assert policy["hybrid_quality_revision"] == "balanced-v1"
+    assert (
+        policy["hybrid_chunk_target_explicit"]
+        and not policy["hybrid_chunk_threshold_explicit"]
+    )
+    assert policy["llama_lora_disabled"] and policy["llama_mtp_disabled"]
+    assert len(again["hybrid_summary"]["engine_switches"]) == 3
 
 
 def test_resume_switch_env_fallback_and_tracer_preserves_policy(
@@ -1449,11 +1482,17 @@ def test_cli_start_resolves_hybrid_flags_and_all_resume_overrides(
     ):
         monkeypatch.delenv(key, raising=False)
 
+    with pytest.raises(SystemExit):
+        cli.build_parser().parse_args(
+            ["orchestrate", "--hybrid-quality-profile", "wrong"]
+        )
     start_args = cli.build_parser().parse_args(
         [
             "orchestrate",
             "--workspace",
             str(ws),
+            "--hybrid-quality-profile",
+            "balanced",
             "--engine",
             "hybrid",
             "--llama-url",
@@ -1485,6 +1524,7 @@ def test_cli_start_resolves_hybrid_flags_and_all_resume_overrides(
     assert cfg.engine == "hybrid"
     assert cfg.llama_url == "http://127.0.0.1:9999"
     assert cfg.llama_bin == "/env/llama"
+    assert cfg.hybrid_quality_revision == "balanced-v1"
     assert cfg.llama_model == "/cli/model.gguf"
     assert cfg.llama_mtp_model == "/cli/mtp.gguf"
     assert cfg.llama_n_cpu_moe == 17
@@ -1502,6 +1542,8 @@ def test_cli_start_resolves_hybrid_flags_and_all_resume_overrides(
             "--workspace",
             str(ws),
             "--resume",
+            "--hybrid-quality-profile",
+            "balanced",
             "--engine",
             "hybrid",
             "--llama-url",
@@ -1533,6 +1575,7 @@ def test_cli_start_resolves_hybrid_flags_and_all_resume_overrides(
     assert out_resume.exit_code == 0
     assert captured["engine_override"] == "hybrid"
     assert captured["hybrid_overrides"] == {
+        "hybrid_quality_profile": "balanced",
         "llama_url": "http://127.0.0.1:8888",
         "llama_bin": "/r/bin",
         "llama_model": "/r/model.gguf",

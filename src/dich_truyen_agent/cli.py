@@ -266,6 +266,9 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         default=False,
     )
+    orch.add_argument(
+        "--hybrid-quality-profile", choices=("legacy", "balanced"), default=None
+    )
     orch.add_argument("--hybrid-chunk-threshold", type=int, default=None)
     orch.add_argument("--hybrid-chunk-target", type=int, default=None)
     orch.add_argument("--hybrid-max-local-cjk", type=int, default=None)
@@ -793,6 +796,8 @@ def run_orchestrate(args: argparse.Namespace) -> Any:
         )
 
     hybrid_overrides: dict[str, Any] = {}
+    if getattr(args, "hybrid_quality_profile", None) is not None:
+        hybrid_overrides["hybrid_quality_profile"] = args.hybrid_quality_profile
     if getattr(args, "llama_url", None) is not None:
         hybrid_overrides["llama_url"] = args.llama_url
     if getattr(args, "llama_bin", None) is not None:
@@ -1198,6 +1203,7 @@ def run_orchestrate(args: argparse.Namespace) -> Any:
                 explicit_llama_autostart=(
                     False if getattr(args, "llama_no_autostart", False) else None
                 ),
+                explicit_quality_profile=getattr(args, "hybrid_quality_profile", None),
                 explicit_chunk_threshold=getattr(args, "hybrid_chunk_threshold", None),
                 explicit_chunk_target=getattr(args, "hybrid_chunk_target", None),
                 explicit_max_local_cjk=getattr(args, "hybrid_max_local_cjk", None),

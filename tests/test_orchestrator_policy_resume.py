@@ -63,7 +63,21 @@ def test_paused_run_summary_contains_policy_and_resume_pins_it(tmp_path: Path) -
         allow_harness_permission_bypass=True,
     )
 
+    observed = []
+
+    def preflight():
+        observed.append(
+            json.loads(
+                (
+                    wf.root / "reports" / "runs" / config.run_id / "run_summary.json"
+                ).read_text()
+            )["run_policy"]
+        )
+        return []
+
+    orchestrator.runner.get_available_models = preflight
     first_outcome = orchestrator.start(config)
+    assert observed[0]["hybrid_quality_revision"] == "legacy-v2112"
     assert first_outcome.status == "paused"
 
     # Verify run_summary.json contains run_policy
@@ -89,7 +103,20 @@ def test_paused_run_summary_contains_policy_and_resume_pins_it(tmp_path: Path) -
     assert policy["allow_harness_permission_bypass"] is True
 
     # Resume the paused run
-    resumed = orchestrator.resume(wf.root, decision="approve")
+    resumed = orchestrator.resume(
+        wf.root,
+        decision="approve",
+        hybrid_overrides={"hybrid_quality_profile": "balanced"},
+    )
+    event = json.loads(summary_file.read_text())["hybrid_summary"]["engine_switches"][
+        -1
+    ]
+    assert event["effective_chapter_id"] == 1
+    assert (
+        event["old"]["hybrid_quality_profile"] == "legacy"
+        and event["new"]["hybrid_quality_profile"] == "balanced"
+    )
+    assert event["reason"]
     assert resumed.status == "completed"
 
 

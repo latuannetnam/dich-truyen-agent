@@ -27,6 +27,8 @@ from dich_truyen_agent.orchestrator.models import (
     RunOutcome,
     RunPolicy,
     RunSummary,
+    quality_snapshot,
+    resolve_quality_policy,
 )
 from dich_truyen_agent.orchestrator.quota import (
     UltraQuotaGuard,
@@ -41,7 +43,10 @@ from dich_truyen_agent.orchestrator.workspace_ops import WorkspaceOps
 from dich_truyen_agent.paths import find_project_root, workspace_paths
 from dich_truyen_agent.storage import atomic_write_text, load_yaml_model
 from dich_truyen_agent.styles import load_style, resolve_style_path
-from dich_truyen_agent.workspace import initialize_workspace
+from dich_truyen_agent.workspace import (
+    get_next_pending_translation,
+    initialize_workspace,
+)
 
 
 def _open_checkpoint_conn(db_path: Path) -> sqlite3.Connection:
@@ -446,6 +451,30 @@ class BookOrchestrator:
                         except Exception:
                             pass
 
+        # Pin policy before native model discovery, even if discovery fails.
+        run_dir = workspace_root / "reports" / "runs" / config.run_id
+        tracer = ActivityTracer(
+            run_dir,
+            RunSummary(
+                run_id=config.run_id,
+                status="running",
+                start_at=config.start_at,
+                stop_after=config.stop_after,
+                selected_span=(config.start_at, config.stop_after),
+                current_phase="inspect",
+                requested_formats=config.formats,
+                global_model=config.global_model,
+                translation_model=config.translation_model,
+                allow_harness_permission_bypass=config.allow_harness_permission_bypass,
+                run_policy=RunPolicy.from_config(config).model_dump(),
+            ),
+        )
+        if config.engine == "agy" and config.hybrid_quality_profile_explicit:
+            print(
+                "Hybrid quality profile saved, inactive while engine is agy.",
+                file=sys.stderr,
+            )
+
         # Model validation preflight
         skip_agy_preflight = config.engine == "hybrid" and (
             config.hybrid_glossary_mode in ("local", "off")
@@ -466,42 +495,52 @@ class BookOrchestrator:
             if models_to_check or config.fallback_model:
                 try:
                     avail = self.runner.get_available_models()
-                    if avail:
-                        for m in models_to_check:
-                            if m not in avail:
-                                return RunOutcome(
-                                    status="blocked",
-                                    run_id=config.run_id,
-                                    selected_span=(
-                                        config.start_at,
-                                        config.stop_after,
-                                    ),
-                                    current_phase="model_preflight",
-                                    error_code="invalid_model",
-                                    error_message=f"Requested model '{m}' is not available in agy models ({avail})",
-                                    exit_code=3,
-                                )
-                        if config.fallback_model and config.fallback_model not in avail:
-                            if config.fallback_model_explicit:
-                                return RunOutcome(
-                                    status="blocked",
-                                    run_id=config.run_id,
-                                    selected_span=(
-                                        config.start_at,
-                                        config.stop_after,
-                                    ),
-                                    current_phase="model_preflight",
-                                    error_code="invalid_model",
-                                    error_message=f"Requested model '{config.fallback_model}' is not available in agy models ({avail})",
-                                    exit_code=3,
-                                )
-                            config.fallback_model = None
                 except Exception:
-                    pass
-
-        run_dir = workspace_root / "reports" / "runs" / config.run_id
-        run_dir.mkdir(parents=True, exist_ok=True)
-
+                    avail = None
+                if avail:
+                    for m in models_to_check:
+                        if m not in avail:
+                            tracer.update_status(
+                                "blocked",
+                                current_phase="model_preflight",
+                                error_code="invalid_model",
+                            )
+                            return RunOutcome(
+                                status="blocked",
+                                run_id=config.run_id,
+                                selected_span=(
+                                    config.start_at,
+                                    config.stop_after,
+                                ),
+                                current_phase="model_preflight",
+                                error_code="invalid_model",
+                                error_message=f"Requested model '{m}' is not available in agy models ({avail})",
+                                exit_code=3,
+                            )
+                    if config.fallback_model and config.fallback_model not in avail:
+                        if config.fallback_model_explicit:
+                            tracer.update_status(
+                                "blocked",
+                                current_phase="model_preflight",
+                                error_code="invalid_model",
+                            )
+                            return RunOutcome(
+                                status="blocked",
+                                run_id=config.run_id,
+                                selected_span=(
+                                    config.start_at,
+                                    config.stop_after,
+                                ),
+                                current_phase="model_preflight",
+                                error_code="invalid_model",
+                                error_message=f"Requested model '{config.fallback_model}' is not available in agy models ({avail})",
+                                exit_code=3,
+                            )
+                        config.fallback_model = None
+                        tracer.summary.run_policy = RunPolicy.from_config(
+                            config
+                        ).model_dump()
+                        tracer.write_summary()
         # Persist initial manifest
         self._save_manifest(
             workspace_root,
@@ -527,6 +566,7 @@ class BookOrchestrator:
             config=config,
             checkpointer=saver,
             journal=journal,
+            tracer=tracer,
             quota_guard=self.quota_guard,
         )
 
@@ -847,7 +887,7 @@ class BookOrchestrator:
             ):
                 env_file = find_project_root(workspace_root) / ".env"
                 env_hybrid = OrchestratorConfig.resolve_hybrid_settings(
-                    env_file=env_file
+                    env_file=env_file, llama_only=True
                 )
                 for k in (
                     "llama_bin",
@@ -902,6 +942,7 @@ class BookOrchestrator:
                         config_kwargs[k] = env_hybrid[k]
 
             try:
+                config_kwargs.update(resolve_quality_policy(policy, applied_overrides))
                 config = OrchestratorConfig(**config_kwargs)
                 if config.engine == "hybrid":
                     validate_loopback_url(config.llama_url)
@@ -919,8 +960,22 @@ class BookOrchestrator:
                     exit_code=3,
                 )
 
+            effective_policy = RunPolicy.from_config(config).model_dump()
+            summary["run_policy"] = effective_policy
+            if config.engine == "agy" and "hybrid_quality_profile" in applied_overrides:
+                print(
+                    "Hybrid quality profile saved, inactive while engine is agy.",
+                    file=sys.stderr,
+                )
             if applied_overrides:
-                summary["run_policy"] = RunPolicy.from_config(config).model_dump()
+                pending = get_next_pending_translation(workspace_root)
+                chapter_id = None
+                if (
+                    pending.status is OperationStatus.OK
+                    and pending.progress
+                    and pending.progress.completed < pending.progress.total
+                ):
+                    chapter_id = json.loads(pending.reason)["chapter_id"]
                 hs = summary.get("hybrid_summary")
                 if not isinstance(hs, dict):
                     hs = {}
@@ -936,9 +991,13 @@ class BookOrchestrator:
                             workspace_root
                         ),
                         "overrides": applied_overrides,
+                        "reason": "explicit_resume_override",
+                        "effective_chapter_id": chapter_id,
+                        "old": quality_snapshot(policy),
+                        "new": quality_snapshot(effective_policy),
                     }
                 )
-                atomic_write_text(summary_file, json.dumps(summary, indent=2))
+            atomic_write_text(summary_file, json.dumps(summary, indent=2))
 
             tracer: ActivityTracer | None = None
             try:

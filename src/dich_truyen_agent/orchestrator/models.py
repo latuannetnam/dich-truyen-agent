@@ -36,6 +36,57 @@ def _read_env_value(key: str, env_file: Path | None = None) -> str | None:
     return None
 
 
+QUALITY_REVISIONS = {"legacy": "legacy-v2112", "balanced": "balanced-v1"}
+DEFAULT_QUALITY_PROFILE = "legacy"
+CHUNK_DEFAULTS = {"threshold": 6500, "target": 4000}
+
+
+def quality_snapshot(policy: dict) -> dict:
+    """Normalize missing legacy fields for history, preserving unknown revisions."""
+    profile = policy.get("hybrid_quality_profile", "legacy")
+    result = {
+        "hybrid_quality_profile": profile,
+        "hybrid_quality_revision": policy.get(
+            "hybrid_quality_revision", QUALITY_REVISIONS.get(profile)
+        ),
+    }
+    for name, default in CHUNK_DEFAULTS.items():
+        number = f"hybrid_chunk_{name}_cjk"
+        flag = f"hybrid_chunk_{name}_explicit"
+        result[number] = policy.get(number, default)
+        result[flag] = policy.get(flag, result[number] != default)
+    return result
+
+
+def resolve_quality_policy(saved: dict, overrides: dict) -> dict:
+    """Decode pinned settings without consulting new-run defaults or environment."""
+    saved = quality_snapshot(saved)
+    key = "hybrid_quality_profile"
+    profile = overrides.get(key, saved[key])
+    if profile not in QUALITY_REVISIONS:
+        raise ValueError(
+            f"Invalid hybrid quality profile {profile!r}. Choose --hybrid-quality-profile legacy or balanced"
+        )
+    revision = QUALITY_REVISIONS[profile]
+    if (
+        key not in overrides
+        and saved.get("hybrid_quality_revision", revision) != revision
+    ):
+        raise ValueError(
+            f"Unsupported hybrid quality revision {saved['hybrid_quality_revision']!r}. Select --hybrid-quality-profile legacy or balanced explicitly"
+        )
+    result = {key: profile, "hybrid_quality_revision": revision}
+    for name in CHUNK_DEFAULTS:
+        number = f"hybrid_chunk_{name}_cjk"
+        flag = f"hybrid_chunk_{name}_explicit"
+        result[flag] = number in overrides or saved[flag]
+        if number in overrides:
+            if overrides[number] <= 0:
+                raise ValueError(f"{number} must be positive")
+            result[number] = overrides[number]
+    return result
+
+
 class OrchestratorConfig(BaseModel):
     """Configuration for an orchestrator run, validating CLI arguments, env vars, and defaults."""
 
@@ -81,12 +132,33 @@ class OrchestratorConfig(BaseModel):
     llama_lora_disabled: bool = False
     llama_n_cpu_moe: int | None = Field(default=None, ge=0)
     llama_autostart: bool = True
+    hybrid_quality_profile: Literal["legacy", "balanced"] = "legacy"
+    hybrid_quality_revision: str = "legacy-v2112"
+    hybrid_quality_profile_explicit: bool = Field(default=False, exclude=True)
+    hybrid_chunk_threshold_explicit: bool = False
+    hybrid_chunk_target_explicit: bool = False
     hybrid_chunk_threshold_cjk: int = Field(default=6500, gt=0)
     hybrid_chunk_target_cjk: int = Field(default=4000, gt=0)
     hybrid_max_local_cjk: int = Field(default=0, ge=0)
     hybrid_glossary_mode: Literal["agy", "local", "off"] = "agy"
     hybrid_glossary_window_chapters: int = Field(default=10, gt=0)
     hybrid_glossary_batch_candidates: int = Field(default=150, gt=0)
+
+    @model_validator(mode="before")
+    @classmethod
+    def capture_quality_inputs(cls, values):
+        if not isinstance(values, dict):
+            return values
+        values = dict(values)
+        values.setdefault(
+            "hybrid_quality_profile_explicit", "hybrid_quality_profile" in values
+        )
+        values.setdefault("hybrid_quality_profile", DEFAULT_QUALITY_PROFILE)
+        for name in CHUNK_DEFAULTS:
+            values.setdefault(
+                f"hybrid_chunk_{name}_explicit", f"hybrid_chunk_{name}_cjk" in values
+            )
+        return {**values, **resolve_quality_policy(values, {})}
 
     @field_validator("run_id")
     @classmethod
@@ -285,6 +357,8 @@ class OrchestratorConfig(BaseModel):
         cls,
         *,
         explicit_engine: str | None = None,
+        explicit_quality_profile: str | None = None,
+        llama_only: bool = False,
         explicit_llama_url: str | None = None,
         explicit_llama_bin: str | None = None,
         explicit_llama_model: str | None = None,
@@ -341,7 +415,7 @@ class OrchestratorConfig(BaseModel):
             explicit_llama_lora, "DICH_TRUYEN_LLAMA_LORA"
         )
 
-        return {
+        settings = {
             "engine": (
                 explicit_engine.strip().lower()
                 if explicit_engine is not None and explicit_engine.strip()
@@ -377,16 +451,31 @@ class OrchestratorConfig(BaseModel):
                 if explicit_llama_autostart is not None
                 else _parse_bool("DICH_TRUYEN_LLAMA_AUTOSTART", True)
             ),
-            "hybrid_chunk_threshold_cjk": (
-                explicit_chunk_threshold
-                if explicit_chunk_threshold is not None
-                else _parse_int("DICH_TRUYEN_HYBRID_CHUNK_THRESHOLD", 6500)
-            ),
-            "hybrid_chunk_target_cjk": (
-                explicit_chunk_target
-                if explicit_chunk_target is not None
-                else _parse_int("DICH_TRUYEN_HYBRID_CHUNK_TARGET", 4000)
-            ),
+        }
+        if llama_only:
+            return settings
+        profile = _pick_str(
+            explicit_quality_profile, "DICH_TRUYEN_HYBRID_QUALITY_PROFILE"
+        )
+        inputs: dict[str, Any] = {
+            "hybrid_quality_profile": (profile or DEFAULT_QUALITY_PROFILE).lower()
+        }
+        for name, value in (
+            ("threshold", explicit_chunk_threshold),
+            ("target", explicit_chunk_target),
+        ):
+            if value is None:
+                raw = _read_env_value(
+                    f"DICH_TRUYEN_HYBRID_CHUNK_{name.upper()}", env_file
+                )
+                value = int(raw) if raw is not None else None
+            if value is not None:
+                inputs[f"hybrid_chunk_{name}_cjk"] = value
+        return {
+            **settings,
+            **{f"hybrid_chunk_{k}_cjk": v for k, v in CHUNK_DEFAULTS.items()},
+            **resolve_quality_policy({}, inputs),
+            "hybrid_quality_profile_explicit": profile is not None,
             "hybrid_max_local_cjk": (
                 explicit_max_local_cjk
                 if explicit_max_local_cjk is not None
@@ -447,12 +536,23 @@ class RunPolicy(BaseModel):
     llama_lora_disabled: bool = False
     llama_n_cpu_moe: int | None = None
     llama_autostart: bool = True
-    hybrid_chunk_threshold_cjk: int = 6500
-    hybrid_chunk_target_cjk: int = 4000
+    hybrid_quality_profile: Literal["legacy", "balanced"] = "legacy"
+    hybrid_quality_revision: str = "legacy-v2112"
+    hybrid_chunk_threshold_explicit: bool = False
+    hybrid_chunk_target_explicit: bool = False
+    hybrid_chunk_threshold_cjk: int = Field(default=6500, gt=0)
+    hybrid_chunk_target_cjk: int = Field(default=4000, gt=0)
     hybrid_max_local_cjk: int = 0
     hybrid_glossary_mode: Literal["agy", "local", "off"] = "agy"
     hybrid_glossary_window_chapters: int = 10
     hybrid_glossary_batch_candidates: int = 150
+
+    @model_validator(mode="before")
+    @classmethod
+    def decode_quality_policy(cls, values):
+        if not isinstance(values, dict):
+            return values
+        return {**values, **resolve_quality_policy(values, {})}
 
     @classmethod
     def from_config(cls, config: OrchestratorConfig) -> RunPolicy:
@@ -488,6 +588,10 @@ class RunPolicy(BaseModel):
             llama_lora_disabled=config.llama_lora_disabled,
             llama_n_cpu_moe=config.llama_n_cpu_moe,
             llama_autostart=config.llama_autostart,
+            hybrid_quality_profile=config.hybrid_quality_profile,
+            hybrid_quality_revision=config.hybrid_quality_revision,
+            hybrid_chunk_threshold_explicit=config.hybrid_chunk_threshold_explicit,
+            hybrid_chunk_target_explicit=config.hybrid_chunk_target_explicit,
             hybrid_chunk_threshold_cjk=config.hybrid_chunk_threshold_cjk,
             hybrid_chunk_target_cjk=config.hybrid_chunk_target_cjk,
             hybrid_max_local_cjk=config.hybrid_max_local_cjk,
