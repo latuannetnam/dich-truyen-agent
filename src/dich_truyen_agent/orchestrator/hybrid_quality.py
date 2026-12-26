@@ -529,6 +529,14 @@ def check_glossary_adherence(
     return GlossaryAdherenceResult(ok=not missing, missing_terms=missing)
 
 
+def _valid_chunk_header(lines: list[str], chapter_id: int) -> bool:
+    return (
+        len(lines) >= 2
+        and lines[1] == ""
+        and bool(re.match(rf"^# (?:Chương|Chuong) {chapter_id}(?!\d)", lines[0]))
+    )
+
+
 def verify_chunk_translation(
     raw_text: str,
     translated_text: str,
@@ -574,12 +582,7 @@ def verify_chunk_translation(
     reasons: list[str] = []
     header_ok = True
     if chapter_id is not None and not is_continuation:
-        first_line = lines[0] if lines else ""
-        if (
-            not re.match(rf"^# (?:Chương|Chuong) {chapter_id}(?!\d)", first_line)
-            or len(lines) < 2
-            or lines[1] != ""
-        ):
+        if not _valid_chunk_header(lines, chapter_id):
             header_ok = False
             reasons.append("bad_header")
             if lines:

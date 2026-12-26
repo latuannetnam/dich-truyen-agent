@@ -172,3 +172,31 @@ def test_fresh_repair_and_line_number():
 
 def test_nonfinal_divider_is_not_a_chapter_trailer():
     assert check("甲\n乙\n————", "Một.\nHai.\n————").status == "PASS"
+
+
+@pytest.mark.parametrize("scope", ["first", "chapter"])
+def test_length_ratio_excludes_both_headers(scope):
+    raw = "甲" * 200
+    q = check(raw, HEADER + "a" * 290, scope=scope)
+    assert q.status == "FAIL" and q.reason == "length_ratio"
+    assert q.findings[0].evidence["ratio"] == 1.45
+    q = check("# 第一章 " + "乙" * 50 + "\n\n" + raw, HEADER + "a" * 360, scope=scope)
+    assert q.status == "PASS"
+    assert q.observations["char_ratio"] == 1.8
+    assert check(raw, HEADER + "a" * 1200, scope=scope).status == "PASS"
+
+
+def test_reverse_case_collision_never_repairs_exact_rejected_alias():
+    chapter = names(True)
+    chapter.terms["乙"].translation = "ngụy bấn"
+    q = check("魏檗。", "Ngụy Bấn.", names(), chapter_ctx=chapter)
+    assert (q.status, q.action) == ("FAIL", "block")
+    assert "rejected_alias" not in q.codes
+    q = check("魏檗。", "ngụy bấn. 한", names(), chapter_ctx=chapter)
+    assert q.status == "FAIL" and q.reason == "cjk_residue"
+    assert "folded_alias_collision" in q.codes and "rejected_alias" not in q.codes
+
+    chapter.terms["魏檗"].rejected_aliases.append("Ngụy Ban")
+    q = check("魏檗。", "ngụy bấn.\nNgụy Ban.", names(), chapter_ctx=chapter)
+    assert q.status == "FAIL" and q.action == "repair"
+    assert [f.target_line for f in q.findings if f.code == "rejected_alias"] == [2]

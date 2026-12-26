@@ -16,6 +16,7 @@ from .hybrid_quality import (
     _cjk_count,
     _count_prose_paragraphs,
     _count_scene_dividers,
+    _valid_chunk_header,
     verify_chunk_translation,
 )
 from .hybrid_terms import alias_collisions, review_alias_collisions, count_terms
@@ -122,8 +123,8 @@ def _terms(raw, vi, body, chapter_ctx):
     ):
         for key, owner, alias in collisions:
             evidence = {"term": key, "owner": owner, "alias": alias}
+            blocked.add((key, alias))
             if action == "block":
-                blocked.add((key, alias))
                 for number in _matching_lines(vi, alias) or [None]:
                     yield Finding(code, severity, action, number, evidence)
             else:
@@ -203,6 +204,11 @@ def _soft_signals(raw, body):
             )
 
 
+_SOURCE_HEADER = re.compile(
+    r"^[ \t]*(?:#+[ \t]*)?第[ \t]*(?:\d+|[零〇一二两三四五六七八九十百千万]+)[ \t]*[章回]"
+)
+
+
 def assess(
     raw: str,
     vi: str,
@@ -228,11 +234,16 @@ def assess(
     has_header = bool(lines and not continuation and _HEADER.match(lines[0]))
     # Preserve normalized line numbers while excluding title text from body checks.
     body = "\n" + "\n".join(lines[1:]) if has_header else vi
+    if not continuation and _SOURCE_HEADER.match(raw) and "\n" in raw:
+        # Mask rather than delete the title so source offsets remain absolute.
+        title, _, rest = raw.partition("\n")
+        raw = " " * len(title) + "\n" + rest
+    # Both inputs now contain prose only. The continuation mode keeps line 1.
     ver = verify_chunk_translation(
         raw,
-        vi,
+        body,
         ctx,
-        is_continuation=continuation,
+        is_continuation=True,
         style_tone=tone,
         chapter_id=ctx.chapter_id,
     )
@@ -248,12 +259,12 @@ def assess(
                     "length_ratio",
                     "FAIL",
                     "resplit",
-                    evidence={"ratio": len(vi.strip()) / len(raw.strip())},
+                    evidence={"ratio": len(body.strip()) / len(raw.strip())},
                 )
             )
     if ver.dropped_content:
         findings.append(Finding("dropped_content", "FAIL", "resplit"))
-    if not ver.header_ok and lines:
+    if not continuation and lines and not _valid_chunk_header(lines, ctx.chapter_id):
         findings.append(Finding("bad_header", "FAIL", "repair", 1))
     for number, line in enumerate(lines, 1):
         if (number > 1 or continuation) and _HEADER.match(line):
