@@ -1,6 +1,6 @@
 # Thiết kế v2.11.3 — Nâng chất lượng dịch hybrid trên Gemma 4 26B A4B
 
-**Ngày** 26/12/2026 · **Trạng thái** Đề xuất chờ duyệt · **Phạm vi** Đợt 0, 1 và 2 của lộ trình nâng chất lượng không fine-tuning.
+**Ngày** 26/12/2026 · **Trạng thái** Đã chốt phạm vi thiết kế, chưa triển khai · **Phạm vi** Đợt 0, 1 và 2 của lộ trình nâng chất lượng không fine-tuning. [Kế hoạch triển khai](../plans/2026-12-26-v2113-hybrid-balanced-quality.md).
 
 ## 1. Quyết định và mục tiêu
 
@@ -135,16 +135,35 @@ Mọi cạnh gọi agy đi qua kiểm tra quota hiện có. Vòng lặp chỉ ti
 
 ### 4.1. Workspace và dữ liệu
 
+**39 chương, 8 dải độc lập về trạng thái khởi tạo.** Chỉ 17 chương Kiếm Lai dùng để phát triển. 12 chương Kiếm Lai và 10 chương Cẩu Tại Sơ Thánh Ma Môn Đương Nhân Tài dành cho nghiệm thu sau khi khóa cấu hình. Hai truyện cùng style `tien_hiep` nhưng độ dài trung vị trong `reports/crawl.yaml` lần lượt là 9.864 và 2.453 ký tự. Cẩu Tại giúp kiểm tra liệu việc chia nhỏ và lặp ngữ cảnh có làm giảm tốc độ ở chương thường chỉ cần dịch một lượt. Dữ liệu này chưa cho phép kết luận về các thể loại khác.
+
 Dùng [công cụ clone](../../../tools/clone_book_benchmark.py#L79) qua lớp gọi dành cho benchmark. Helper hiện tại xóa thư mục đích đã tồn tại. Lớp gọi phải tạo thư mục cha duy nhất dưới `.tmp-bench/`, kiểm tra đường dẫn thực và chỉ truyền đích con chưa tồn tại. Từ chối đích trùng, nằm trong, chứa hoặc trỏ qua liên kết tới nguồn hay `books/*`. Không tái sử dụng đích để ghi đè lần chạy trước. Chỉ đọc từ workspace nguồn, không ghi báo cáo, checkpoint, lock, staging hoặc thay trạng thái trong đó.
 
 | Lát cắt | Khởi tạo | Mục đích |
 |---|---|---|
-| Chương 4–8 | Tiền nhiệm 3, glossary từ ba chương seed | Chương ngắn, tên hiếm, chi phí khi chia nhỏ |
-| Chương 84–85 | Tiền nhiệm 83, snapshot chương 50 | Vai thoại, trẻ em và chuyển cảnh |
-| Chương 1075–1084 | Tiền nhiệm 1074, snapshot chương 1050 | Glossary lớn, cổ văn, chương dài, cặp dấu phân cảnh ở 1081 |
-| Nghiệm thu độc lập | Khóa trước 12 chương chưa dùng để điều chỉnh, ba dải bốn chương có độ dài và mật độ thoại khác nhau | Chỉ chấm sau khi khóa biến thể, dùng snapshot gần nhất trước đầu từng dải |
+| Kiếm Lai 4–8 | Tiền nhiệm 3, glossary đã đóng băng sau ba chương seed | Chương ngắn, tên hiếm, chi phí khi chia nhỏ |
+| Kiếm Lai 84–85 | Tiền nhiệm 83, snapshot chương 50 | Vai thoại, trẻ em và chuyển cảnh |
+| Kiếm Lai 1075–1084 | Tiền nhiệm 1074, snapshot chương 1050 | Glossary lớn, cổ văn, chương dài, cặp dấu phân cảnh ở 1081 |
+| Kiếm Lai độc lập, 12 chương | Ba dải bốn chương, chọn và khóa trước vòng phát triển. Dùng snapshot gần nhất trước đầu mỗi dải | Chương ngắn, trung bình và dài chưa dùng để điều chỉnh |
+| Cẩu Tại 1500–1504 · `gou_zai_tail` | Tiền nhiệm 1499, `chapter-1470.yaml`, 2.469 mục trước khi lọc | Đo hiệu quả dịch một lượt, số lần chia không cần thiết, độ ổn định tên và tốc độ qua năm chương |
+| Cẩu Tại 1515–1519 · `gou_zai_edge` | Tiền nhiệm 1514, `chapter-1485.yaml`, 2.495 mục trước khi lọc | Chuyển ngắn → dài → ngắn, dự toán output, `prev_tail` lớn hơn nguồn, báo nhầm mất nội dung |
 
-Dùng bộ 17 chương đầu để phát triển. Báo riêng sáu chương 1075, 1077, 1078, 1080, 1083, 1084 để đối chiếu lịch sử. Không so điểm sáu chương này với trung bình cả mười. Kiểm tra trạng thái, hash và thứ tự toàn bộ tiền nhiệm mà bản clone cần. Thiếu tiền nhiệm thì dừng lát cắt. Thiếu snapshot thì tái tạo từ dữ liệu lịch sử có nguồn gốc xác nhận được hoặc đánh dấu chưa đủ đối chứng. Không dùng glossary cuối truyện rồi coi như dữ liệu đúng thời điểm. Tạo lại báo cáo crawl và đi qua cổng phê duyệt thật trên clone nếu phạm vi hoặc hash thay đổi.
+Dùng 17 chương thuộc ba dải Kiếm Lai đầu bảng để phát triển. Báo riêng sáu chương 1075, 1077, 1078, 1080, 1083, 1084 để đối chiếu lịch sử. Không so điểm sáu chương này với trung bình cả mười. Kiểm tra trạng thái, hash và thứ tự toàn bộ tiền nhiệm mà bản clone cần. Thiếu tiền nhiệm thì dừng lát cắt. Thiếu snapshot thì tái tạo từ dữ liệu lịch sử có nguồn gốc xác nhận được hoặc đánh dấu chưa đủ đối chứng. Không dùng glossary cuối truyện rồi coi như dữ liệu đúng thời điểm. Tạo lại báo cáo crawl và đi qua cổng phê duyệt thật trên clone nếu phạm vi hoặc hash thay đổi.
+
+Chọn 12 chương Kiếm Lai từ các dải chưa dùng, không giao nhau hoặc trùng dữ liệu đã dùng để tối ưu. Ba dải đề cử là 74–77, 90–93 và 1092–1095, tương ứng snapshot 50, 50 và 1050. Xác minh lịch sử sử dụng, độ dài và mật độ thoại bằng thống kê cô lập trước khi khóa. Nếu phát hiện trùng, thay cả dải bằng bốn chương liên tiếp cùng nhóm độ dài đã xác minh và ghi lý do trước khi chạy. Không tự thay mẫu theo điểm. Nếu thiếu snapshot sau chương 3, tạo lại ba seed bằng luồng native trên clone riêng khởi đầu ở chương 1, đóng băng cả tiền nhiệm và glossary cho mọi nhánh. Ghi rõ đây là đối chứng tái tạo.
+
+#### Quy ước riêng cho Cẩu Tại
+
+Dùng slug `gou-zai-chu-sheng-mo-men-dang-ren-cai`. [Quy ước holdout Phase 3](../../../tools/phase3_sft/holdout.py#L14) loại 1494–1543 khỏi cả train, validation và nguồn đuôi của dữ liệu huấn luyện. Giữ nguyên `EVAL_SLICES`, tái sử dụng `gou_zai_tail`. Dải biên chỉ bổ sung trong manifest v2.11.3. Chọn snapshot 1485 để giữ độ trễ 30 chương như dải 1500, không mang glossary sinh từ dải 1500 sang dải 1515. Mỗi dải bắt đầu ở clone và phiên mới, cùng tiền nhiệm đã kiểm tra hash cho mọi nhánh. Bản dịch lịch sử chỉ cung cấp ngữ cảnh đầu, không thay bản agy đối chứng mới.
+
+| Chương theo thứ tự | Ký tự nguồn theo báo cáo crawl | Tổng |
+|---|---|---:|
+| 1500–1504 | 2.207 / 2.415 / 2.341 / 2.274 / 2.302 | 11.539 |
+| 1515–1519 | 201 / 8.725 / 7.991 / 7.728 / 116 | 24.761 |
+
+Tổng 36.300 là số ký tự gồm dấu câu, không dùng làm số CJK hay token. Đếm CJK thật khi chạy. Báo riêng số chunk/chương, tỷ lệ một lượt, số lần chia lại, token prompt, cache, sửa, chuyển agy, lỗi chuyển vai tại biên, thời gian và tỷ lệ báo nhầm `dropped_content`. Dùng cùng quy tắc xử lý đuôi như vận hành thật, không cắt ngắn giả tạo cho hai chương cực ngắn.
+
+Báo cáo QA lịch sử của chương 1500–1504 có 214 cảnh báo, trong đó 200 ký tự residue có chi tiết gồm 100 dấu `【` và 100 dấu `】`. Kiểm tra [chuẩn hóa](../../../src/dich_truyen_agent/text_norm.py#L26) thành `[` và `]`, giữ thứ tự, cân bằng và nội dung bên trong. Không dùng 200 làm số dấu bắt buộc ở bản dịch mới. Kiểm thử giả xác nhận payload giữ nguyên qua chuẩn hóa, người chấm kiểm tra phần nghĩa trong ngoặc ở bản dịch thực. Tách cảnh báo lịch sử của tiền nhiệm khỏi số liệu các chương đang đo, vẫn giữ mọi cổng QA vận hành.
 
 Lưu manifest trước khi chạy gồm phiên bản code, digest đầu vào, snapshot, stop-list, style thực dùng, phiên bản model và server, cờ runtime, cấu hình hiệu lực, cấu hình sampling, dải chương và seed nếu hỗ trợ. Đặt riêng artifact chứa văn bản dưới đường dẫn thử nghiệm bị gitignore. Phiên điều phối chỉ nhận số liệu và mã định danh. Dịch và đọc toàn văn để chấm sử dụng tác vụ cô lập theo quy ước dự án.
 
@@ -160,9 +179,11 @@ Lưu manifest trước khi chạy gồm phiên bản code, digest đầu vào, s
 | B2d | Thêm ứng viên tên mới | Đo riêng lượng mining, số tên đúng mới, số chấp nhận nhầm |
 | A | agy thuần | Một đối chứng chung cho cùng phạm vi, cùng trạng thái ban đầu và model agy được ghim |
 
-Dùng biến thể trong công cụ đo hoặc các mốc code, không công khai thêm profile cho từng phép thử. Khi thay một biến, cố định đuôi đầu vào, glossary, kết quả mining, profile style và các biến còn lại. Có thể dùng chương 5, 84, 1081 làm vòng lọc nhanh. Chạy L0, B1, tổ hợp được chọn và A trên đủ 17 chương theo thứ tự trong từng dải. Khi chốt cấu hình, chạy L0, bản chọn và A trên tập độc lập. Không cộng token thí nghiệm vào chi phí vận hành một lượt. Nếu tái dùng kết quả cũ phải khớp manifest các đầu vào có ảnh hưởng.
+Dùng biến thể trong công cụ đo hoặc các mốc code, không công khai thêm profile cho từng phép thử. Khi thay một biến, cố định đuôi đầu vào, glossary, kết quả mining, profile style và các biến còn lại. Có thể dùng chương 5, 84, 1081 làm vòng lọc nhanh. Chạy L0, B1, tổ hợp được chọn và A trên đủ 17 chương theo thứ tự trong từng dải. Khóa revision, commit, ngưỡng, prompt và manifest sau khi chọn trên 17 chương. Sau đó mới chạy L0, bản chọn và A trên 22 chương độc lập. Không chạy B1/B2, chọn sampler, thử prompt hay khai thác ví dụ từ hai dải Cẩu Tại. Ghi lại mọi lần mở tập. Nếu dùng kết quả để chỉnh, đánh dấu mẫu đã dùng và khóa tập mới trước vòng nghiệm thu tiếp theo. Không cộng token thí nghiệm vào chi phí vận hành một lượt. Nếu tái dùng kết quả cũ phải khớp manifest các đầu vào có ảnh hưởng.
 
 ### 4.3. Chấm mù
+
+Trước khi xem output hoặc điểm, tác vụ đọc cô lập phân loại riêng chương 1515 và 1519 theo nguyên tác thành `prose` hoặc `author_note`, lưu nhãn cùng căn cứ ngắn trong manifest. Mặc định là văn xuôi nếu còn nghi ngờ hoặc có nội dung truyện. Chỉ thông báo thuần túy đã xác nhận mới được miễn điểm văn học. Với mỗi thông báo, vẫn chạy mọi nhánh, yêu cầu bản hoàn chỉnh và chấm đạt/trượt về đầy đủ ý, số liệu, tiêu đề, phân cảnh, không lẫn đuôi trước và không phát sinh nội dung ngoài nguồn. Trượt bất kỳ mục bắt buộc nào thì chưa đạt. Vẫn tính chi phí, thời gian, lỗi và độ phủ. Nhãn miễn chấm là `note_checked`, không ghi điểm 0, `not_measured` hoặc bỏ qua chương. Dùng cùng nhãn cho mọi nhánh. Ghi riêng QA theo dải và theo truyện.
 
 Đánh giá song song về mặt số liệu ba sản phẩm gồm bản local đã chuẩn hóa trước sửa, bản sau xử lý local và bản hybrid cuối. Chỉ so điểm local trên chương có bản local hoàn chỉnh trước khi agy can thiệp. Đo riêng những chunk có đầu vào đã chịu ảnh hưởng của bản dịch agy ở chunk trước. Nếu thiếu bản local hoàn chỉnh, chạy nhánh đo local cô lập với dữ liệu đầu cố định và không promote ra workspace sản xuất. Nếu chạy cô lập vẫn không tạo được bản đầy đủ sau giới hạn local ở mục 5.4, ghi `local_failed`, điểm `null` và tính vào mẫu số tỷ lệ thất bại. Nếu chưa chạy, ghi `not_measured`, cũng để điểm `null`. Chỉ ghi 0 khi người chấm đã chấm 0 trên một bản đầy đủ. Cả `local_failed` lẫn `not_measured` trên tập bắt buộc đều ngăn chuyển mặc định dù agy cứu thành công. Báo riêng điểm trung bình các bản đo được để chẩn đoán, kèm số đã chấm trên tổng số chương. Không dùng trung bình thiếu mẫu để nghiệm thu.
 
@@ -323,20 +344,21 @@ Ghi riêng chi phí mọi lần thử, kể cả kết quả bị loại. Với 
 | Tích hợp offline | Fake local/agy cho chunk, whole, seed, extreme, fallback, lỗi staging, cạn quota, crash giữa promote và ghi báo cáo | Chỉ chương đạt mới được lưu. Không mất cảnh báo, không bỏ qua cổng, không dịch lại tiền nhiệm |
 | Hồi quy | Hai profile chạy cùng fixture, agy thuần, CLI cũ, QA/export, chuyển engine, snapshot và sổ lượt | Giữ các test legacy. Thêm test đối xứng cho balanced thay vì xóa trường hợp cũ |
 | Benchmark | Clone tồn tại, trùng nguồn, thiếu snapshot hoặc tiền nhiệm, cấu hình lệch, thống kê thiếu | Dừng an toàn trước ghi đè, không báo thành công từ dữ liệu thiếu |
+| Cẩu Tại | 1500–1504, 1515–1519, tiền nhiệm dài hơn nguồn, `【…】`, hai nhãn hợp lệ của 1515/1519, cấu hình chưa khóa | Không rò rỉ tập nghiệm thu, không mất nội dung trong ngoặc, không trộn điểm hai truyện hoặc loại chương thất bại |
 
 Khi triển khai, chạy bộ test offline, lock check, Ruff, kiểm tra đồng bộ adapter và privacy theo hướng dẫn dự án. Đồng bộ phiên bản 2.11.3 trong `pyproject.toml`, `uv.lock`, `__init__.py`, user agent và test phiên bản. Cập nhật `.env.example`, `ARCHITECTURE.md`, nguồn hướng dẫn trong `.harness/source` rồi sinh lại adapter. Không chỉnh trực tiếp tệp được sinh. Tên module, cấu trúc fixture, định dạng trình bày báo cáo và thứ tự refactor nằm trong quyền quyết định của người triển khai miễn đáp ứng hợp đồng dữ liệu và kiểm thử trên.
 
 ## 9. Quyết định chuyển mặc định
 
-Mục tiêu dưới đây là điều kiện đề xuất để đổi mặc định, chưa phải kết quả đã đo. Dùng cùng phạm vi và cùng điều kiện đầu cho từng cặp. Công bố từng chỉ số cho bộ phát triển lẫn tập độc lập. Không lấy trung bình hai bộ để che thất bại của tập độc lập.
+Đây là điều kiện đổi mặc định, chưa phải kết quả đo. Tính riêng cho 17 chương phát triển Kiếm Lai, 12 chương nghiệm thu Kiếm Lai và 10 chương nghiệm thu Cẩu Tại. Mỗi nhóm phải đạt, đồng thời báo riêng từng dải. So sánh cùng phạm vi, điều kiện đầu và phần cứng. Không bù điểm, tốc độ hay chi phí giữa hai truyện.
 
 | Điều kiện | Ngưỡng và cách tính |
 |---|---|
 | Tính đúng | Tất cả test bắt buộc đạt. Không có lỗi QA nghiêm trọng, bản cụt được lưu, mất đoạn/phân cảnh hoặc tên canonical dịch sai đã xác nhận ở bản cuối |
-| Độ phủ phép đo | 100% số chương đã khóa ở cả hai tập có điểm hợp lệ cho local sau sửa, hybrid cuối và agy tham chiếu. Không còn `local_failed` hoặc `not_measured` |
+| Độ phủ phép đo | 39/39 chương có kết quả hợp lệ cho local sau sửa, hybrid cuối và agy tham chiếu. Mỗi nhánh có 37–39 điểm văn học và 0–2 thông báo đã kiểm đạt theo nhãn khóa. Không còn `local_failed` hoặc `not_measured` |
 | Chất lượng | Local sau sửa ≥ 7,5/10, hybrid cuối ≥ 8,0/10, điểm agy trừ hybrid ≤ 1,0 trên cùng mẫu chấm mù đủ dữ liệu |
 | Chi phí | Tổng token agy của hybrid chia tổng token agy thuần ≤ 15% cho các lát cắt đo từ cùng trạng thái ban đầu, gồm mining và mọi lượt gọi trong phạm vi. Báo riêng chi phí khởi tạo từ seed, input cache, output và quota quan sát được. Không chặn cứu bản dịch lỗi vì con số này |
-| Tốc độ | CJK nguyên tác đã hoàn tất trên giây ≥ 80% v2.11.2 cùng phần cứng. Tính mọi lần thử, mining, sửa và fallback. Loại thời gian chờ reset quota hoặc duyệt thủ công, báo riêng thời gian chờ |
+| Tốc độ | CJK nguyên tác đã hoàn tất trên giây ≥ 80% mốc v2.11.2 cho Kiếm Lai và ≥ 90% cho Cẩu Tại (tổng CJK hoàn tất chia tổng giây từng nhóm, so với L0) cùng phần cứng. Tính mọi lần thử, mining, sửa và fallback. Loại thời gian chờ reset quota hoặc duyệt thủ công, báo riêng thời gian chờ |
 | Khả năng vận hành | Không đổi profile ngầm khi resume, không ghi vượt phạm vi, không tăng lỗi nghiêm trọng ở bất cứ lát cắt nào. Báo riêng tỷ lệ chương có cảnh báo khiến `-y` tạm dừng |
 
 Nếu chưa đạt hoặc thiếu bằng chứng, có thể phát hành `balanced` dưới dạng tùy chọn và giữ `legacy` mặc định. Đánh giá lỗi còn lại trước khi đưa gióng đoạn và audit vào v2.12.0. Muốn quay lại chính sách cũ, chọn `--hybrid-quality-profile legacy` cho lượt mới hoặc trên resume hợp lệ. Không hạ phiên bản dữ liệu, không xóa glossary hoặc dịch lại chương đã promote. Không thay đổi phiên bản mặc định giữa một lượt đang chạy.
