@@ -6,6 +6,7 @@ import json
 import math
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -52,10 +53,13 @@ CmdRunner = Callable[..., tuple[int, str, str]]
 def _default_cmd_runner(
     cmd: list[str], *, input_text: str | None = None
 ) -> tuple[int, str, str]:
+    resolved = [shutil.which(cmd[0]) or cmd[0], *cmd[1:]] if cmd else cmd
     proc = subprocess.run(
-        cmd,
+        resolved,
         input=input_text,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         capture_output=True,
         check=False,
     )
