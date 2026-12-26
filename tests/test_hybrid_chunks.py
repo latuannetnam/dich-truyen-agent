@@ -81,3 +81,26 @@ def test_oversized_paragraph_can_split_near_target_without_tiny_tail():
     raw = "甲" * 7 + "。" + "乙" * 5 + "。" + "丙。"
     parts = plan_ranges(raw, 10)
     assert [p.cjk_count for p in parts] == [7, 6]
+
+
+def test_decimal_point_is_not_a_sentence_boundary():
+    raw = "他有3.14两银子。"
+    (root,) = plan_ranges(raw, 2)
+    assert split_for_retry(raw, root) is None
+
+
+def test_continued_dialogue_reopens_at_line_start_and_closes_before_narration():
+    raw = "“甲。\n  “乙。”\n丙。\n丁。"
+    (root,) = plan_ranges(raw, 4000)
+    left, right = split_for_retry(raw, root)
+    assert raw[left.start : left.end] == "“甲。\n  “乙。”\n"
+    assert raw[right.start : right.end] == "丙。\n丁。"
+    assert rebuild_source(raw, [left, right]) == raw
+
+
+def test_matching_same_mark_nested_quote_is_not_a_continuation():
+    raw = "“甲。\n“乙。”\n丙。”\n丁。"
+    (root,) = plan_ranges(raw, 4000)
+    left, right = split_for_retry(raw, root)
+    assert raw[left.start : left.end] == "“甲。\n“乙。”\n丙。”\n"
+    assert raw[right.start : right.end] == "丁。"

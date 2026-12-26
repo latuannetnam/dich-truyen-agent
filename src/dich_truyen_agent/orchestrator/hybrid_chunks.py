@@ -58,10 +58,15 @@ _END = frozenset("。！？.!?…")
 
 def _scan(raw: str, start: int, end: int) -> tuple[list[_Cut], list[SceneMarker]]:
     stack: list[str] = []
+    source = raw[start:end]
+    repeated_openings = {
+        opening: source.count(opening) - source.count(closing)
+        for opening, closing in SOURCE_QUOTE_PAIRS
+    }
     cuts: list[_Cut] = []
     markers: list[SceneMarker] = []
     offset = start
-    for line in raw[start:end].splitlines(keepends=True):
+    for line in source.splitlines(keepends=True):
         stop = offset + len(line)
         if is_scene_divider_line(line.rstrip("\r\n")):
             if markers and markers[-1].end == offset:
@@ -76,6 +81,7 @@ def _scan(raw: str, start: int, end: int) -> tuple[list[_Cut], list[SceneMarker]
                 cuts.append(_Cut(marker.start, stop, "scene", marker))
         else:
             sentence_end = False
+            first_visible = offset + len(line) - len(line.lstrip())
             for index, character in enumerate(line, offset):
                 if (
                     sentence_end
@@ -85,13 +91,30 @@ def _scan(raw: str, start: int, end: int) -> tuple[list[_Cut], list[SceneMarker]
                     cuts.append(_Cut(index, index, "sentence"))
                     sentence_end = False
                 if character in _OPEN:
-                    stack.append(_OPEN[character])
+                    # A continued quotation may repeat its opening mark on each
+                    # paragraph. Balanced pairs still retain their nesting.
+                    if (
+                        index == first_visible
+                        and stack == [_OPEN[character]]
+                        and repeated_openings.get(character, 0) > 0
+                    ):
+                        repeated_openings[character] -= 1
+                    else:
+                        stack.append(_OPEN[character])
                 elif stack and character == stack[-1]:
                     stack.pop()
                     continue
                 elif character == '"':
                     stack.append('"')
                 elif character in _END:
+                    if (
+                        character == "."
+                        and start < index < end - 1
+                        and raw[index - 1].isdecimal()
+                        and raw[index + 1].isdecimal()
+                    ):
+                        sentence_end = False
+                        continue
                     sentence_end = True
                     continue
                 elif character.isspace():
