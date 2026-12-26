@@ -915,3 +915,109 @@ def test_estimate_prompt_tokens_distinguishes_east_asian_vs_vietnamese() -> None
     assert _estimate_prompt_tokens(cjk_text) > _estimate_prompt_tokens(vi_text)
     assert _estimate_prompt_tokens(vi_text) < 1500
     assert _estimate_prompt_tokens(cjk_text) >= 2800
+
+
+@pytest.mark.parametrize(
+    "reason,flag", [("stop", "false"), ("length", True), (None, None)]
+)
+def test_balanced_completion(reason, flag):
+    messages = [{"role": "user", "content": "a"}]
+
+    def handler(req):
+        data = json.loads(req.content)
+        assert data["messages"] == messages
+        assert data["max_tokens"] == 1400
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {"message": {"content": "ok"}, "finish_reason": reason},
+                    {"finish_reason": "other"},
+                ],
+                "truncated": flag,
+            },
+        )
+
+    runner = LlamaServerRunner(
+        transport=httpx.MockTransport(handler), enable_cjk_logit_bias=False
+    )
+    res = runner.translate_balanced(messages, cjk=1, chars=1, max_tokens=1400)
+    assert res.requested_max_tokens == 1400
+    assert res.finish_reason == reason
+    assert res.truncated is (False if flag == "false" else flag)
+
+
+@pytest.mark.parametrize(
+    "kind", ["network", "context_length_exceeded", "invalid_request_error"]
+)
+def test_balanced_errors(kind):
+    from dich_truyen_agent.orchestrator.runners.llama_server import (
+        LlamaContextOverflowError,
+    )
+
+    def handler(req):
+        if kind == "network":
+            raise httpx.ConnectError("offline")
+        return httpx.Response(400, json={"error": {"type": kind}})
+
+    runner = LlamaServerRunner(
+        transport=httpx.MockTransport(handler), enable_cjk_logit_bias=False
+    )
+    with pytest.raises(
+        LlamaContextOverflowError
+        if kind == "context_length_exceeded"
+        else LlamaServerCrashError
+    ):
+        runner.translate_balanced([{"role": "user", "content": "x"}], cjk=1, chars=1)
+
+
+def test_balanced_preflight():
+    from dich_truyen_agent.orchestrator.runners.llama_server import (
+        LlamaContextOverflowError,
+    )
+
+    runner = LlamaServerRunner(
+        transport=httpx.MockTransport(lambda req: pytest.fail("unexpected HTTP")),
+        enable_cjk_logit_bias=False,
+    )
+    with pytest.raises(LlamaContextOverflowError):
+        runner.translate_balanced(
+            [{"role": "user", "content": "a"}], cjk=3000, chars=3600, slot_ctx=4096
+        )
+    with pytest.raises(LlamaContextOverflowError):
+        runner.repair_lines(
+            chapter_id=1,
+            bad_lines=[{"line": 1, "text": "a" * 7000}],
+            glossary_context_text="",
+            style_data={},
+            balanced=True,
+        )
+
+
+@pytest.mark.parametrize(
+    "reason,suffix,accepted",
+    [("stop", "", True), ("length", "", False), ("stop", " junk", False)],
+)
+def test_balanced_patch_guard(reason, suffix, accepted):
+    content = json.dumps({"patches": [{"line": 1, "text": "ok"}]}) + suffix
+
+    def handler(req):
+        assert json.loads(req.content)["max_tokens"] == 2048
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"content": content}, "finish_reason": reason}]
+            },
+        )
+
+    runner = LlamaServerRunner(transport=httpx.MockTransport(handler))
+    patches, res = runner.repair_lines(
+        chapter_id=1,
+        bad_lines=[{"line": 1, "text": "a"}],
+        glossary_context_text="",
+        style_data={},
+        balanced=True,
+        max_tokens=4000,
+    )
+    assert bool(patches) is accepted
+    assert res.requested_max_tokens == 2048

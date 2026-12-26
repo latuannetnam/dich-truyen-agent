@@ -87,6 +87,49 @@ class LlamaServerUnavailableError(LlamaServerError):
     """Raised when llama-server cannot be reached and autostart is disabled or missing binaries."""
 
 
+class LlamaContextOverflowError(LlamaServerError):
+    """The prompt or requested output does not fit the slot."""
+
+
+def _context_overflow(response: httpx.Response) -> bool:
+    if response.status_code != 400:
+        return False
+    try:
+        data = response.json()
+    except ValueError:
+        return False
+    error = data.get("error", data) if isinstance(data, dict) else {}
+    if not isinstance(error, dict):
+        return False
+    if any(
+        error.get(k)
+        in (
+            "context_length_exceeded",
+            "exceed_context_size_error",
+            "context_size_exceeded",
+        )
+        for k in ("type", "code")
+    ):
+        return True
+    message = str(error.get("message", "")).lower()
+    return any(
+        marker in message
+        for marker in (
+            "exceeds the available context size",
+            "exceeds the context size",
+            "context length exceeded",
+            "exceeds the maximum context length",
+        )
+    )
+
+
+def _truncated(*flags: Any) -> bool | None:
+    parsed = [str(v).lower() for v in flags if isinstance(v, (bool, str))]
+    if "true" in parsed:
+        return True
+    return False if "false" in parsed else None
+
+
 class LlamaServerCrashError(LlamaServerError):
     """Raised when llama-server crashes or times out mid-request."""
 
@@ -121,6 +164,9 @@ class LocalCompletionResult:
     draft_accepted: int = 0
     cached_tokens: int = 0
     raw_usage: dict[str, Any] = field(default_factory=dict)
+    finish_reason: str | None = None
+    truncated: bool | None = None
+    requested_max_tokens: int | None = None
 
 
 def _estimate_prompt_tokens(text: str) -> int:
@@ -574,6 +620,7 @@ class LlamaServerRunner:
         min_p: float | None = None,
         cache_prompt: bool | None = None,
         logit_bias: dict[str, float] | None = None,
+        balanced: bool = False,
     ) -> LocalCompletionResult:
         payload: dict[str, Any] = {
             "model": self.model_alias,
@@ -603,13 +650,16 @@ class LlamaServerRunner:
         except httpx.HTTPError as exc:
             raise LlamaServerCrashError(f"llama-server request failed: {exc}") from exc
         wall = round(max(0.0, time.monotonic() - started), 3)
+        if balanced and _context_overflow(resp):
+            raise LlamaContextOverflowError("llama-server rejected context size")
         if resp.status_code != 200:
             raise LlamaServerCrashError(
                 f"llama-server returned HTTP {resp.status_code}: {resp.text[:240]}"
             )
         try:
             data = resp.json()
-            raw_content = str(data["choices"][0]["message"]["content"] or "")
+            choice = data["choices"][0]
+            raw_content = str(choice["message"]["content"] or "")
         except Exception as exc:
             raise LlamaServerCrashError(
                 f"llama-server malformed JSON response: {exc}"
@@ -626,6 +676,39 @@ class LlamaServerRunner:
             draft_accepted=int(timings.get("draft_n_accepted") or 0),
             cached_tokens=_extract_cached_tokens(data, usage, timings),
             raw_usage=dict(usage),
+            finish_reason=choice.get("finish_reason")
+            if isinstance(choice.get("finish_reason"), str)
+            else None,
+            truncated=_truncated(choice.get("truncated"), data.get("truncated")),
+            requested_max_tokens=max_tokens,
+        )
+
+    def translate_balanced(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        cjk: int,
+        chars: int,
+        slot_ctx: int | None = None,
+        max_tokens: int = 12288,
+    ) -> LocalCompletionResult:
+        """Send the exact rendered messages, bounded by the caller's observed slot."""
+        from ..hybrid_budget import budget, prompt_tokens
+
+        ctx = self.ctx_size if slot_ctx is None else min(self.ctx_size, slot_ctx)
+        planned = budget(ctx, prompt_tokens(messages), cjk, chars, max_tokens)
+        if not planned.fits:
+            raise LlamaContextOverflowError("translation exceeds slot budget")
+        return self._chat_complete(
+            messages,
+            max_tokens=planned.max_tokens,
+            balanced=True,
+            temperature=0.2,
+            top_p=0.95,
+            top_k=64,
+            min_p=0.05,
+            cache_prompt=True,
+            logit_bias=self._ensure_cjk_logit_bias(),
         )
 
     def translate_text(
@@ -721,6 +804,8 @@ class LlamaServerRunner:
         translated_lines: list[str] | None = None,
         raw_text: str | None = None,
         max_tokens: int = 2048,
+        balanced: bool = False,
+        slot_ctx: int | None = None,
     ) -> tuple[list[dict[str, Any]], LocalCompletionResult]:
         allowed = {
             int(item["line"])
@@ -808,16 +893,43 @@ class LlamaServerRunner:
                 )
                 for ln in candidate_line_nos:
                     user_lines.append(f"- Dòng {ln}: {translated_lines[ln - 1]}")
+        messages = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": "\n".join(p for p in user_lines if p)},
+        ]
+        if balanced:
+            from ..hybrid_budget import patch_budget, prompt_tokens, is_cut
+
+            expected = [
+                {"line": item["line"], "text": item.get("text", "")}
+                for item in bad_lines
+            ]
+            if translated_lines:
+                expected.extend(
+                    {"line": ln, "text": translated_lines[ln - 1]}
+                    for ln in candidate_line_nos
+                )
+            ctx = self.ctx_size if slot_ctx is None else min(self.ctx_size, slot_ctx)
+            planned = patch_budget(ctx, prompt_tokens(messages), expected, max_tokens)
+            if not planned.fits:
+                raise LlamaContextOverflowError("patch exceeds slot budget")
+            max_tokens = planned.max_tokens
         res = self._chat_complete(
-            [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": "\n".join(p for p in user_lines if p)},
-            ],
+            messages,
             max_tokens=max_tokens,
             temperature=0.1,
             top_p=0.9,
+            balanced=balanced,
         )
-        payload = _extract_json_object(res.content)
+        if balanced and is_cut(res):
+            return [], res
+        if balanced:
+            try:
+                payload = json.loads(res.content)
+            except json.JSONDecodeError:
+                return [], res
+        else:
+            payload = _extract_json_object(res.content)
         valid_patches: list[dict[str, Any]] = []
         raw_patches = payload.get("patches") if isinstance(payload, dict) else None
         if isinstance(raw_patches, list):
