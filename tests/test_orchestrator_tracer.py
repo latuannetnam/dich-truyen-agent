@@ -513,3 +513,65 @@ def test_activity_tracer_excludes_llama_server_from_usage_cache_and_retry_summar
     assert tracer.summary.retry_summary["promoted_count"] == 1
     assert tracer.summary.retry_summary["failed_invocations"] == 0
     assert tracer.summary.retry_summary["by_status"] == {"promoted": 1}
+
+
+def test_quality_events(tmp_path):
+    summary = RunSummary(
+        run_id="test-run-1",
+        status="running",
+        start_at="crawl",
+        stop_after="export",
+        selected_span=("crawl", "export"),
+        current_phase="crawl",
+        requested_formats=["epub"],
+        global_model="fake",
+    )
+    t = ActivityTracer(tmp_path, summary)
+    event = dict(
+        chapter_id=1,
+        attempt=1,
+        range=[1, 5],
+        profile="balanced",
+        revision="balanced-v1",
+        route="local",
+        step="repair",
+        attempted=True,
+        resolved=True,
+        codes_before=["cut", "SECRET"],
+        snippet="SECRET",
+        finish_reason="SECRET",
+        input_tokens="SECRET",
+        invocation_id="SECRET",
+        codes_after=["cut"],
+    )
+    t.record_quality(event)
+    from uuid import uuid4
+
+    invocation_id = str(uuid4())
+    t.record_invocation({"id": invocation_id, "backend": "llama_server"})
+    t.record_quality(
+        dict(
+            event,
+            patch_applied=True,
+            resolved=False,
+            invocation_id=invocation_id,
+            escalated=True,
+        )
+    )
+    t.record_quality(dict(event, patch_applied=True, codes_after=[]))
+    t.record_quality(dict(event, revision="legacy-v2112", profile="legacy"))
+    raw = (tmp_path / "hybrid-quality.jsonl").read_text()
+    assert "SECRET" not in raw
+    rows = list(map(json.loads, raw.splitlines()))
+    assert rows[1]["invocation_id"] == summary.invocations[-1]["id"]
+    assert len({r["id"] for r in rows}) == 4 and not rows[0]["resolved"]
+    hs = json.loads(t.summary_file.read_text())["hybrid_summary"]
+    counts = hs["quality"]["by_revision"]["balanced-v1"]
+    assert (counts["attempted"], counts["patch_applied"], counts["resolved"]) == (
+        3,
+        2,
+        1,
+    )
+    assert counts["escalated"] == 1
+    assert hs["local_surgical_repairs"] == {"attempted": 3, "succeeded": 1}
+    assert not summary.total_usage.get("input_tokens")

@@ -17,6 +17,7 @@ from .hybrid_quality import (
     _count_prose_paragraphs,
     _count_scene_dividers,
     _valid_chunk_header,
+    is_scene_divider_line,
     verify_chunk_translation,
 )
 from .hybrid_terms import alias_collisions, review_alias_collisions, count_terms
@@ -42,19 +43,43 @@ class QualityDecision:
     reason: str
     observations: dict[str, float | bool]
 
+    correct_names: dict[str, int] = field(default_factory=dict, repr=False)
+    line_count: int = 0
+    divider_lines: tuple[int, ...] = ()
+
     @property
     def codes(self) -> tuple[str, ...]:
         return tuple(dict.fromkeys(f.code for f in self.findings))
 
 
-def _decide(findings, observations):
+def _decide(findings, observations, correct_names, lines):
+    line_count = len(lines)
+    dividers = tuple(
+        i for i, line in enumerate(lines, 1) if is_scene_divider_line(line)
+    )
     if not findings:
-        return QualityDecision("PASS", (), "accept", "clean", observations)
+        return QualityDecision(
+            "PASS",
+            (),
+            "accept",
+            "clean",
+            observations,
+            correct_names,
+            line_count,
+            dividers,
+        )
     priority = ("block", "resplit", "escalate", "repair", "review")
     findings.sort(key=lambda f: (f.severity == "REVIEW", priority.index(f.action)))
     top = findings[0]
     return QualityDecision(
-        top.severity, tuple(findings), top.action, top.code, observations
+        top.severity,
+        tuple(findings),
+        top.action,
+        top.code,
+        observations,
+        correct_names,
+        line_count,
+        dividers,
     )
 
 
@@ -105,7 +130,7 @@ def _observations(raw, body):
     return result
 
 
-def _terms(raw, vi, body, chapter_ctx):
+def _terms(vi, chapter_ctx, rows):
     blocked = set()
     for code, collisions, severity, action in (
         (
@@ -139,7 +164,7 @@ def _terms(raw, vi, body, chapter_ctx):
         for number in numbers:
             yield Finding("rejected_alias", "FAIL", "repair", number, usage)
 
-    for key, row in count_terms(raw, body, chapter_ctx).items():
+    for key, row in rows.items():
         evidence = {
             "term": key,
             "n_src": row.n_src,
@@ -250,7 +275,8 @@ def assess(
         style_tone=tone,
         chapter_id=ctx.chapter_id,
     )
-    findings = list(_terms(raw, vi, body, chapter_ctx))
+    rows = count_terms(raw, body, chapter_ctx)
+    findings = list(_terms(vi, chapter_ctx, rows))
     if cut:
         findings.append(Finding("cut", "FAIL", "resplit"))
     if not body.strip():
@@ -343,4 +369,9 @@ def assess(
                 len(body.rstrip().splitlines()),
             )
         )
-    return _decide(findings, _observations(raw, body))
+    return _decide(
+        findings,
+        _observations(raw, body),
+        {k: r.n_expected for k, r in rows.items() if r.n_expected},
+        lines,
+    )

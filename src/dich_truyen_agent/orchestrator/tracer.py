@@ -3,9 +3,11 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from pathlib import Path
 import re
+import json
+import math
 import threading
 from typing import Any
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from dich_truyen_agent.orchestrator.models import RunSummary
 from dich_truyen_agent.orchestrator.process import scrub_sensitive_text
@@ -205,6 +207,142 @@ def _sanitize_value(value: Any) -> Any:
     return value
 
 
+_QUALITY_CODES = frozenset(
+    """
+glossary_alias_collision folded_alias_collision rejected_alias suspected_alias
+ambiguous_term glossary_adherence_missing low_length_ratio suspected_gender
+cut empty_translation length_ratio dropped_content bad_header duplicate_header
+cjk_residue modern_pronoun missing_scene_dividers extra_scene_dividers
+source_unbalanced_quotes unbalanced_quotes missing_terminal_punctuation
+""".split()
+)
+_QUALITY_FLAGS = (
+    "attempted",
+    "patch_applied",
+    "resolved",
+    "accepted_with_warning",
+    "escalated",
+)
+_QUALITY_FIELDS = {
+    "route": (
+        "local",
+        "agy",
+        "agy_chunk",
+        "seed",
+        "fallback",
+        "extreme",
+        "whole_chapter",
+        "deterministic",
+    ),
+    "step": (
+        "translate",
+        "repair",
+        "assess",
+        "alias",
+        "assemble",
+        "promote",
+        "escalate",
+        "split",
+        "mining",
+        "verify",
+        "fallback",
+    ),
+    "decision_before": ("PASS", "REVIEW", "FAIL"),
+    "decision_after": ("PASS", "REVIEW", "FAIL"),
+    "finish_reason": (
+        "stop",
+        "length",
+        "max_tokens",
+        "error",
+        "timeout",
+        "content_filter",
+        "overflow",
+        "eos",
+        "unknown",
+    ),
+    "action": (
+        "accept",
+        "repair",
+        "reject",
+        "review",
+        "escalate",
+        "block",
+        "resplit",
+        "retry",
+        "promote",
+        "rollback",
+    ),
+}
+
+
+def _quality_event(event: dict, run_id: str) -> dict:
+    revision = event["revision"]
+    profile = {"balanced-v1": "balanced", "legacy-v2112": "legacy"}[revision]
+    if event.get("profile", profile) != profile:
+        raise ValueError("inconsistent quality profile")
+    row = dict(
+        schema_version=1,
+        id=str(uuid4()),
+        run_id=run_id,
+        timestamp=datetime.now(UTC).isoformat(),
+        revision=revision,
+        profile=profile,
+    )
+    for key, allowed in _QUALITY_FIELDS.items():
+        if event.get(key) in allowed:
+            row[key] = event[key]
+    for key in ("invocation_id", "attempt_id"):
+        value = event.get(key)
+        if isinstance(value, str):
+            try:
+                row[key] = str(UUID(value))
+            except ValueError:
+                pass
+    for key in (
+        *_USAGE_KEYS,
+        "chapter_id",
+        "attempt",
+        "prompt_tokens",
+        "completion_tokens",
+        "cached_tokens",
+        "requested_max_tokens",
+    ):
+        value = event.get(key)
+        if type(value) is int and 0 <= value < 2**63:
+            row[key] = value
+    seconds = event.get("wall_seconds")
+    if (
+        type(seconds) in (int, float)
+        and 0 <= seconds < 2**63
+        and math.isfinite(seconds)
+    ):
+        row["wall_seconds"] = seconds
+    span = event.get("range")
+    if (
+        isinstance(span, (tuple, list))
+        and len(span) == 2
+        and all(type(x) is int for x in span)
+        and 0 <= span[0] <= span[1] < 2**63
+    ):
+        row["range"] = list(span)
+    for key in ("codes_before", "codes_after"):
+        codes = event.get(key)
+        row[key] = (
+            list(
+                dict.fromkeys(
+                    c for c in codes if isinstance(c, str) and c in _QUALITY_CODES
+                )
+            )
+            if isinstance(codes, (list, tuple))
+            else []
+        )
+    for flag in _QUALITY_FLAGS:
+        row[flag] = event.get(flag) is True
+    row["patch_applied"] &= row["attempted"]
+    row["resolved"] &= row["patch_applied"]
+    return row
+
+
 class ActivityTracer:
     """Manages the run directory, bounded log allocation, and atomic run_summary.json updates."""
 
@@ -276,6 +414,34 @@ class ActivityTracer:
                 cr = self.summary.total_usage.get("cache_read_tokens", 0)
                 self.summary.cache_hit_ratio = round(cr / max(1, inp + cr), 4)
 
+            self._write_summary_locked()
+
+    def record_quality(self, event: dict) -> None:
+        """Append a decision without charging invocation usage a second time."""
+        with self._lock:
+            row = _quality_event(event, self.summary.run_id)
+            with (self.run_dir / "hybrid-quality.jsonl").open(
+                "a", encoding="utf-8"
+            ) as stream:
+                stream.write(json.dumps(row) + "\n")
+            hs = self.summary.hybrid_summary
+            quality = hs.setdefault("quality", {"schema_version": 1, "by_revision": {}})
+            counts = quality["by_revision"].setdefault(
+                row["revision"], dict.fromkeys(_QUALITY_FLAGS, 0)
+            )
+            for flag in _QUALITY_FLAGS:
+                counts[flag] += int(row[flag])
+            if (
+                row["profile"] == "balanced"
+                and row.get("route") == "local"
+                and row.get("step") == "repair"
+                and row["attempted"]
+            ):
+                repairs = hs.setdefault(
+                    "local_surgical_repairs", {"attempted": 0, "succeeded": 0}
+                )
+                repairs["attempted"] += 1
+                repairs["succeeded"] += int(row["resolved"])
             self._write_summary_locked()
 
     def record_quota_snapshot(self, snapshot: dict[str, Any] | Any) -> None:

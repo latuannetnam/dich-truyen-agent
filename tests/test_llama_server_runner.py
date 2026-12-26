@@ -1021,3 +1021,39 @@ def test_balanced_patch_guard(reason, suffix, accepted):
     )
     assert bool(patches) is accepted
     assert res.requested_max_tokens == 2048
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        '{"patches":[{"line":1,"text":"ok"},{"line":2,"text":"no"}]}',
+        "9" * 5000,
+        "[" * 2000 + "]" * 2000,
+        '{"patches":[{"line":1,"text":"a"}]}',
+        '<think>omit</think>{"patches":[{"line":1,"text":"ok"}]}',
+    ],
+    ids=["partial", "huge", "nested", "noop", "wrapped"],
+)
+def test_balanced_atomic(content):
+    def handler(req):
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"content": content}, "finish_reason": "stop"}],
+                "usage": {"completion_tokens": 19},
+            },
+        )
+
+    runner = LlamaServerRunner(
+        transport=httpx.MockTransport(handler), enable_cjk_logit_bias=False
+    )
+    patches, res = runner.repair_lines(
+        chapter_id=1,
+        bad_lines=[{"line": 1, "text": "a"}],
+        glossary_context_text="",
+        style_data={},
+        balanced=True,
+        missing_terms=[{"term": "甲"}],
+        translated_lines=["a", "b"],
+    )
+    assert patches == [] and res.completion_tokens == 19

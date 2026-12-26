@@ -621,6 +621,7 @@ class LlamaServerRunner:
         cache_prompt: bool | None = None,
         logit_bias: dict[str, float] | None = None,
         balanced: bool = False,
+        strict_json: bool = False,
     ) -> LocalCompletionResult:
         payload: dict[str, Any] = {
             "model": self.model_alias,
@@ -667,7 +668,7 @@ class LlamaServerRunner:
         usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
         timings = data.get("timings") if isinstance(data.get("timings"), dict) else {}
         return LocalCompletionResult(
-            content=_strip_thinking_blocks(raw_content),
+            content=raw_content if strict_json else _strip_thinking_blocks(raw_content),
             wall_seconds=wall,
             prompt_tokens=int(usage.get("prompt_tokens") or 0),
             completion_tokens=int(usage.get("completion_tokens") or 0),
@@ -814,7 +815,24 @@ class LlamaServerRunner:
             and not isinstance(item.get("line"), bool)
         }
         candidate_line_nos: list[int] = []
-        if missing_terms and translated_lines:
+        if balanced:
+            from ..hybrid_repair import MAX_REPAIR_LINES, validate_patches
+
+            if (
+                not allowed
+                or len(allowed) > MAX_REPAIR_LINES
+                or any(
+                    type(row.get("line")) is not int
+                    or row["line"] < 1
+                    or (
+                        translated_lines is not None
+                        and row["line"] > len(translated_lines)
+                    )
+                    for row in bad_lines
+                )
+            ):
+                raise ValueError("invalid balanced repair targets")
+        if not balanced and missing_terms and translated_lines:
             body_indices = [
                 idx + 1
                 for idx, line in enumerate(translated_lines)
@@ -864,6 +882,10 @@ class LlamaServerRunner:
             if glossary_context_text.strip()
             else "",
         ]
+        if balanced:
+            system_prompt += (
+                " Chỉ sửa dòng được đánh số. Trước và Sau chỉ để tham khảo."
+            )
         if bad_lines:
             user_lines.append("Các dòng cần sửa:")
             for item in bad_lines:
@@ -920,16 +942,17 @@ class LlamaServerRunner:
             temperature=0.1,
             top_p=0.9,
             balanced=balanced,
+            strict_json=balanced,
         )
-        if balanced and is_cut(res):
-            return [], res
         if balanced:
-            try:
-                payload = json.loads(res.content)
-            except json.JSONDecodeError:
-                return [], res
-        else:
-            payload = _extract_json_object(res.content)
+            patches = validate_patches(res.content, allowed, cut=is_cut(res))
+            originals = {row["line"]: row.get("text") for row in bad_lines}
+            return [
+                {"line": i, "text": text}
+                for i, text in (patches or {}).items()
+                if text != originals[i]
+            ], res
+        payload = _extract_json_object(res.content)
         valid_patches: list[dict[str, Any]] = []
         raw_patches = payload.get("patches") if isinstance(payload, dict) else None
         if isinstance(raw_patches, list):
