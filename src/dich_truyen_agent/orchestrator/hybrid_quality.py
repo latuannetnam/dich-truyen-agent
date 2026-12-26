@@ -458,20 +458,26 @@ def normalize_chunk_quotes(text: str) -> str:
     return "".join(out)
 
 
+def expected_term_forms(expected: str, *, allow_classifier: bool) -> list[str]:
+    """Return a full name and permitted edge-classifier omissions."""
+    forms = [expected]
+    words = expected.split()
+    if allow_classifier and len(words) >= 3:
+        if words[0].casefold() in _CLASSIFIER_TOKENS:
+            forms.append(" ".join(words[1:]))
+        if words[-1].casefold() in _CLASSIFIER_TOKENS:
+            forms.append(" ".join(words[:-1]))
+    return forms
+
+
 def _is_term_satisfied(expected: str, vi_folded: str) -> bool:
     """Match expected translation directly, or via >=2-word stem when a >=3-word term has an edge classifier."""
     folded = expected.casefold().strip()
     if not folded:
         return True
-    if folded in vi_folded:
-        return True
-    words = folded.split()
-    if len(words) >= 3:
-        if words[0] in _CLASSIFIER_TOKENS and " ".join(words[1:]) in vi_folded:
-            return True
-        if words[-1] in _CLASSIFIER_TOKENS and " ".join(words[:-1]) in vi_folded:
-            return True
-    return False
+    return any(
+        form in vi_folded for form in expected_term_forms(folded, allow_classifier=True)
+    )
 
 
 def check_glossary_adherence(
