@@ -185,19 +185,44 @@ def test_cli_dev_only(tmp_path, monkeypatch, rows):
     monkeypatch.setattr(
         cli,
         "run_slice",
-        lambda spec, branch, *a, **kw: calls.append((spec.key, branch)),
+        lambda spec, branch, *a, **kw: (
+            calls.append((spec.key, branch)) or root / "receipt.json"
+        ),
     )
     monkeypatch.setattr(
         cli,
         "read_manifest",
         lambda root: (SLICES, {s.book: tmp_path / s.book for s in SLICES}, {}),
     )
+    (root / "receipt.json").write_text(json.dumps(dict(status="completed", rows=[])))
     assert cli.main(["run", "--group", "kl_dev", "--branches", "L0,A"]) == 0
     assert len(calls) == 6
     assert cli.main(["run", "--group", "gz_eval", "--branches", "L0,A"]) != 0
     assert cli.main(["freeze", "--candidate", "selected"]) != 0
-    assert cli.main(["run", "--group", "kl_dev", "--branches", "B1"]) != 0
-    assert len(calls) == 6
+    assert (
+        cli.main(
+            ["run", "--group", "kl_dev", "--branches", "B1", "--env-file", "../../.env"]
+        )
+        == 0
+    )
+    for branch in ("B2", "selected"):
+        assert cli.main(["run", "--group", "kl_dev", "--branches", branch]) != 0
+    assert len(calls) == 9
+    for status, code, expected_exit, count in [
+        ("blocked", "glossary_alias_collision", 3, 3),
+        ("blocked", "llama_server_unavailable", 2, 1),
+        ("paused", "quota_5h_floor", 2, 1),
+    ]:
+        calls.clear()
+        (root / "receipt.json").write_text(
+            json.dumps(
+                dict(status=status, error_code=code, trace_available=True, rows=[])
+            )
+        )
+        assert (
+            cli.main(["run", "--group", "kl_dev", "--branches", "B1"]) == expected_exit
+        )
+        assert len(calls) == count
     (root / "scores.json").write_text(json.dumps(rows[:-30]))
     assert cli.main(["evaluate", "--group", "all"]) != 0
 

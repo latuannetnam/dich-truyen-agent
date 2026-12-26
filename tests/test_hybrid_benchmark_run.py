@@ -39,7 +39,9 @@ def test_guards_precede_clone(tmp_path):
     for row, branch in [
         (spec, "A"),
         (replace(spec, group="kl_dev"), "L0"),
-        (default_slices()[1], "B1"),
+        (spec, "B1"),
+        (default_slices()[1], "B2"),
+        (default_slices()[1], "selected"),
     ]:
         with pytest.raises(ValueError):
             run.run_slice(
@@ -208,7 +210,15 @@ def test_guard_logs_before_clone_and_handles_exception(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize(
     ("branch", "waits", "expected"),
-    [("L0", [{"wait_seconds": 30}], 30), ("A", [], 0), ("A", None, None)],
+    [
+        ("L0", [{"wait_seconds": 30}], 30),
+        ("A", [], 0),
+        ("A", None, None),
+        ("B1", [], 0),
+        ("B1", None, None),
+        ("B1", "raise", None),
+        ("B1", "pause", None),
+    ],
 )
 def test_run_slice_uses_real_clone_and_private_final(
     tmp_path, monkeypatch, branch, waits, expected
@@ -237,7 +247,8 @@ def test_run_slice_uses_real_clone_and_private_final(
     monkeypatch.setattr(run, "manifest_digest", lambda slices: "test-digest")
     env = tmp_path / "runtime.env"
     env.write_text(
-        "".join(
+        "DICH_TRUYEN_HYBRID_QUALITY_PROFILE=balanced\n"
+        + "".join(
             f"DICH_TRUYEN_LLAMA_{key}={env}\n" for key in ("BIN", "MODEL", "MTP_MODEL")
         )
     )
@@ -246,12 +257,26 @@ def test_run_slice_uses_real_clone_and_private_final(
         clone = config.workspace_root
         assert clone.is_relative_to(output)
         assert (clone.parent / "manifest.json").is_file()
-        assert config.engine == ("hybrid" if branch == "L0" else "agy")
+        assert config.engine == ("hybrid" if branch != "A" else "agy")
+        assert config.hybrid_quality_revision == (
+            "balanced-v1" if branch == "B1" else "legacy-v2112"
+        )
+        if branch != "A":
+            assert run._load(clone.parent / "manifest.json")["file_hashes"][
+                "llama_mtp_model"
+            ] == run.sha256_file(env)
+        if waits == "raise":
+            raise OSError("private translation")
+        if waits == "pause":
+            return SimpleNamespace(status="paused", error_code="quota_5h_floor")
+        blocked = branch == "B1" and waits is None
         state = run.ws._read(clone / "state.yaml")
         catalog = run.ws._read(clone / "chapters.yaml")
         for row, item in zip(
             state["chapters"][2:], catalog["chapters"][2:], strict=True
         ):
+            if blocked and row["chapter_id"] == 4:
+                break
             rel = "translations/" + item["translation_filename"]
             (clone / rel).write_text("private translation")
             row["translation"].update(
@@ -273,22 +298,82 @@ def test_run_slice_uses_real_clone_and_private_final(
             )
             for idx, phase in enumerate(("chunk_escalation", "chapter_translation"))
         ]
+        if branch == "B1":
+            (directory / "hybrid-quality.jsonl").write_text(
+                "".join(
+                    json.dumps(
+                        dict(
+                            chapter_id=i,
+                            run_id=config.run_id,
+                            revision="balanced-v1",
+                            attempted=True,
+                            step="repair",
+                            message="private translation",
+                            input_tokens=999,
+                        )
+                    )
+                    + "\n"
+                    for i in (1, 3)
+                )
+            )
+            calls[0].update(
+                source_span=[1, 2],
+                requested_max_tokens=555,
+                finish_reason="length",
+                slot_context={"effective": 8192},
+                truncated=True,
+            )
         run._save(
             directory / "run_summary.json",
             dict(
                 invocations=calls,
+                hybrid_summary={
+                    "glossary_windows_mined": {
+                        "windows": 1,
+                        "terms_accepted": 2,
+                        "note": "private translation",
+                    }
+                },
                 **({} if waits is None else {"quota_wait_events": waits}),
             ),
         )
-        return SimpleNamespace(status="completed")
+        return SimpleNamespace(
+            status="blocked" if blocked else "completed",
+            error_code="glossary_alias_collision" if blocked else None,
+        )
 
     monkeypatch.setattr(run.BookOrchestrator, "start", start)
+    if waits == "raise":
+        with pytest.raises(RuntimeError):
+            run.run_slice(manifest[1], branch, source, output, env_file=env)
+        (receipt,) = output.rglob("failure.json")
+        assert "private translation" not in receipt.read_text()
+        assert run._load(receipt)["status"] == "error"
+        return
     result = run.run_slice(manifest[1], branch, source, output, env_file=env)
     summary = run._load(result)
     assert "private translation" not in result.read_text()
+    if waits == "pause":
+        assert summary["status"] == "paused"
+        assert not summary["trace_available"]
+        assert [row["status"] for row in summary["rows"]] == ["paused", "not_run"]
+        return
     assert summary["totals"]["agy_total"] == 44
     assert summary["wait_seconds"] == expected
     assert [row["chapter_id"] for row in summary["rows"]] == [3, 4]
+    if branch == "B1":
+        assert summary["mining"] == {"windows": 1, "terms_accepted": 2}
+        assert summary["replay_seconds"] == 0
+        assert summary["calls"][0]["requested_max_tokens"] == 555
+        assert summary["calls"][0]["source_span"] == [1, 2]
+        assert "source_span" not in summary["calls"][1]
+        assert summary["rows"][0]["quality"]["attempted"] == 1
+        assert summary["rows"][0]["qa"] is not None
+        if waits is None:
+            assert summary["status"] == "blocked"
+            assert [r["status"] for r in summary["rows"]] == ["completed", "blocked"]
+            assert not summary["rows"][1]["artifacts"]
+            return
     for row in summary["rows"]:
         assert (
             result.parent / row["artifacts"]["final"]
@@ -375,3 +460,55 @@ def test_repeated_repair_crash_never_promotes(tmp_path, monkeypatch, route):
             calls = tracer.summary.invocations
         assert [call["status"] for call in calls[-2:]] == ["crashed", "crashed"]
         assert not list((ws / "translations").iterdir())
+
+
+@pytest.mark.parametrize("clean", [True, False])
+def test_balanced_artifact_requires_clean(tmp_path, monkeypatch, clean):
+    monkeypatch.setattr(run.ws, "PROJECT_ROOT", tmp_path)
+    obs = run.StageCollector(tmp_path / ".tmp-bench", "kiem-lai")
+    obs("chapter", None, chapter=1, raw="abc", chunks=["abc"])
+    obs("balanced_chapter", None, chapter=1, text="private", source_clean=clean)
+    assert ("local" in obs.artifacts[1]) is clean
+    assert not obs.pending
+
+
+def test_balanced_pipeline_preserves_native_call_metadata(tmp_path, monkeypatch):
+    monkeypatch.setattr(run.ws, "PROJECT_ROOT", tmp_path)
+    raw = "风" * 240 + "。"
+    ws = _setup_workspace(tmp_path / ".tmp-bench", {1: raw})
+    config = OrchestratorConfig(
+        workspace_root=ws,
+        engine="hybrid",
+        seed_chapters=0,
+        hybrid_glossary_mode="off",
+        stop_after="translate",
+        hybrid_quality_profile="balanced",
+    )
+    obs = run.StageCollector(ws, "kiem-lai")
+
+    def translate(**kw):
+        return LocalCompletionResult(
+            content="# Chương 1: Gió\n\n" + "Gió thổi qua. " * 40,
+            wall_seconds=1,
+            completion_tokens=180,
+            requested_max_tokens=600,
+            finish_reason="stop",
+        )
+
+    local = _FakeLocalRunner(translate)
+    local.translate_balanced = translate
+    with run.observe(obs):
+        pipe, tracer, _ = _make_pipeline(ws, config, _FakeManager(), local)
+        assert pipe.run_translation_loop()["status"] == "completed"
+    (call,) = map(run._call, tracer.summary.invocations)
+    assert call["source_span"] == [0, len(raw)]
+    assert call["requested_max_tokens"] == 600
+    assert call["slot_context"]["effective"] > 0
+    assert call["finish_reason"] == "stop"
+    assert set(obs.artifacts[1]) == {"local"}
+    assert (
+        run._decisions(tracer.run_dir, replace(default_slices()[0], start=1, end=1))[1][
+            "step.translate"
+        ]
+        == 1
+    )

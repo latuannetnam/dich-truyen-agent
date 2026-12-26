@@ -150,15 +150,16 @@ def _execute(args):
     if (
         args.group != "kl_dev"
         or args.screen is not None
-        or not set(branches) <= {"L0", "A"}
+        or not set(branches) <= {"L0", "A", "B1"}
         or len(set(branches)) != len(branches)
     ):
         raise ValueError("unsupported branch, screen or group")
     specs = [s for s in slices if s.group == args.group]
     verify_sources(specs, sources, data)
+    exit_code = 0
     for branch in branches:
         for spec in specs:
-            run_slice(
+            receipt = run_slice(
                 spec,
                 branch,
                 sources[spec.book],
@@ -166,8 +167,21 @@ def _execute(args):
                 manifest=slices,
                 env_file=args.env_file,
             )
-            print(f"chapters={spec.end - spec.start + 1}", flush=True)
-    return 0
+            result = _load(receipt)
+            count = sum(row["status"] == "completed" for row in result["rows"])
+            status = result["status"]
+            print(f"chapters={count} status={status}", flush=True)
+            if status == "completed":
+                continue
+            if (
+                status != "blocked"
+                or not result["trace_available"]
+                or result["error_code"]
+                not in (None, "glossary_alias_collision", "attempts_exhausted")
+            ):
+                return 2
+            exit_code = 3
+    return exit_code
 
 
 def main(argv: list[str] | None = None) -> int:

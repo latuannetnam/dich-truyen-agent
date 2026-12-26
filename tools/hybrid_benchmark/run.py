@@ -1,6 +1,6 @@
 """Run one isolated benchmark slice. Only private artifacts contain chapter text."""
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Callable
 from contextlib import contextmanager
 from copy import copy
@@ -18,6 +18,12 @@ from uuid import uuid4
 from dich_truyen_agent.orchestrator import hybrid
 from dich_truyen_agent.orchestrator.models import OrchestratorConfig
 from dich_truyen_agent.orchestrator.orchestrator import BookOrchestrator
+from dich_truyen_agent.qa import run_qa_check
+from dich_truyen_agent.orchestrator.tracer import (
+    _QUALITY_FIELDS,
+    _QUALITY_FLAGS,
+    _QUALITY_CODES,
+)
 from dich_truyen_agent.storage import sha256_file
 from tools.hybrid_benchmark import workspace as ws
 from tools.hybrid_benchmark.manifest import (
@@ -100,6 +106,13 @@ def _call(inv):
             "chunk_index",
             "agy_tail",
             "llm_call_count",
+            "attempt_id",
+            "range",
+            "order",
+            "slot_context",
+            "finish_reason",
+            "requested_max_tokens",
+            "truncated",
         )
         if k in inv
     }
@@ -165,11 +178,22 @@ class StageCollector:
             cid = self.cid = data["chapter"]
             self.attempts[cid] += 1
             self.artifacts[cid] = {}
-            self.spans = _spans(data["raw"], data["chunks"])
+            self.spans = (
+                []
+                if getattr(pipe, "balanced", False)
+                else _spans(data["raw"], data["chunks"])
+            )
             self.before = []
             self.after = []
             self.inputs = data
             self.meta = {}
+        elif event == "balanced_chapter":
+            if data["chapter"] != self.cid:
+                raise ValueError("unexpected balanced chapter")
+            if data["source_clean"] is True:
+                self.artifacts[self.cid]["local"] = self.save(
+                    self.cid, "local", data["text"]
+                )
         elif event == "chunk":
             self.idx = data["index"]
             self.meta = dict(
@@ -303,10 +327,10 @@ def _config(clone, branch, env_file):
     fallback, explicit = cls.resolve_fallback_model(env_file=env_file)
     floor, weekly, wait = cls.resolve_quota_settings(env_file=env_file)
     settings = cls.resolve_hybrid_settings(
-        explicit_engine="hybrid" if branch == "L0" else "agy", env_file=env_file
+        explicit_engine="agy" if branch == "A" else "hybrid",
+        explicit_quality_profile="balanced" if branch == "B1" else "legacy",
+        env_file=env_file,
     )
-    if "hybrid_quality_profile" in cls.model_fields:
-        settings["hybrid_quality_profile"] = "legacy"
     return cls(
         workspace_root=clone,
         start_at="translate",
@@ -361,7 +385,7 @@ def _snapshot(source, output, spec, native):
 
 
 def _guard(spec, branch, source, output, frozen_digest, manifest):
-    if branch not in {"L0", "A"}:
+    if branch not in {"L0", "A", "B1"} or (branch == "B1" and spec.group != "kl_dev"):
         raise ValueError("benchmark variant is not implemented")
     digest = manifest_digest(manifest)
     if (
@@ -411,15 +435,18 @@ def _manifest(spec, branch, clone, snapshot, config, digest):
     files = {}
     for key in ("llama_bin", "llama_model", "llama_mtp_model", "llama_lora"):
         value = settings.pop(key)
-        files[key] = sha256_file(Path(value)) if value and branch == "L0" else None
-    if branch == "L0" and not all(
+        files[key] = (
+            sha256_file(Path(value)) if value and branch in {"L0", "B1"} else None
+        )
+    if branch in {"L0", "B1"} and not all(
         files[k] for k in ("llama_bin", "llama_model", "llama_mtp_model")
     ):
-        raise ValueError("L0 requires explicit server, model and MTP paths")
+        raise ValueError("hybrid requires explicit server, model and MTP paths")
     revision = subprocess.check_output(
         ["git", "rev-parse", "HEAD"], cwd=Path(__file__).parent, text=True
     ).strip()
     return dict(
+        comparison="operational_fresh_mining" if branch == "B1" else None,
         slice=asdict(spec),
         branch=branch,
         run_id=config.run_id,
@@ -433,9 +460,48 @@ def _manifest(spec, branch, clone, snapshot, config, digest):
         seed=None,
         reconstructed_seed=snapshot.name == "seed-0003.yaml",
         sampling=dict(temperature=0.2, top_p=0.95, top_k=64, min_p=0.05)
-        if branch == "L0"
+        if branch in {"L0", "B1"}
         else None,
     )
+
+
+def _decisions(directory, spec):
+    counts = defaultdict(Counter)
+    path = ws._straight(directory / "hybrid-quality.jsonl")
+    if path.exists():
+        with path.open(encoding="utf8") as stream:
+            for line in stream:
+                event = json.loads(line)
+                cid = event.get("chapter_id")
+                if cid not in range(spec.start, spec.end + 1):
+                    continue
+                if (
+                    event["run_id"] != directory.name
+                    or event["revision"] != "balanced-v1"
+                ):
+                    raise ValueError("unexpected quality event")
+                row = counts[cid]
+                row["events"] += 1
+                for key in _QUALITY_FLAGS:
+                    row[key] += int(event.get(key) is True)
+                for key, allowed in _QUALITY_FIELDS.items():
+                    if event.get(key) in allowed:
+                        row[f"{key}.{event[key]}"] += 1
+                for key in ("codes_before", "codes_after"):
+                    for code in event.get(key, []):
+                        if code in _QUALITY_CODES:
+                            row[f"{key}.{code}"] += 1
+    return counts
+
+
+def _qa_counts(clone, spec):
+    counts = defaultdict(Counter)
+    for finding in run_qa_check(clone).findings:
+        if spec.start <= finding.chapter_id <= spec.end:
+            row = counts[finding.chapter_id]
+            row[finding.severity] += 1
+            row[f"{finding.severity}.{finding.finding_type.value}"] += 1
+    return counts
 
 
 def run_slice(
@@ -467,11 +533,42 @@ def run_slice(
     _save(clone.parent / "manifest.json", evidence)
     observer = StageCollector(clone, spec.book)
     begin = monotonic()
-    with observe(observer):
-        _start(config)
-    elapsed = monotonic() - begin
-    trace = _load(clone / "reports" / "runs" / config.run_id / "run_summary.json")
-    calls = [_call(inv) for inv in trace["invocations"]]
+
+    try:
+        with observe(observer):
+            outcome = BookOrchestrator().start(config)
+        elapsed = monotonic() - begin
+        return _receipt(
+            clone, config, evidence, spec, branch, observer, outcome, elapsed
+        )
+    except Exception as exc:
+        _save(
+            clone.parent / "failure.json",
+            dict(
+                run_id=config.run_id,
+                branch=branch,
+                slice_key=spec.key,
+                status="error",
+                error=type(exc).__name__,
+                input_digest=evidence["input_digest"],
+            ),
+        )
+        raise RuntimeError("benchmark failed") from exc
+
+
+def _receipt(clone, config, evidence, spec, branch, observer, outcome, elapsed):
+    directory = clone / "reports" / "runs" / config.run_id
+    path = ws._straight(directory / "run_summary.json")
+    completed = outcome.status == "completed"
+    trace = _load(path) if completed or path.exists() else {}
+    if completed and "invocations" not in trace:
+        raise ValueError("missing operational trace")
+    calls = [_call(inv) for inv in trace.get("invocations", [])]
+    decisions = _decisions(directory, spec) if branch == "B1" else {}
+    mining = (trace.get("hybrid_summary") or {}).get("glossary_windows_mined") or {}
+    code = getattr(outcome, "error_code", None)
+    if code and not re.fullmatch("[a-z0-9_]{1,80}", code):
+        code = "unknown"
     events = trace.get("quota_wait_events")
     wait = None
     if isinstance(events, list):
@@ -480,22 +577,40 @@ def run_slice(
         ]
         if all(type(t) in (float, int) and t >= 0 for t in waits):
             wait = sum(waits)
-    records = ws._prefix(clone, spec.end, spec.end + 1)
+    records = ws._prefix(clone, spec.end, spec.start)
+    catalog = ws._rows(clone, "chapters.yaml", spec.end)
+    qa = _qa_counts(clone, spec)
+    stopped = False
     replay_start = monotonic()
-    observer.replay()
-    replay_time = monotonic() - replay_start
+    replay_time = 0
+    if branch == "L0" and completed:
+        observer.replay()
+        replay_time = monotonic() - replay_start
     rows = []
     for rec in records[spec.start - 1 :]:
         cid = rec["chapter_id"]
-        final = (clone / rec["translation"]["canonical_path"]).read_text(
-            encoding="utf8"
-        )
-        raw = (clone / rec["raw"]["canonical_path"]).read_text(encoding="utf8")
-        for call in calls:
-            if call.get("chapter_id") == cid and call["phase"] == "chapter_translation":
-                call.setdefault("source_span", [0, len(raw)])
+
         artifacts = observer.artifacts[cid]
-        artifacts["final"] = observer.save(cid, "final", final)
+        promoted = rec["translation"]["status"] == "completed"
+        if promoted:
+            if stopped:
+                raise ValueError("translation gap")
+            path = ws._record(
+                clone,
+                rec["translation"],
+                "translations",
+                catalog[cid - 1]["translation_filename"],
+            )
+            artifacts["final"] = observer.save(
+                cid, "final", path.read_text(encoding="utf8")
+            )
+            chapter_status = "completed"
+        else:
+            if completed:
+                raise ValueError("incomplete translation")
+            chapter_status = "not_run" if stopped else outcome.status
+            stopped = True
+        raw = (clone / rec["raw"]["canonical_path"]).read_text(encoding="utf8")
         status = (
             "complete"
             if "local" in artifacts
@@ -506,6 +621,9 @@ def run_slice(
                 book_slug=spec.book,
                 chapter_id=cid,
                 branch=branch,
+                status=chapter_status,
+                quality=decisions.get(cid),
+                qa=qa[cid] if promoted else None,
                 raw_cjk=hybrid.count_cjk_chars(raw),
                 local_status=status,
                 local_score=None,
@@ -519,7 +637,21 @@ def run_slice(
         clone.parent / "summary.json",
         dict(
             run_id=config.run_id,
-            manifest_digest=digest,
+            manifest_digest=evidence["manifest_digest"],
+            status=outcome.status,
+            error_code=code,
+            mining={
+                k: mining[k]
+                for k in (
+                    "windows",
+                    "candidates_sent",
+                    "terms_accepted",
+                    "candidates_rejected",
+                    "warnings",
+                )
+                if type(mining.get(k)) is int
+            },
+            trace_available="invocations" in trace,
             input_digest=evidence["input_digest"],
             group=spec.group,
             slice_key=spec.key,
@@ -527,7 +659,7 @@ def run_slice(
             branch=branch,
             rows=rows,
             calls=calls,
-            totals=summarize_calls(calls),
+            totals=summarize_calls(calls) if "invocations" in trace else None,
             wall_seconds=elapsed,
             wait_seconds=wait,
             replay_calls=observer.replay_calls,
