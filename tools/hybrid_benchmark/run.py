@@ -561,9 +561,23 @@ def _receipt(clone, config, evidence, spec, branch, observer, outcome, elapsed):
     path = ws._straight(directory / "run_summary.json")
     completed = outcome.status == "completed"
     trace = _load(path) if completed or path.exists() else {}
-    if completed and "invocations" not in trace:
-        raise ValueError("missing operational trace")
     calls = [_call(inv) for inv in trace.get("invocations", [])]
+    measured = set(range(spec.start, spec.end + 1))
+    # Local glossary mining and repairs share the chapter_translation phase.
+    translated = {
+        call["chapter_id"]
+        for call in calls
+        if call.get("chapter_id") in measured
+        and (
+            call.get("phase") == "chunk_escalation"
+            or (
+                call.get("phase") == "chapter_translation"
+                and call.get("subphase") in (None, "translate", "chunk")
+            )
+        )
+    }
+    if completed and translated != measured:
+        raise ValueError("missing chapter translation evidence")
     decisions = _decisions(directory, spec) if branch == "B1" else {}
     mining = (trace.get("hybrid_summary") or {}).get("glossary_windows_mined") or {}
     code = getattr(outcome, "error_code", None)
@@ -611,6 +625,13 @@ def _receipt(clone, config, evidence, spec, branch, observer, outcome, elapsed):
             chapter_status = "not_run" if stopped else outcome.status
             stopped = True
         raw = (clone / rec["raw"]["canonical_path"]).read_text(encoding="utf8")
+        if branch in {"A", "L0"}:
+            for call in calls:
+                if (
+                    call.get("chapter_id") == cid
+                    and call.get("phase") == "chapter_translation"
+                ):
+                    call.setdefault("source_span", [0, len(raw)])
         status = (
             "complete"
             if "local" in artifacts
@@ -651,7 +672,7 @@ def _receipt(clone, config, evidence, spec, branch, observer, outcome, elapsed):
                 )
                 if type(mining.get(k)) is int
             },
-            trace_available="invocations" in trace,
+            trace_available=bool(translated),
             input_digest=evidence["input_digest"],
             group=spec.group,
             slice_key=spec.key,
@@ -659,7 +680,7 @@ def _receipt(clone, config, evidence, spec, branch, observer, outcome, elapsed):
             branch=branch,
             rows=rows,
             calls=calls,
-            totals=summarize_calls(calls) if "invocations" in trace else None,
+            totals=summarize_calls(calls) if calls else None,
             wall_seconds=elapsed,
             wait_seconds=wait,
             replay_calls=observer.replay_calls,

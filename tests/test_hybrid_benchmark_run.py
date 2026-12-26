@@ -218,6 +218,12 @@ def test_guard_logs_before_clone_and_handles_exception(tmp_path, monkeypatch):
         ("B1", None, None),
         ("B1", "raise", None),
         ("B1", "pause", None),
+        ("B1", "empty", None),
+        ("B1", "mining", None),
+        ("B1", "local_mining", None),
+        ("B1", "partial", None),
+        ("B1", "blocked_empty", None),
+        ("B1", "blocked_mining", None),
     ],
 )
 def test_run_slice_uses_real_clone_and_private_final(
@@ -269,7 +275,9 @@ def test_run_slice_uses_real_clone_and_private_final(
             raise OSError("private translation")
         if waits == "pause":
             return SimpleNamespace(status="paused", error_code="quota_5h_floor")
-        blocked = branch == "B1" and waits is None
+        blocked = branch == "B1" and (
+            waits is None or waits in ("blocked_empty", "blocked_mining")
+        )
         state = run.ws._read(clone / "state.yaml")
         catalog = run.ws._read(clone / "chapters.yaml")
         for row, item in zip(
@@ -323,6 +331,16 @@ def test_run_slice_uses_real_clone_and_private_final(
                 slot_context={"effective": 8192},
                 truncated=True,
             )
+        if not blocked and waits != "partial":
+            calls[1]["chapter_id"] = 4
+        if waits in ("empty", "blocked_empty"):
+            calls = []
+        if waits in ("mining", "blocked_mining", "local_mining"):
+            calls = [
+                dict(id="mine", chapter_id=3, phase="glossary_mining", usage=usage)
+            ]
+            if waits == "local_mining":
+                calls[0].update(phase="chapter_translation", subphase="local_glossary")
         run._save(
             directory / "run_summary.json",
             dict(
@@ -339,11 +357,13 @@ def test_run_slice_uses_real_clone_and_private_final(
         )
         return SimpleNamespace(
             status="blocked" if blocked else "completed",
-            error_code="glossary_alias_collision" if blocked else None,
+            error_code="glossary_alias_collision"
+            if blocked and waits is None
+            else None,
         )
 
     monkeypatch.setattr(run.BookOrchestrator, "start", start)
-    if waits == "raise":
+    if waits in ("raise", "empty", "mining", "local_mining", "partial"):
         with pytest.raises(RuntimeError):
             run.run_slice(manifest[1], branch, source, output, env_file=env)
         (receipt,) = output.rglob("failure.json")
@@ -358,6 +378,20 @@ def test_run_slice_uses_real_clone_and_private_final(
         assert not summary["trace_available"]
         assert [row["status"] for row in summary["rows"]] == ["paused", "not_run"]
         return
+    if waits in ("blocked_empty", "blocked_mining"):
+        assert summary["status"] == "blocked" and not summary["trace_available"]
+        if waits == "blocked_mining":
+            assert summary["totals"]["agy_total"] == 22
+        else:
+            assert summary["totals"] is None
+        return
+    assert summary["trace_available"]
+    if branch in ("A", "L0"):
+        raw = run.ws._read(source / "state.yaml")["chapters"][3]["raw"]
+        assert summary["calls"][1]["source_span"] == [
+            0,
+            len((source / raw["canonical_path"]).read_text(encoding="utf8")),
+        ]
     assert summary["totals"]["agy_total"] == 44
     assert summary["wait_seconds"] == expected
     assert [row["chapter_id"] for row in summary["rows"]] == [3, 4]

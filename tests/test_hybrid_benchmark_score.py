@@ -209,6 +209,7 @@ def test_cli_dev_only(tmp_path, monkeypatch, rows):
         assert cli.main(["run", "--group", "kl_dev", "--branches", branch]) != 0
     assert len(calls) == 9
     for status, code, expected_exit, count in [
+        ("blocked", None, 2, 1),
         ("blocked", "glossary_alias_collision", 3, 3),
         ("blocked", "llama_server_unavailable", 2, 1),
         ("paused", "quota_5h_floor", 2, 1),
@@ -216,7 +217,12 @@ def test_cli_dev_only(tmp_path, monkeypatch, rows):
         calls.clear()
         (root / "receipt.json").write_text(
             json.dumps(
-                dict(status=status, error_code=code, trace_available=True, rows=[])
+                dict(
+                    status=status,
+                    error_code=code,
+                    trace_available=code is not None,
+                    rows=[],
+                )
             )
         )
         assert (
