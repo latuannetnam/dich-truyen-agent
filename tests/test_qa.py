@@ -1079,3 +1079,143 @@ def test_qa_preloads_glossary_once_across_chapters(
         and "Trường Thành Kiếm Khí" in f.message
         for f in report.findings
     )
+
+
+@pytest.fixture
+def balanced_qa(tmp_path):
+    from orchestrator_support import build_translated_workspace
+    from dich_truyen_agent.storage import sha256_file
+    import yaml
+
+    wf = build_translated_workspace(tmp_path)
+    sidecar = wf.root / "reports/hybrid-quality-warnings.yaml"
+
+    def save(items):
+        records = {
+            str(cid): dict(
+                chapter_id=cid,
+                sha256=sha256_file(wf.translation_paths[cid - 1]),
+                revision="balanced-v1",
+                findings=rows,
+            )
+            for cid, rows in items.items()
+        }
+        sidecar.write_text(yaml.safe_dump({"chapters": records}))
+
+    return wf, sidecar, save
+
+
+def test_balanced_empty_suppresses_legacy_only_for_matching_bytes(balanced_qa):
+    wf, sidecar, save = balanced_qa
+    legacy = sidecar.with_name("glossary-adherence-warnings.yaml")
+    legacy.write_text(
+        "chapters: {1: [{term: x, expected: a}], 2: [{term: y, expected: b}]}"
+    )
+    save({1: []})
+    before = (legacy.read_bytes(), sidecar.read_bytes())
+    assert [
+        f.chapter_id
+        for f in run_qa_check(wf.root).findings
+        if "missing_terms" in f.details
+    ] == [2]
+    path = wf.translation_paths[0]
+    raw = path.read_bytes()
+    path.write_bytes(
+        raw.replace(b"\r\n", b"\n") if b"\r\n" in raw else raw.replace(b"\n", b"\r\n")
+    )
+    findings = run_qa_check(wf.root).findings
+    assert any(
+        f.details.get("code") == "stale_quality_record" and f.severity == "error"
+        for f in findings
+    )
+    assert [f.chapter_id for f in findings if "missing_terms" in f.details] == [1, 2]
+    assert before == (legacy.read_bytes(), sidecar.read_bytes())
+
+
+def test_quality_dedup_location_chapter_and_severity(balanced_qa):
+    wf, _, save = balanced_qa
+    warning = {"code": "name_frequency", "target_line": 2}
+    save(
+        {
+            1: [
+                warning,
+                dict(warning, severity="error"),
+                warning,
+                dict(warning, target_line=3),
+            ],
+            2: [warning],
+        }
+    )
+    assert all(
+        f.details["severity"] == f.severity
+        for f in run_qa_check(wf.root).findings
+        if f.details.get("code") == "name_frequency"
+    )
+    assert [
+        (f.chapter_id, f.details["target_line"], f.severity)
+        for f in run_qa_check(wf.root).findings
+        if f.details.get("code") == "name_frequency"
+    ] == [(1, 2, "error"), (1, 3, "warning"), (2, 2, "warning")]
+
+
+def test_quality_merges_native_terminal_finding(balanced_qa):
+    wf, _, save = balanced_qa
+    wf.raw_paths[0].write_text("Example.")
+    wf.translation_paths[0].write_text(
+        "# Chương 1\n\nĐoạn chưa kết thúc", encoding="utf-8"
+    )
+    save(
+        {
+            1: [
+                dict(
+                    code="missing_terminal_punctuation", target_line=3, severity="error"
+                )
+            ]
+        }
+    )
+    matches = [
+        f
+        for f in run_qa_check(wf.root).findings
+        if f.details.get("code") == "missing_terminal_punctuation"
+    ]
+    assert (
+        len(matches) == 1
+        and matches[0].severity == "error"
+        and "ending_char" in matches[0].details
+    )
+
+
+@pytest.mark.parametrize(
+    "item",
+    [
+        {"code": "name_frequency", "message": "secret"},
+        {"code": "secret"},
+        {"code": "name_frequency", "count": True},
+        {"code": "modern_pronoun", "target_line": 0},
+    ],
+)
+def test_corrupt_quality_reported_without_evidence(balanced_qa, item):
+    wf, _, save = balanced_qa
+    save({1: [item]})
+    report = run_qa_check(wf.root)
+    assert any(
+        f.details.get("code") == "invalid_quality_sidecar" and f.severity == "error"
+        for f in report.findings
+    )
+    assert "secret" not in report.model_dump_json()
+
+
+def test_quality_warning_pauses_auto_approve(balanced_qa):
+    from dich_truyen_agent.orchestrator.graph import GraphRunner
+    from dich_truyen_agent.orchestrator.models import OrchestratorConfig
+    from dich_truyen_agent.orchestrator.runners.mock import MockRunner
+    from dich_truyen_agent.orchestrator.workspace_ops import WorkspaceOps
+
+    wf, _, save = balanced_qa
+    assert not run_qa_check(wf.root).findings
+    save({1: [{"code": "name_frequency"}]})
+    config = OrchestratorConfig(
+        workspace_root=wf.root, start_at="qa", stop_after="qa", auto_approve=True
+    )
+    outcome = GraphRunner(WorkspaceOps(), MockRunner(), config).run()
+    assert outcome.status == "paused" and outcome.pending_approval == "qa_approval"

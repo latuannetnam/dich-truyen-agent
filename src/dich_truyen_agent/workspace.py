@@ -16,6 +16,11 @@ from dich_truyen_agent.glossary import (
     validate_staged_glossary_consistency,
     write_chapter_glossary_context,
 )
+from dich_truyen_agent.hybrid_warnings import (
+    QualityRecord,
+    quality_targets,
+    promotion_path,
+)
 from dich_truyen_agent.models import (
     BookMetadata,
     BookState,
@@ -445,6 +450,10 @@ def prepare_translation_context(
         )
 
 
+def canonical_chapter_text(text: str, chapter_id: int) -> str:
+    return normalize_cjk_punctuation(normalize_staged_chapter_header(text, chapter_id))
+
+
 def promote_chapter_translation(
     workspace_root: Path,
     chapter_id: int,
@@ -454,6 +463,7 @@ def promote_chapter_translation(
     staged_txt_path: Path | None = None,
     staged_yaml_path: Path | None = None,
     snapshot_interval: int = 50,
+    quality_record: QualityRecord | None = None,
 ) -> OperationResult:
     """Validate staged translation outputs and atomically promote them, merging proposals and updating state."""
     try:
@@ -534,8 +544,7 @@ def promote_chapter_translation(
                 status=OperationStatus.ERROR,
                 reason=f"staged translation file is empty or too short: {len(text)} characters",
             )
-        text = normalize_staged_chapter_header(text, chapter_id)
-        text = normalize_cjk_punctuation(text)
+        text = canonical_chapter_text(text, chapter_id)
 
         # 2. Validate glossary proposals YAML if present
         proposals = {}
@@ -659,6 +668,10 @@ def promote_chapter_translation(
                 )
                 merge_report_paths.append("reports/glossary-conflicts.yaml")
 
+        targets.extend(
+            quality_targets(workspace_root, chapter_id, dest_after_sha, quality_record)
+        )
+
         # Prepare updated state
         updated_state = state.model_copy(deep=True)
         for ch in updated_state.chapters:
@@ -701,12 +714,10 @@ def promote_chapter_translation(
         atomic_write_text(dest_path, text)
         PromotionFailpoint.trigger("after_canonical")
 
-        # Target 2..N-1: glossary snapshot, glossary, conflicts
-        if proposals:
-            for t in targets[1:-1]:
-                t_path = validate_workspace_relative_path(workspace_root, t.path)
-                atomic_write_text(t_path, t.content)
-            PromotionFailpoint.trigger("after_glossary")
+        # All intermediate targets, including warnings without proposals.
+        for t in targets[1:-1]:
+            atomic_write_text(promotion_path(workspace_root, t.path), t.content)
+        PromotionFailpoint.trigger("after_glossary")
 
         # Target N: state
         atomic_write_text(paths.state, targets[-1].content)
@@ -714,7 +725,7 @@ def promote_chapter_translation(
 
         # 6. Verify all targets
         for t in targets:
-            t_path = validate_workspace_relative_path(workspace_root, t.path)
+            t_path = promotion_path(workspace_root, t.path)
             if not t_path.is_file() or sha256_file(t_path) != t.after_sha256:
                 raise RuntimeError(f"Post-promotion verification failed for {t.path}")
 
@@ -795,7 +806,7 @@ def recover_chapter_promotion(workspace_root: Path, chapter_id: int) -> Operatio
 
         # 1. Inspect all targets for divergence
         for target in journal.targets:
-            target_path = validate_workspace_relative_path(workspace_root, target.path)
+            target_path = promotion_path(workspace_root, target.path)
             current_sha = sha256_file(target_path) if target_path.is_file() else None
             if (
                 current_sha != target.after_sha256
@@ -812,14 +823,14 @@ def recover_chapter_promotion(workspace_root: Path, chapter_id: int) -> Operatio
 
         # 2. Roll forward all targets not yet at after_sha256
         for target in journal.targets:
-            target_path = validate_workspace_relative_path(workspace_root, target.path)
+            target_path = promotion_path(workspace_root, target.path)
             current_sha = sha256_file(target_path) if target_path.is_file() else None
             if current_sha != target.after_sha256:
                 atomic_write_text(target_path, target.content)
 
         # 3. Verify all targets
         for target in journal.targets:
-            target_path = validate_workspace_relative_path(workspace_root, target.path)
+            target_path = promotion_path(workspace_root, target.path)
             current_sha = sha256_file(target_path) if target_path.is_file() else None
             if current_sha != target.after_sha256:
                 return OperationResult(

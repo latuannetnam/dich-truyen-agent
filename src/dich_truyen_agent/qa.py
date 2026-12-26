@@ -10,6 +10,7 @@ from dich_truyen_agent.glossary import (
     find_rejected_alias_usages,
     load_rejected_alias_glossary,
 )
+from dich_truyen_agent.hybrid_warnings import load_quality, load_legacy
 from dich_truyen_agent.models import (
     BookState,
     ChapterCatalog,
@@ -21,7 +22,7 @@ from dich_truyen_agent.models import (
     TranslationStyle,
 )
 from dich_truyen_agent.paths import workspace_paths
-from dich_truyen_agent.storage import load_yaml_model
+from dich_truyen_agent.storage import load_yaml_model, sha256_file
 
 logger = logging.getLogger(__name__)
 
@@ -80,6 +81,97 @@ def _find_archaic_modern_pronoun_hits(vi_text: str) -> list[tuple[int, str, str]
             end = min(len(line), match.end(1) + 15)
             hits.append((line_idx, match.group(1), f"...{line[start:end]}..."))
     return hits
+
+
+def _quality_error(cid: int, code: str, message: str) -> QAFinding:
+    return QAFinding(
+        chapter_id=cid,
+        finding_type=QAFindingType.STRUCTURAL,
+        severity="error",
+        message=message,
+        details={"code": code},
+    )
+
+
+def _merge_quality(
+    root: Path, translations: dict[int, Path], findings: list[QAFinding]
+) -> set[int]:
+    """Suppress legacy only for chapters with a verified canonical byte digest."""
+    try:
+        records = load_quality(root)
+    except (ValueError, OSError, RuntimeError):
+        findings.append(
+            _quality_error(
+                1,
+                "invalid_quality_sidecar",
+                "Invalid or unreadable hybrid-quality-warnings.yaml.",
+            )
+        )
+        return set()
+    matched = set()
+    indexed = {}
+    for native in findings:
+        details = native.details
+        if "code" in details:
+            indexed[
+                native.chapter_id, details["code"], details.get("target_line"), None
+            ] = native
+
+    for cid, record in sorted(records.items()):
+        path = translations.get(cid)
+        try:
+            valid = path is not None and sha256_file(path) == record.sha256
+        except OSError:
+            valid = False
+        if not valid:
+            findings.append(
+                _quality_error(
+                    cid,
+                    "stale_quality_record",
+                    "Hybrid quality SHA-256 does not match canonical translation.",
+                )
+            )
+            continue
+        matched.add(cid)
+        for item in record.findings:
+            code = item["code"]
+            key = cid, code, item.get("target_line"), item.get("source_line")
+            existing = indexed.get(key)
+            if existing is not None:
+                if item["severity"] == "error":
+                    existing.severity = "error"
+                if "severity" in existing.details:
+                    existing.details["severity"] = existing.severity
+                    existing.details["count"] = max(
+                        item["count"], existing.details["count"]
+                    )
+                continue
+            category = QAFindingType.STYLE
+            if code in {
+                "name_frequency",
+                "folded_alias_collision",
+                "suspected_alias",
+                "ambiguous_term",
+                "glossary_adherence_missing",
+            }:
+                category = QAFindingType.GLOSSARY
+            elif code == "low_length_ratio":
+                category = QAFindingType.LENGTH
+            elif code in {
+                "source_unbalanced_quotes",
+                "unbalanced_quotes",
+                "missing_terminal_punctuation",
+            }:
+                category = QAFindingType.STRUCTURAL
+            indexed[key] = QAFinding(
+                chapter_id=cid,
+                finding_type=category,
+                severity=item["severity"],
+                message=f"Hybrid quality check: {code}.",
+                details=item,
+            )
+            findings.append(indexed[key])
+    return matched
 
 
 def run_qa_check(workspace_root: Path) -> QAReport:
@@ -304,7 +396,11 @@ def run_qa_check(workspace_root: Path) -> QAReport:
                     finding_type=QAFindingType.STRUCTURAL,
                     severity="warning",
                     message=f"Chapter translation is missing terminal punctuation (ends with '{content[-1]}').",
-                    details={"ending_char": content[-1]},
+                    details={
+                        "ending_char": content[-1],
+                        "code": "missing_terminal_punctuation",
+                        "target_line": len(vi_text.rstrip().splitlines()),
+                    },
                 )
             )
 
@@ -412,6 +508,8 @@ def run_qa_check(workspace_root: Path) -> QAReport:
                         details={
                             "count": len(pronoun_hits),
                             "first_line": first_line,
+                            "code": "modern_pronoun",
+                            "target_line": first_line,
                             "first_token": first_token,
                             "snippet": first_snippet,
                         },
@@ -442,6 +540,11 @@ def run_qa_check(workspace_root: Path) -> QAReport:
                                 message=f"Abnormal character length ratio of {ratio:.2f} (Vietnamese: {vi_chars} chars, Chinese: {raw_chars} chars).",
                                 details={
                                     "ratio": ratio,
+                                    **(
+                                        {"code": "low_length_ratio"}
+                                        if ratio < 1.8
+                                        else {}
+                                    ),
                                     "vietnamese_chars": vi_chars,
                                     "chinese_chars": raw_chars,
                                 },
@@ -495,9 +598,28 @@ def run_qa_check(workspace_root: Path) -> QAReport:
             )
 
     # 4b. Optional Hybrid Glossary Adherence Warnings
-    from dich_truyen_agent.orchestrator.hybrid_quality import load_adherence_warnings
-
-    for cid, missing_terms in sorted(load_adherence_warnings(workspace_root).items()):
+    matched = _merge_quality(
+        workspace_root,
+        {
+            entry.chapter_id: paths.translations / entry.translation_filename
+            for entry in catalog.chapters
+        },
+        findings,
+    )
+    try:
+        legacy = load_legacy(workspace_root)
+    except (ValueError, OSError, RuntimeError):
+        findings.append(
+            _quality_error(
+                1,
+                "invalid_adherence_sidecar",
+                "Invalid or unreadable glossary-adherence-warnings.yaml.",
+            )
+        )
+        legacy = {}
+    for cid, missing_terms in sorted(legacy.items()):
+        if cid in matched:
+            continue
         summary_terms = ", ".join(
             f"{m.get('term')}->{m.get('expected')}" for m in missing_terms[:5]
         )

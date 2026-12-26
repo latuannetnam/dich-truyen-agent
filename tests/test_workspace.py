@@ -375,3 +375,36 @@ def test_next_translation_work_item_skip_glossary_context(
     assert res.status is OperationStatus.OK
     assert res.data["glossary_context_path"] is None
     assert list(paths.staging.glob("*-glossary-context.yaml")) == []
+
+
+def test_replacing_balanced_with_legacy_removes_only_one_chapter(tmp_path):
+    import yaml
+    from dich_truyen_agent.hybrid_warnings import (
+        QUALITY,
+        QualityRecord,
+        quality_targets,
+    )
+
+    assert quality_targets(tmp_path, 1, "0" * 64, None) == []
+    path = tmp_path / QUALITY
+    path.parent.mkdir()
+    for cid in (1, 2):
+        record = QualityRecord(
+            chapter_id=cid, sha256="0" * 64, revision="balanced-v1", findings=[]
+        )
+        (target,) = quality_targets(tmp_path, cid, record.sha256, record)
+        path.write_bytes(target.content.encode())
+    (target,) = quality_targets(tmp_path, 1, "1" * 64, None)
+    assert target.before_sha256 == sha256_file(path)
+    assert yaml.safe_load(target.content) == {"chapters": {"2": record.model_dump()}}
+
+
+def test_warning_redirect_rejected(tmp_path, monkeypatch):
+    import pytest
+    from dich_truyen_agent.hybrid_warnings import QUALITY, quality_targets
+
+    redirected = tmp_path / QUALITY
+    original = Path.is_symlink
+    monkeypatch.setattr(Path, "is_symlink", lambda p: p == redirected or original(p))
+    with pytest.raises(ValueError, match="redirected"):
+        quality_targets(tmp_path, 1, "0" * 64, None)

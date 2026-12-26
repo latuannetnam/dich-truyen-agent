@@ -169,3 +169,120 @@ def test_recovery_after_state_failpoint(
 
     state = workspace_with_staged_chapter.reload_state()
     assert state.chapters[0].translation.status is StageStatus.COMPLETED
+
+
+@pytest.fixture
+def warning_case(workspace_with_staged_chapter):
+    from dich_truyen_agent.hybrid_warnings import QualityRecord
+    from dich_truyen_agent.qa import run_qa_check
+    import hashlib
+
+    wf = workspace_with_staged_chapter
+    reports = wf.root / "reports"
+    staging = reports / "runs/run-a/staging"
+    next(staging.glob("*proposals.yaml")).unlink()
+    expected = "# Chương 1 Tiên Nhân Chỉ Lộ\n\nNội dung chương 1 mượt mà.\n"
+    next(staging.glob("*staged.txt")).write_text(
+        expected.replace(".", "。"), encoding="utf-8"
+    )
+
+    class Case:
+        root = wf.root
+        sidecar = reports / "hybrid-quality-warnings.yaml"
+        legacy = reports / "glossary-adherence-warnings.yaml"
+        record = QualityRecord(
+            chapter_id=1,
+            sha256=hashlib.sha256(expected.encode()).hexdigest(),
+            revision="balanced-v1",
+            findings=[{"code": "name_frequency"}],
+        )
+
+        def promote(self):
+            return promote_chapter_translation(
+                self.root, 1, run_id="run-a", attempt=1, quality_record=self.record
+            )
+
+        def interrupted_at(self, point):
+            PromotionFailpoint.set(point)
+            try:
+                res = self.promote()
+                assert res.status is OperationStatus.ERROR and point in res.reason
+            finally:
+                PromotionFailpoint.set(None)
+
+        def recover(self):
+            return recover_chapter_promotion(self.root, 1)
+
+        def chapter_hash(self):
+            return sha256_file(wf.translation_paths[0])
+
+        def saved(self):
+            return yaml.safe_load(self.sidecar.read_bytes())["chapters"]["1"]
+
+        def qa_codes(self):
+            return [f.details.get("code") for f in run_qa_check(self.root).findings]
+
+    return Case()
+
+
+@pytest.mark.parametrize("point", ["after_canonical", "after_glossary", "after_state"])
+def test_quality_record_recovers_without_proposals(warning_case, point):
+    c = warning_case
+    c.legacy.write_text("chapters:\n  1: []\n  2: [{term: a, expected: b}]\n")
+    c.interrupted_at(point)
+    if point != "after_canonical":
+        assert c.saved()["sha256"] == c.chapter_hash()
+    assert c.recover().status is OperationStatus.OK
+    assert c.saved()["sha256"] == c.chapter_hash()
+    assert c.qa_codes().count("name_frequency") == 1
+    assert list(yaml.safe_load(c.legacy.read_bytes())["chapters"]) == [2]
+
+
+def test_quality_recovery_refuses_divergent_sidecar(warning_case):
+    c = warning_case
+    c.interrupted_at("after_canonical")
+    c.sidecar.write_text("changed")
+    assert c.recover().status is OperationStatus.BLOCKED
+    assert c.sidecar.read_text() == "changed"
+
+
+@pytest.mark.parametrize(
+    "invalid", ["chapter_id", "sha256", "sidecar", "legacy", "findings"]
+)
+def test_invalid_quality_stops_before_journal(warning_case, invalid):
+    c = warning_case
+    if invalid in {"sidecar", "legacy"}:
+        getattr(c, invalid).write_text("chapters: {1: [], 1: []}")
+    else:
+        c.record = c.record.model_copy(
+            update={
+                invalid: {
+                    "chapter_id": 2,
+                    "sha256": "0" * 64,
+                    "findings": [{"code": "name_frequency", "snippet": "secret"}],
+                }[invalid]
+            }
+        )
+    assert c.promote().status is OperationStatus.ERROR
+    assert not (c.root / "reports/promotion-journal-1.yaml").exists()
+    assert not list((c.root / "translations").glob("*.txt"))
+
+
+def test_clean_balanced_then_legacy_recovery(warning_case):
+    c = warning_case
+    c.record = c.record.model_copy(update={"findings": []})
+    c.legacy.write_text("chapters: {1: [{term: old, expected: old}]}")
+    c.interrupted_at("after_glossary")
+    assert c.saved()["findings"] == []
+    assert yaml.safe_load(c.legacy.read_bytes()) == {"chapters": {}}
+    assert c.recover().status is OperationStatus.OK
+    # Restage a legacy translation of the same chapter, then interrupt it.
+    staged = c.root / "reports/runs/run-a/staging/chuong-0001-attempt-01-staged.txt"
+    staged.parent.mkdir(parents=True, exist_ok=True)
+    staged.write_text(
+        "# Chương 1 Tiêu đề\n\nNội dung thay thế cho chương này.\n", encoding="utf-8"
+    )
+    c.record = None
+    c.interrupted_at("after_canonical")
+    assert c.recover().status is OperationStatus.OK
+    assert yaml.safe_load(c.sidecar.read_bytes()) == {"chapters": {}}
