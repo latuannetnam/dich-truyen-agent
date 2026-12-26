@@ -1,0 +1,326 @@
+import json
+
+import pytest
+import yaml
+
+from dich_truyen_agent.text_norm import normalize_cjk_punctuation
+from tools.hybrid_benchmark import cli, workspace as ws
+from tools.hybrid_benchmark.manifest import default_slices, manifest_digest
+from tools.hybrid_benchmark.prepare import stage_legacy
+from tools.hybrid_benchmark.score import (
+    NOTE_CHECKS,
+    blind,
+    chapter_score,
+    evaluate,
+    passes_group,
+    review_score,
+)
+from test_hybrid_benchmark_workspace import setup  # noqa: F401
+
+
+SLICES = default_slices()
+
+
+def review(n):
+    return {"values": [n] * 5, "errors": 0, "brackets_ok": True}
+
+
+@pytest.fixture
+def rows():
+    data = []
+    for spec in SLICES:
+        for cid in range(spec.start, spec.end + 1):
+            note = cid in (1515, 1519)
+            for branch in ("L0", "selected", "A"):
+                score = 9 if branch == "A" else 8
+                rating = (
+                    {"status": "note_checked", **dict.fromkeys(NOTE_CHECKS, True)}
+                    if note
+                    else {"reviews": [review(score), review(score)]}
+                )
+                data.append(
+                    dict(
+                        book_slug=spec.book,
+                        chapter_id=cid,
+                        branch=branch,
+                        manifest_digest=manifest_digest(SLICES),
+                        input_digest="a" * 64,
+                        label="author_note" if note else "prose",
+                        raw_cjk=100,
+                        active_seconds=10,
+                        agy_tokens=100 if branch == "A" else 15,
+                        operational_ok=True,
+                        regressions_ok=True,
+                        errors=0,
+                        final=rating,
+                        local_status="complete",
+                        local=rating,
+                        normalized=rating,
+                    )
+                )
+    return data
+
+
+def test_thresholds_are_per_group():
+    m = dict(
+        complete=True,
+        errors=0,
+        local=7.5,
+        hybrid=8.0,
+        agy=9.0,
+        cost_ratio=0.15,
+        throughput_ratio=0.80,
+        operational_ok=True,
+    )
+    assert chapter_score((10, 0, 0, 0, 0)) == 2.5
+    assert passes_group("kl_dev", m) and passes_group("kl_eval", m)
+    assert not passes_group("gz_eval", m)
+    assert passes_group("gz_eval", dict(m, throughput_ratio=0.90))
+    for change in (
+        dict(complete=False),
+        dict(errors=1),
+        dict(cost_ratio=0.151),
+        dict(agy=9.01),
+        dict(hybrid=7.99),
+        dict(local=7.49),
+        dict(local=float("nan")),
+    ):
+        assert not passes_group("kl_eval", dict(m, **change))
+
+
+def test_group_failure(rows):
+    result = evaluate(rows, SLICES)
+    assert result["passed"] and result["coverage"] == 39
+    assert len(result["slices"]) == 8 and result["historical"]["coverage"] == 6
+    assert result["groups"]["gz_eval"]["note_count"] == 2
+    rows[-2]["active_seconds"] = 25
+    assert not evaluate(rows, SLICES)["passed"]
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        dict(local_status="local_failed", local=None),
+        dict(local_status="not_measured"),
+        dict(input_digest="b" * 64),
+        dict(active_seconds=float("inf")),
+        dict(agy_tokens=None),
+        dict(regressions_ok=False),
+        dict(label="author_note"),
+        dict(manifest_digest="wrong"),
+        dict(final={"reviews": [review(0), review(0)]}),
+    ],
+)
+def test_failure(rows, change):
+    rows[1].update(change)
+    assert not evaluate(rows, SLICES)["passed"]
+
+
+def test_missing_duplicate_and_wrong_book(rows):
+    assert not evaluate(rows[:-1], SLICES)["passed"]
+    with pytest.raises(ValueError):
+        evaluate(rows + rows[:1], SLICES)
+    rows[0]["book_slug"] = SLICES[-1].book
+    with pytest.raises(ValueError):
+        evaluate(rows, SLICES)
+
+
+def test_note_and_brackets(rows):
+    assert normalize_cjk_punctuation("【abc】【xyz】") == "[abc][xyz]"
+    rows[-2]["final"]["numbers"] = False
+    assert not evaluate(rows, SLICES)["passed"]
+    rows[-2]["final"]["numbers"] = True
+    rows[1]["final"]["reviews"][0]["brackets_ok"] = False
+    assert not evaluate(rows, SLICES)["passed"]
+
+
+def test_blinding_and_adjudication():
+    bundle, key = blind({"selected": "one", "A": "two"}, seed=45)
+    assert not set(bundle).intersection(key.values())
+    assert {key[k]: v for k, v in bundle.items()} == {"selected": "one", "A": "two"}
+    for bad in [-1, 11, float("nan")]:
+        with pytest.raises(ValueError):
+            chapter_score((bad, 0, 0, 0, 0))
+    assert review_score({"reviews": [review(0), review(0)]}) == (0, 0)
+    for second in (review(8), dict(review(9), errors=1)):
+        rating = {"reviews": [review(9), second]}
+        with pytest.raises(ValueError):
+            review_score(rating)
+        assert review_score(dict(rating, adjudication=review(7))) == (7, 0)
+
+
+@pytest.mark.parametrize("damage", ["none", "missing", "stale"])
+def test_legacy_clone(setup, damage):  # noqa: F811
+    source, root, spec, snapshot = setup
+    approval = source / "checkpoints/crawl-approved.yaml"
+    data = ws._read(approval)
+    hashes = data["evidence_hashes"]
+    del hashes["chapters.yaml"]
+    raw = next(k for k in hashes if k.startswith("raw/"))
+    if damage == "missing":
+        del hashes[raw]
+    if damage == "stale":
+        hashes[raw] = "0" * 64
+    approval.write_text(yaml.safe_dump(data))
+    before = approval.read_bytes()
+    if damage != "none":
+        with pytest.raises(ValueError):
+            stage_legacy(source, root, [spec])
+        return
+    clone = stage_legacy(source, root, [spec])
+    ws._gate(clone)
+    assert clone.name == source.name and approval.read_bytes() == before
+    assert len(list((clone / "translations").iterdir())) == 2
+    assert not ws._read(clone / "glossary.yaml")["terms"]
+    assert (clone / "checkpoints/glossary-snapshots" / snapshot.name).is_file()
+
+
+def test_cli_dev_only(tmp_path, monkeypatch, rows):
+    root = tmp_path / ".tmp-bench" / "v2113"
+    root.mkdir(parents=True)
+    monkeypatch.setattr(ws, "PROJECT_ROOT", tmp_path)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(cli, "verify_sources", lambda *args: None)
+    calls = []
+    monkeypatch.setattr(
+        cli,
+        "run_slice",
+        lambda spec, branch, *a, **kw: calls.append((spec.key, branch)),
+    )
+    monkeypatch.setattr(
+        cli,
+        "read_manifest",
+        lambda root: (SLICES, {s.book: tmp_path / s.book for s in SLICES}, {}),
+    )
+    assert cli.main(["run", "--group", "kl_dev", "--branches", "L0,A"]) == 0
+    assert len(calls) == 6
+    assert cli.main(["run", "--group", "gz_eval", "--branches", "L0,A"]) != 0
+    assert cli.main(["freeze", "--candidate", "selected"]) != 0
+    assert cli.main(["run", "--group", "kl_dev", "--branches", "B1"]) != 0
+    assert len(calls) == 6
+    (root / "scores.json").write_text(json.dumps(rows[:-30]))
+    assert cli.main(["evaluate", "--group", "all"]) != 0
+
+
+def test_cli_flow(tmp_path, monkeypatch, rows):
+    root = tmp_path / ".tmp-bench" / "v2113"
+    root.mkdir(parents=True)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(ws, "PROJECT_ROOT", tmp_path)
+    from tools.hybrid_benchmark import prepare as prep
+
+    labels = [
+        dict(
+            book_slug=SLICES[-1].book,
+            chapter_id=i,
+            label="author_note",
+            reason="verified",
+            source_sha256="b" * 64,
+        )
+        for i in (1515, 1519)
+    ]
+    stats = [
+        dict(
+            book_slug=s.book,
+            chapter_id=i,
+            chars=100,
+            dialogue_ratio=0.4,
+            method="count",
+            source_sha256="b" * 64,
+        )
+        for s in SLICES
+        if s.group == "kl_eval"
+        for i in range(s.start, s.end + 1)
+    ]
+
+    def save(name, value):
+        (root / name).write_text(json.dumps(value))
+
+    save("labels.json", labels)
+    save("kl-stats.json", stats)
+    parent = tmp_path / "books" / SLICES[-1].book / "checkpoints"
+    parent.mkdir(parents=True)
+    (parent / "crawl-approved.yaml").write_text(
+        "evidence_hashes: {chapters.yaml: digest}"
+    )
+    monkeypatch.setattr(
+        prep,
+        "_evidence",
+        lambda src, specs: dict(
+            raw={str(i): "b" * 64 for s in specs for i in range(s.start, s.end + 1)}
+        ),
+    )
+    assert cli.main(["prepare", "--books", "books"]) == 0
+    assert cli.main(["prepare", "--books", "books"]) != 0
+    save("scores.json", rows[:51])
+    assert cli.main(["evaluate", "--group", "kl_dev"]) == 0
+    assert cli.main(["freeze", "--candidate", "selected"]) != 0
+    data = json.loads((root / "manifest.json").read_text())
+    candidate = dict(
+        revision="c" * 40,
+        settings={"mode": "balanced"},
+        prompt_digest="f" * 64,
+        thresholds={"min": 5},
+    )
+    receipts = []
+    for spec in SLICES[:3]:
+        for branch in ("L0", "B1", "A", "selected"):
+            summary = dict(
+                branch=branch,
+                slice_key=spec.key,
+                manifest_digest=data["manifest_digest"],
+                input_digest="a" * 64,
+                rows=[
+                    dict(book_slug=spec.book, chapter_id=i, branch=branch)
+                    for i in range(spec.start, spec.end + 1)
+                ],
+            )
+            filename = f"{spec.key}-{branch}.json"
+            save(filename, summary)
+            receipts.append(filename)
+    save(
+        "proposal.json",
+        dict(
+            candidate=candidate,
+            prepared_digest=data["prepared_digest"],
+            receipts=receipts,
+        ),
+    )
+    assert cli.main(["freeze", "--candidate", "selected"]) == 0
+    assert cli.main(["evaluate", "--group", "all"]) != 0
+    for row in rows[51:]:
+        row["config_digest"] = cli._digest(candidate)
+    save("independent-scores.json", rows[51:])
+    assert cli.main(["evaluate", "--group", "all"]) == 0
+    labels[0]["label"] = "prose"
+    save("labels.json", labels)
+    assert cli.main(["evaluate", "--group", "all"]) != 0
+
+
+def test_reports_diagnostic_scores_and_totals(rows):
+    rows[1].update(local_status="local_failed", local=None)
+    failed = evaluate(rows, SLICES)["groups"]["kl_dev"]
+    assert failed["local_failed"] == 1 and failed["coverage"] == 16
+    assert failed["diagnostics"]["hybrid"]["count"] == 17
+    assert failed["diagnostics"]["local"]["count"] == 16
+    rows[1].update(local_status="complete", local=rows[1]["final"])
+    rows[1]["agy_tokens"] = 0
+    rows[4]["agy_tokens"] = 30
+    rows[2]["agy_tokens"] = 10
+    rows[5]["agy_tokens"] = 190
+    assert evaluate(rows, SLICES)["groups"]["kl_dev"]["cost_ratio"] == 0.15
+    for row in rows:
+        if row["branch"] == "A":
+            row["agy_tokens"] = 0
+    assert not evaluate(rows, SLICES)["passed"]
+
+
+def test_blind_files_separate_key(monkeypatch, tmp_path):
+    monkeypatch.setattr(ws, "PROJECT_ROOT", tmp_path)
+    root = tmp_path / ".tmp-bench" / "v2113"
+    root.mkdir(parents=True)
+    outputs = {"selected": "one", "A": "two"}
+    path = cli.write_blind_bundle(root, "synthetic", 12, outputs)
+    key = json.loads(next(root.glob("key-*.json")).read_text())
+    assert json.loads(path.read_text()) == blind(outputs, seed=key["seed"])[0]
+    assert "selected" not in path.read_text()
