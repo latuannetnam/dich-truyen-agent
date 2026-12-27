@@ -110,6 +110,8 @@ def _resume(clone, config, observer, pause):
         cid = row["chapter_id"]
         observer.attempts[cid] = pause["attempts"].get(str(cid), 0)
         if row["status"] == "completed":
+            if row["local_replayed"] is True:
+                observer.replayed.add(cid)
             observer.artifacts[cid] = {
                 k: Path(v).relative_to(clone.name).as_posix()
                 for k, v in row["artifacts"].items()
@@ -175,7 +177,11 @@ def _opening(
 
 def _authorise(root, spec, source, slices, branch, config, frozen):
     prepared, sources, data = ev.read_manifest(root)
-    if slices != prepared or ws._straight(source) != sources[spec.book]:
+    if (
+        slices != prepared
+        or spec not in prepared
+        or ws._straight(source) != sources[spec.book]
+    ):
         raise ValueError("unexpected source or scope")
     ev.verify_sources([spec], sources, data)
     runtime = run._runtime_fields(config, branch)
@@ -189,6 +195,14 @@ def _authorise(root, spec, source, slices, branch, config, frozen):
 
 
 def execute(root, spec, branch, source, slices, digest, frozen, env_file, native):
+    # Direct callers must pass the same checks as run_slice before selecting
+    # development or independent handling based on a caller-supplied group.
+    root = ws._straight(root)
+    computed = run._guard(spec, branch, source, root, frozen, slices)
+    ev._same(digest, computed)
+    digest = computed
+    if spec.group == "kl_dev" and branch != "selected":
+        raise ValueError("unsupported lifecycle development variant")
     if spec.group != "kl_dev":
         try:
             actual = ev.check_freeze(root)
@@ -198,6 +212,7 @@ def execute(root, spec, branch, source, slices, digest, frozen, env_file, native
     try:
         config = run._config(root, branch, env_file)
         runtime, data = _authorise(root, spec, source, slices, branch, config, frozen)
+        ev._same(data["manifest_digest"], digest)
     except (ValueError, KeyError, OSError, TypeError):
         if frozen:
             invalidate(root)
@@ -338,6 +353,13 @@ def execute(root, spec, branch, source, slices, digest, frozen, env_file, native
         name=name,
         metadata=dict(binding, variant=branch, pauses=pauses),
     )
+    summary = _load(result)
+    if previous:
+        prior = _load(clone.parent / previous["receipt"])
+        ev._same(_digest(prior), previous["receipt_digest"])
+        for sealed, current in zip(prior["rows"], summary["rows"], strict=True):
+            if sealed["status"] == "completed":
+                ev._same(current, sealed)
     ev._publish(
         ledger / f"step-{index}.json",
         dict(
@@ -350,7 +372,7 @@ def execute(root, spec, branch, source, slices, digest, frozen, env_file, native
             pauses=pauses,
             ended_at=end,
             receipt=name,
-            receipt_digest=_digest(_load(result)),
+            receipt_digest=_digest(summary),
             clone_digest=_fingerprint(clone),
             wall_seconds=total,
         ),

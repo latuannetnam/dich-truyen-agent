@@ -594,8 +594,45 @@ def test_selected_call_observer_passive(tmp_path):
     assert json.dumps(inv) == before
 
 
-@pytest.mark.parametrize("group", ["kl_dev", "kl_eval"])
-def test_native_selected_paused_receipts(tmp_path, monkeypatch, group):
+def test_lifecycle_rejects_relabeled_holdout_before_snapshot(tmp_path, monkeypatch):
+    from tools.hybrid_benchmark import evidence as ev, lifecycle as lc
+
+    monkeypatch.setattr(run.ws, "PROJECT_ROOT", tmp_path)
+    root = tmp_path / ".tmp-bench" / "private"
+    source = tmp_path / "source"
+    slices = default_slices()
+    spec = replace(slices[3], group="kl_dev")
+    digest = run.manifest_digest(slices)
+    monkeypatch.setattr(
+        ev,
+        "read_manifest",
+        lambda root: (
+            slices,
+            {spec.book: source},
+            {"labels": [], "manifest_digest": digest},
+        ),
+    )
+    monkeypatch.setattr(ev, "verify_sources", lambda *a: None)
+    monkeypatch.setattr(run, "_runtime_fields", lambda *a: {"revision": "test"})
+    monkeypatch.setattr(ev, "_revision", lambda: "test")
+
+    def forbidden(*a, **kw):
+        pytest.fail("unauthorised holdout access")
+
+    monkeypatch.setattr(run, "_snapshot", forbidden)
+    monkeypatch.setattr(run.ws, "prepare_slice", forbidden)
+    monkeypatch.setattr(run, "BookOrchestrator", forbidden)
+    with pytest.raises(ValueError):
+        lc.execute(
+            root, spec, "selected", source, slices, digest, None, None, forbidden
+        )
+    assert not root.exists()
+
+
+@pytest.mark.parametrize(
+    "group,replayed", [("kl_dev", False), ("kl_eval", False), ("kl_eval", True)]
+)
+def test_native_selected_paused_receipts(tmp_path, monkeypatch, group, replayed):
     from datetime import datetime, UTC
     from types import SimpleNamespace
     from uuid import uuid4
@@ -687,6 +724,8 @@ def test_native_selected_paused_receipts(tmp_path, monkeypatch, group):
                 started_at=datetime.now(UTC).isoformat(),
             )
             self.promote(config, trace, 3)
+            if replayed:
+                self.observer.replayed.add(3)
             self.observer("chapter", self, chapter=4)
             if group == "kl_eval":
                 self.finish(directory, trace, "running")
@@ -770,6 +809,8 @@ def test_native_selected_paused_receipts(tmp_path, monkeypatch, group):
     result = invoke()
     summary = run._load(result)
     assert first.parent == result.parent and len(summary["calls"]) == 2
+    assert run._load(first)["rows"][0]["local_replayed"] is replayed
+    assert summary["rows"][0] == run._load(first)["rows"][0]
     assert summary["totals"]["local_total"] == 16
     assert summary["rows"][-1]["artifacts"]["local"].endswith("attempt-2-local.txt")
     assert invoke() == result and len(seen) == 2
@@ -783,6 +824,10 @@ def test_native_selected_paused_receipts(tmp_path, monkeypatch, group):
             candidate,
         )
 
+    if replayed:
+        with pytest.raises(ValueError, match="unproven selected local stage"):
+            verify()
+        return
     assert len(verify()[0]) == 2
     result.write_text(json.dumps(dict(summary, opening_digest="wrong")))
     with pytest.raises(ValueError):
