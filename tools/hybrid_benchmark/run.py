@@ -798,7 +798,7 @@ def run_slice(
     native = run_native or (lambda target: _start(_config(target, "A", env_file)))
     from tools.hybrid_benchmark import evidence as ev, lifecycle
 
-    if branch == "selected" or spec.group != "kl_dev":
+    if branch in {"selected", "L0"} or spec.group != "kl_dev":
         return lifecycle.execute(
             output,
             spec,

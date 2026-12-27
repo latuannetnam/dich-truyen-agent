@@ -263,6 +263,26 @@ def test_run_slice_uses_real_clone_and_private_final(
         )
     )
 
+    if branch == "L0":
+        from tools.hybrid_benchmark import prepare
+
+        data = dict(
+            labels=[],
+            evidence={manifest[1].book: prepare._evidence(source, [manifest[1]])},
+            sources={manifest[1].book: str(source)},
+            manifest_digest="test-digest",
+        )
+        revision = run._runtime_fields(run._config(output, branch, env), branch)[
+            "revision"
+        ]
+        monkeypatch.setattr(ev, "_revision", lambda: revision)
+        monkeypatch.setattr(
+            ev,
+            "read_manifest",
+            lambda root: (tuple(manifest), {manifest[1].book: source}, data),
+        )
+        monkeypatch.setattr(ev, "verified_legacy_parity", lambda *a: "a" * 64)
+
     def start(self, config):
         clone = config.workspace_root
         assert clone.is_relative_to(output)
@@ -348,6 +368,8 @@ def test_run_slice_uses_real_clone_and_private_final(
         run._save(
             directory / "run_summary.json",
             dict(
+                run_id=config.run_id,
+                run_policy=ev.RunPolicy.from_config(config).model_dump(mode="json"),
                 invocations=calls,
                 hybrid_summary={
                     "glossary_windows_mined": {
@@ -360,6 +382,7 @@ def test_run_slice_uses_real_clone_and_private_final(
             ),
         )
         return SimpleNamespace(
+            run_id=config.run_id,
             status="blocked" if blocked else "completed",
             error_code="glossary_alias_collision"
             if blocked and waits is None
@@ -632,7 +655,10 @@ def test_lifecycle_rejects_relabeled_holdout_before_snapshot(tmp_path, monkeypat
 @pytest.mark.parametrize(
     "group,replayed", [("kl_dev", False), ("kl_eval", False), ("kl_eval", True)]
 )
-def test_native_selected_paused_receipts(tmp_path, monkeypatch, group, replayed):
+@pytest.mark.parametrize("branch", ["selected", "L0"])
+def test_native_selected_paused_receipts(
+    tmp_path, monkeypatch, group, replayed, branch
+):
     from datetime import datetime, UTC
     from types import SimpleNamespace
     from uuid import uuid4
@@ -697,7 +723,7 @@ def test_native_selected_paused_receipts(tmp_path, monkeypatch, group, replayed)
 
     def invoke():
         return run.run_slice(
-            spec, "selected", source, root, env_file=env, frozen_digest=frozen
+            spec, branch, source, root, env_file=env, frozen_digest=frozen
         )
 
     class Native:
@@ -706,7 +732,9 @@ def test_native_selected_paused_receipts(tmp_path, monkeypatch, group, replayed)
 
         def start(self, config):
             assert config.seed_chapters == 2
-            assert config.hybrid_quality_revision == "balanced-v1"
+            assert config.hybrid_quality_revision == (
+                "balanced-v1" if branch == "selected" else "legacy-v2112"
+            )
             seen.append(config)
             directory = config.workspace_root / "reports" / "runs" / config.run_id
             directory.mkdir(parents=True)
@@ -790,7 +818,19 @@ def test_native_selected_paused_receipts(tmp_path, monkeypatch, group, replayed)
             run.run_slice(spec, "L0", source, root, env_file=env, frozen_digest=frozen)
         assert not list(root.glob("open-*"))
         assert not list(root.glob(f"{spec.key}-*"))
+    if branch == "L0":
+
+        def proof(root, manifest, proposed):
+            ev._same(candidate, proposed)
+            return "d" * 64
+
+        monkeypatch.setattr(ev, "verified_legacy_parity", proof)
     first = invoke()
+    if branch == "L0":
+        with monkeypatch.context() as patch:
+            patch.setattr(ev, "verified_legacy_parity", lambda *args: "f" * 64)
+            with pytest.raises(ValueError):
+                invoke()
     assert first.name == "pause-0.json"
     if frozen:
         assert run._load(first)["error_code"] == "interrupted"
@@ -819,12 +859,12 @@ def test_native_selected_paused_receipts(tmp_path, monkeypatch, group, replayed)
         return ev.validate_receipt(
             root,
             result.relative_to(root).as_posix(),
-            {(spec.key, "selected"): spec},
+            {(spec.key, branch): spec},
             data,
             candidate,
         )
 
-    if replayed:
+    if replayed and branch == "selected":
         with pytest.raises(ValueError, match="unproven selected local stage"):
             verify()
         return

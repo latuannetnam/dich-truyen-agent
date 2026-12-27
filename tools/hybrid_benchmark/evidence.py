@@ -233,8 +233,6 @@ def _costs(summary, trace, spec, branch, lengths):
     end = datetime.fromisoformat(trace.get("finished_at") or "")
     elapsed = (end - start).total_seconds()
     last = start
-    if summary.get("pauses") and spec.group == "kl_dev" and branch != "selected":
-        raise ValueError("unsealed pauses")
     for interval in summary.get("pauses", []):
         pause = datetime.fromisoformat(interval["end"])
         restart = datetime.fromisoformat(interval["restart"])
@@ -366,14 +364,97 @@ def _inputs(root, clone, spec, source, inputs, records, source_dir):
         raise ValueError("wrong initial state")
 
 
+def legacy_runtime(manifest):
+    return {
+        key: manifest[key]
+        for key in (
+            "revision",
+            "settings",
+            "endpoint_digest",
+            "template",
+            "sampling",
+            "file_hashes",
+            "prompt_digest",
+            "parity_digest",
+        )
+    }
+
+
+def _trace_files(trace, candidate):
+    for key in RUNTIME:
+        value = trace["run_policy"][key]
+        if value is not None and (
+            not isinstance(value, str)
+            or not value
+            or Path(value).as_posix().startswith("//")
+        ):
+            raise ValueError("invalid local runtime path")
+        _same(
+            sha256_file(Path(value)) if value else None, candidate["file_hashes"][key]
+        )
+
+
 def verified_legacy_parity(root, manifest, candidate):
-    """Archive 3044d0d needs controlled prompt, decision, route and runtime proof."""
-    raise ValueError(
-        "legacy parity missing: no authenticated 3044d0d fixture and runtime"
-    )
+    """Rebuild proof from a pinned development receipt and an offline comparison."""
+    from tools.hybrid_benchmark import parity
+
+    try:
+        revision = _revision()
+        _same(revision, candidate["revision"])
+        _same(revision, manifest["revision"])
+        _same(candidate_for(candidate), candidate)
+        _variant(manifest, "L0", candidate)
+        _same(manifest["prompt_digest"], None)
+        _same(candidate["template"], manifest["template"])
+        _same(candidate["sampling"], SAMPLING)
+        settings = candidate["settings"]
+        _same(settings["hybrid_quality_profile"], "balanced")
+        _same(settings["hybrid_quality_revision"], "balanced-v1")
+        config = OrchestratorConfig(workspace_root=root, **settings)
+        _same(
+            config.model_dump(
+                mode="json", exclude={"workspace_root", "run_id", "llama_url", *RUNTIME}
+            ),
+            settings,
+        )
+        _same(settings["engine"], "hybrid")
+        _same(settings["start_at"], "translate")
+        _same(settings["stop_after"], "translate")
+        if candidate["file_hashes"].keys() != set(RUNTIME):
+            raise ValueError("unexpected runtime files")
+        for key in RUNTIME:
+            value = candidate["file_hashes"][key]
+            if key == "llama_lora" and value is None:
+                continue
+            if not re.fullmatch("[0-9a-f]{64}", value):
+                raise ValueError("bad runtime digest")
+        slices, sources, data = read_manifest(root)
+        name = _load(root / "legacy-archive.json")["receipt"]
+        dev = [spec for spec in slices if spec.group == "kl_dev"]
+        verify_sources(dev, sources, data)
+        pending = {(spec.key, "L0"): spec for spec in dev}
+        _, archive = validate_receipt(
+            root, name, pending, data, candidate, archive_only=True
+        )
+        fixture = parity.compare(revision)
+        if not re.fullmatch("[0-9a-f]{64}", fixture):
+            raise ValueError("invalid fixture digest")
+        _same(_revision(), revision)
+        return _digest([candidate, archive, fixture])
+    except (
+        ValueError,
+        TypeError,
+        OSError,
+        KeyError,
+        AttributeError,
+        IndexError,
+        subprocess.SubprocessError,
+        yaml.YAMLError,
+    ) as exc:
+        raise ValueError("legacy parity missing or mismatched") from exc
 
 
-def validate_receipt(root, name, pending, data, candidate):
+def validate_receipt(root, name, pending, data, candidate, *, archive_only=False):
     """Consume exactly one expected branch/slice and return proven operational rows."""
     if not re.fullmatch(r"[a-z0-9_-]+/summary\.json", name):
         raise ValueError("invalid receipt path")
@@ -392,6 +473,8 @@ def validate_receipt(root, name, pending, data, candidate):
         and branch in {"A", "L0"}
         and manifest["revision"] == BASELINE
     )
+    if archive_only and (not archived or branch != "L0"):
+        raise ValueError("expected historical L0")
     revision = BASELINE if archived else B1 if branch == "B1" else candidate["revision"]
     if (
         not directory.name.startswith(spec.key + "-")
@@ -427,17 +510,29 @@ def validate_receipt(root, name, pending, data, candidate):
     ):
         raise ValueError("invalid trace")
     _runtime(manifest, branch, candidate, trace, archived)
-    if spec.group != "kl_dev" or branch == "selected":
+    if archive_only:
+        _trace_files(trace, candidate)
+        if "endpoint_digest" in manifest:
+            _same(manifest["endpoint_digest"], candidate["endpoint_digest"])
+    if (
+        spec.group != "kl_dev"
+        or branch == "selected"
+        or (branch == "L0" and not archived)
+    ):
         from tools.hybrid_benchmark.lifecycle import validate_terminal
 
         validate_terminal(
             root, spec, branch, manifest, summary, data, candidate, directory, trace
         )
+    elif summary.get("pauses"):
+        raise ValueError("unsealed pauses")
     parity = None
     if branch == "L0" and not archived:
         parity = verified_legacy_parity(root, manifest, candidate)
         if not re.fullmatch("[a-f0-9]{64}", parity):
             raise ValueError("invalid legacy parity")
+        _same(manifest["parity_digest"], parity)
+        _trace_files(trace, candidate)
     records = ws._prefix(clone, spec.end, spec.end + 1)
     _inputs(
         root,

@@ -422,6 +422,8 @@ def test_freeze_provenance(tmp_path, monkeypatch):
     monkeypatch.setattr(ev, "verify_sources", lambda *args: None)
     monkeypatch.setattr(run, "_qa_counts", lambda *args: defaultdict(Counter))
     key = "b" * 64
+    runtime_file = tmp_path / "server.bin"
+    runtime_file.write_bytes(b"fixture")
     source = dict(raw={}, files={}, snapshots={}, predecessors={})
     snapshots = tmp_path / "checkpoints" / "glossary-snapshots"
     snapshots.mkdir(parents=True)
@@ -476,6 +478,7 @@ def test_freeze_provenance(tmp_path, monkeypatch):
             cfg = run.OrchestratorConfig(
                 workspace_root=clone,
                 engine="agy" if branch == "A" else "hybrid",
+                **dict.fromkeys(ev.RUNTIME, str(runtime_file)),
                 start_at="translate",
                 stop_after="translate",
                 hybrid_quality_profile="legacy" if legacy else "balanced",
@@ -512,7 +515,9 @@ def test_freeze_provenance(tmp_path, monkeypatch):
                 else run.sha256_file(
                     run.Path(run.inspect.getfile(run.hybrid.LlamaServerRunner))
                 ),
-                file_hashes=dict.fromkeys(ev.RUNTIME, None if branch == "A" else key),
+                file_hashes=dict.fromkeys(
+                    ev.RUNTIME, None if branch == "A" else run.sha256_file(runtime_file)
+                ),
                 sampling=None if branch == "A" else ev.SAMPLING,
             )
             if not archived and branch != "B1":
@@ -634,9 +639,27 @@ def test_freeze_provenance(tmp_path, monkeypatch):
     )
     with pytest.raises(ValueError, match="legacy parity"):
         ev.freeze_candidate(root, candidate)
-    monkeypatch.setattr(
-        ev, "verified_legacy_parity", lambda root, manifest, candidate: key
-    )
+    from tools.hybrid_benchmark import parity
+
+    monkeypatch.setattr(parity, "compare", lambda revision: key)
+    fresh = (root / paths[5]).parent / "manifest.json"
+    runtime = dict(run._load(fresh), prompt_digest=None)
+    pointer = root / "legacy-archive.json"
+    for name in [paths[0], paths[5], "../fake/summary.json"]:
+        pointer.write_text(json.dumps(dict(receipt=name)))
+        with pytest.raises(ValueError, match="legacy parity"):
+            ev.verified_legacy_parity(root, runtime, candidate)
+    pointer.write_text(json.dumps(dict(receipt=paths[1])))
+    proof = ev.verified_legacy_parity(root, runtime, candidate)
+    runtime_file.write_bytes(b"changed")
+    with pytest.raises(ValueError, match="legacy parity"):
+        ev.verified_legacy_parity(root, runtime, candidate)
+    runtime_file.write_bytes(b"fixture")
+    fresh.write_text(json.dumps(dict(runtime, parity_digest=proof)))
+    with monkeypatch.context() as patch:
+        patch.setattr(parity, "compare", lambda revision: "f" * 64)
+        with pytest.raises(ValueError):
+            ev.freeze_candidate(root, candidate)
     with pytest.raises(ValueError, match="authenticated"):
         ev.freeze_candidate(root, candidate)
     assert not (root / "candidate.json").exists()

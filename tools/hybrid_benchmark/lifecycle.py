@@ -201,7 +201,7 @@ def execute(root, spec, branch, source, slices, digest, frozen, env_file, native
     computed = run._guard(spec, branch, source, root, frozen, slices)
     ev._same(digest, computed)
     digest = computed
-    if spec.group == "kl_dev" and branch != "selected":
+    if spec.group == "kl_dev" and branch not in {"selected", "L0"}:
         raise ValueError("unsupported lifecycle development variant")
     if spec.group != "kl_dev":
         try:
@@ -217,11 +217,23 @@ def execute(root, spec, branch, source, slices, digest, frozen, env_file, native
         if frozen:
             invalidate(root)
         raise ValueError("unverified benchmark inputs") from None
-    if frozen and branch == "L0":
-        parity = ev.verified_legacy_parity(
-            root, runtime, _load(root / "candidate.json")
+    if branch == "L0":
+        candidate = (
+            _load(root / "candidate.json")
+            if frozen
+            else ev.candidate_for(
+                dict(
+                    runtime,
+                    settings=dict(
+                        runtime["settings"],
+                        hybrid_quality_profile="balanced",
+                        hybrid_quality_revision="balanced-v1",
+                    ),
+                )
+            )
         )
-        if not re.fullmatch("[a-f0-9]{64}", parity):
+        runtime["parity_digest"] = ev.verified_legacy_parity(root, runtime, candidate)
+        if not re.fullmatch("[a-f0-9]{64}", runtime["parity_digest"]):
             raise ValueError("invalid legacy parity")
     ledger, opened = _opening(
         root, spec, branch, config, runtime, frozen, digest, slices, data
@@ -402,6 +414,10 @@ def validate_terminal(
         ev._same(opened["cohort"], _digest(data))
     ev._same(opened["identity"]["slice_key"], spec.key)
     ev._same(opened["identity"]["branch"], branch)
+    if branch == "L0":
+        ev._same(
+            opened["identity"]["runtime_digest"], _digest(ev.legacy_runtime(manifest))
+        )
     ev._same(opened["identity"]["config_digest"], frozen)
     ev._same(opened["run_id"], manifest["run_id"])
     ev._same(opened["identity"]["policy_digest"], _digest(trace["run_policy"]))

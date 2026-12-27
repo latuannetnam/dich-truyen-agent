@@ -492,7 +492,7 @@ def _execute_batch(batch, branches, inputs, data, base, runtime, revision):
                             config.hybrid_glossary_batch_candidates,
                         )
                         if observer.mining != stats:
-                            probe["status"] = "incomplete"
+                            probe.update(status="incomplete", exercised=False)
                     ok = (
                         outcome.status == "completed"
                         and measured
