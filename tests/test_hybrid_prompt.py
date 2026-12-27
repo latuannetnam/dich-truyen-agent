@@ -207,3 +207,69 @@ def test_b2a_records_pruned_pair(wei_ctx, archaic_style, cache, details, expecte
         run_b2a_pair(
             runner_for=runner_for, book="fake", start=8, slot=slot - 1, cjk=2, **region
         )
+
+
+def test_tail_is_context_only():
+    from dich_truyen_agent.orchestrator.hybrid_prompt import (
+        accepted_tail,
+        balanced_craft,
+        note_clause,
+    )
+
+    text = "x" * 3000 + " \n"
+    assert accepted_tail(text, chapter_boundary=True) == text[-2500:]
+    assert accepted_tail(text, chapter_boundary=False) == text[-1500:]
+    for note in [
+        None,
+        "Không " + "x" * 90 + ".",
+        "Là sư phụ của",
+        "Là sư phụ của A, không phải B.",
+        "Sư phụ của A?",
+        "Sư phụ của A nhưng",
+        "Sư phụ của A…",
+        "Sư phụ",
+        "Là cha của A và là sư phụ của B.",
+        "Cha của A chết trận.",
+    ]:
+        assert note_clause(note) is None
+    assert note_clause("Sư phụ của A. Sau này chết.") == "Sư phụ của A"
+    style = dict(name="tien_hiep", tone="archaic", guidelines=["Giữ giọng riêng"])
+    craft = balanced_craft(style)
+    assert (
+        "Giữ giọng riêng" in craft and "cô bé" in craft and "staged_yaml" not in craft
+    )
+    assert "cô bé" not in balanced_craft(dict(name="do_thi"))
+    assert "ưu tiên" in craft and "ngôi kể" in craft and "thoại" in craft
+
+
+def test_b2b_frozen_inputs(wei_ctx):
+    from tools.hybrid_benchmark.run import b2b_prompts, tail_suspect
+    from hashlib import sha256
+
+    tail = "Lời cũ. " * 300
+    assert tail_suspect(tail, tail + "Lời mới.")
+    assert not tail_suspect(tail, "Lời mới.")
+    wei_ctx.terms["雨"] = Term(translation="Mưa", category="character")
+    arms = b2b_prompts(
+        ctx=wei_ctx,
+        raw="雨魏檗",
+        style=dict(name="tien_hiep"),
+        tail=tail,
+        chapter=4,
+        continuation=False,
+    )
+    base, names, note, craft = [
+        arms[k]["messages"] for k in ("base", "names", "note", "craft")
+    ]
+    assert base[0] == names[0] == note[0] != craft[0]
+    assert base[1] != names[1] == craft[1]
+    assert sorted(base[1]["content"].splitlines()) == sorted(
+        names[1]["content"].splitlines()
+    )
+    assert "sư phụ" in str(note) and "sư phụ" not in str(names)
+    for key, row in arms.items():
+        assert row["variant"] == key and tail in row["messages"][1]["content"]
+        assert (
+            row["effective_style_digest"]
+            == sha256(row["messages"][0]["content"].encode()).hexdigest()
+        )

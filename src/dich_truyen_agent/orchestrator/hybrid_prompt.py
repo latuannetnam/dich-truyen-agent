@@ -30,17 +30,32 @@ def _cost(rows):
     return (11 * _estimate_content_tokens(_table(rows) + "\n\n" + _FINAL) + 9) // 10
 
 
-def _identity(note):
-    clause = re.split(r"[.;。；!?\n]", note.strip(), maxsplit=1)[0].strip()
-    if len(clause) > 80 or re.search(
-        r"(?i)\b(sau này|sẽ|sắp|có lẽ|có thể|dường như|không|chưa|chẳng)\b", clause
+def accepted_tail(text: str, *, chapter_boundary: bool) -> str:
+    return text[-(2500 if chapter_boundary else 1500) :]
+
+
+def note_clause(note: str | None) -> str | None:
+    """Conservative identity hints. Never slice an unfinished or qualified claim."""
+    if not note or re.search(
+        r"[?？…]|\.\.|(?i:\b(?:không|chưa|chẳng|chả|đâu phải|nào phải|chứ|nhưng|tuy nhiên)\b)",
+        note,
     ):
         return None
-    if re.search(
-        r"(?i)\b(sư phụ|đệ tử|sư huynh|sư muội|cha|mẹ|con trai|con gái|anh trai|em gái|biệt danh|tên thật|thân phận|chưởng môn)\b",
+    clause = re.split(r"[.;。；!?\n]", note.strip(), maxsplit=1)[0].strip()
+    if len(clause) > 80 or re.search(
+        r"(?i)\b(sau này|sẽ|sắp|có lẽ|có thể|dường như|và|hay|hoặc|của$|là$|với|đã|đang|được|mà|để|vì|nếu|cũng|chết|mất)\b",
         clause,
     ):
-        return clause
+        return None
+    # Accept only a complete relation or identity with a named complement.
+    if match := re.fullmatch(
+        r"(?i:(?:là )?(?:sư phụ|đệ tử|sư huynh|sư muội|cha|mẹ|con trai|con gái|anh trai|em gái|biệt danh|tên thật|thân phận|chưởng môn)(?: của| là)?)"
+        r"((?: [^\W\d_]+)+)",
+        clause,
+    ):
+        if all(word[0].isupper() for word in match[1].split()):
+            return clause
+    return None
 
 
 def select_glossary(
@@ -87,7 +102,7 @@ def select_glossary(
         if (
             term.category == "character"
             and term.note
-            and (note := _identity(term.note))
+            and (note := note_clause(term.note))
         ):
             notes.append(f"- {k}: {note}")
     optional = []
@@ -96,6 +111,26 @@ def select_glossary(
             break
         optional.append(line)
     return PromptGlossary(tuple(required), tuple(optional), _cost(required) > cap)
+
+
+_CRAFT_V1 = """Giữ đúng sắc thái cảm xúc, nhịp văn và ẩn dụ. Viết tự nhiên, đủ dấu, để từng nhân vật có giọng riêng. Không đoán nghĩa hay thêm chi tiết.
+Tách đại từ ngôi kể khỏi cách xưng hô trong lời thoại. Luôn ưu tiên khóa riêng từng nhân vật trong bảng. Chỉ khi thiếu khóa mới theo văn phong và ngữ cảnh trước.
+Giữ thứ tự các cặp 【…】, dịch đủ nội dung bên trong thành […]."""
+
+
+def balanced_craft(style: dict) -> str:
+    system = (
+        _RULES
+        + "\n"
+        + _CRAFT_V1
+        + "\n\n"
+        + _format_style_block(style, shared_craft=False)
+    )
+    if style.get("name") == "tien_hiep":
+        system += "\nKhi chưa có quy ước riêng, gọi trẻ em gái là “con bé”, “cô bé” hoặc “tiểu cô nương” tùy vai."
+    if style.get("examples"):
+        system += '\nVí dụ dấu thoại đúng: “Đi thôi!” Sai: "Đi thôi!"'
+    return system
 
 
 def render_balanced(
@@ -107,11 +142,7 @@ def render_balanced(
     raw: str,
     terms: PromptGlossary,
 ) -> list[dict[str, str]]:
-    system = _RULES + "\n\n" + _format_style_block(style, shared_craft=False)
-    if style.get("name") == "tien_hiep":
-        system += "\nKhi chưa có quy ước riêng, gọi trẻ em gái là “con bé”, “cô bé” hoặc “tiểu cô nương” tùy vai."
-    if style.get("examples"):
-        system += '\nVí dụ dấu thoại đúng: “Đi thôi!” Sai: "Đi thôi!"'
+    system = balanced_craft(style)
     header = (
         f"Chương {chapter} — PHẦN TIẾP NỐI. Không lặp tiêu đề."
         if continuation

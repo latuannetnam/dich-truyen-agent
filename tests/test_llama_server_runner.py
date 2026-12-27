@@ -1057,3 +1057,11 @@ def test_balanced_atomic(content):
         translated_lines=["a", "b"],
     )
     assert patches == [] and res.completion_tokens == 19
+
+
+def test_balanced_preserves_bracket_payload():
+    from dich_truyen_agent.text_norm import normalize_cjk_punctuation
+    from dich_truyen_agent.orchestrator.hybrid_prompt import balanced_craft
+
+    assert "【" in balanced_craft({})
+    assert normalize_cjk_punctuation("【Mưa 12】【Gió 3】") == "[Mưa 12][Gió 3]"

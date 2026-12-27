@@ -15,9 +15,18 @@ from time import monotonic
 from unittest.mock import patch
 from uuid import uuid4
 
+import yaml
+
 from dich_truyen_agent.orchestrator import hybrid
 from dich_truyen_agent.orchestrator.hybrid_budget import budget, prompt_tokens
-from dich_truyen_agent.orchestrator.hybrid_prompt import plan_prompt
+from dich_truyen_agent.orchestrator.hybrid_prompt import (
+    plan_prompt,
+    accepted_tail,
+    select_glossary,
+    render_balanced,
+    PromptGlossary,
+    _RULES,
+)
 from dich_truyen_agent.orchestrator.models import OrchestratorConfig
 from dich_truyen_agent.orchestrator.orchestrator import BookOrchestrator
 from dich_truyen_agent.qa import run_qa_check
@@ -220,6 +229,48 @@ def run_b2a_pair(
             )
         )
     return rows
+
+
+def b2b_prompts(*, ctx, raw, style, **region):
+    """Synthetic paired probes only. Compare names to base, note and craft to names."""
+    chunk = ctx.model_copy(
+        update={"terms": {k: v for k, v in ctx.terms.items() if k in raw}}
+    )
+    no_notes = chunk.model_copy(deep=True)
+    for term in no_notes.terms.values():
+        term.note = None
+    # Hold row formatting constant. Control uses all matched entries in glossary order.
+    control = []
+    for key, term in no_notes.terms.items():
+        single = no_notes.model_copy(update={"terms": {key: term}})
+        entry = select_glossary(raw, single, cap=10**9)
+        control.extend(entry.required + entry.optional)
+    base = PromptGlossary(tuple(control), (), False)
+    names = select_glossary(raw, no_notes)
+    note = select_glossary(raw, chunk)
+    rows = {}
+    for variant, terms in (
+        ("base", base),
+        ("names", names),
+        ("note", note),
+        ("craft", names),
+    ):
+        messages = render_balanced(raw=raw, style=style, terms=terms, **region)
+        if variant != "craft":
+            messages[0]["content"] = (
+                _RULES + "\n\n" + hybrid._format_style_block(style, shared_craft=False)
+            )
+        rows[variant] = dict(
+            variant=variant,
+            messages=messages,
+            effective_style_digest=sha256(messages[0]["content"].encode()).hexdigest(),
+        )
+    return rows
+
+
+def tail_suspect(tail: str, text: str) -> bool:
+    """Exact long echo requires isolated review, never alter the candidate."""
+    return len(tail.strip()) >= 100 and tail.strip() in text
 
 
 def _b1_prompt(state, part, raw, compact):
@@ -530,7 +581,15 @@ def _manifest(spec, branch, clone, snapshot, config, digest):
     revision = subprocess.check_output(
         ["git", "rev-parse", "HEAD"], cwd=Path(__file__).parent, text=True
     ).strip()
+    style = yaml.safe_load((clone / "style.yaml").read_text(encoding="utf8"))
+    if not isinstance(style, dict):
+        style = {"name": "general", "tone": ""}
+    effective = hybrid._format_style_block(style) if branch in {"L0", "B1"} else None
     return dict(
+        variant=branch,
+        effective_style_digest=sha256(effective.encode()).hexdigest()
+        if effective
+        else inputs["style"],
         comparison="operational_fresh_mining" if branch == "B1" else None,
         slice=asdict(spec),
         branch=branch,
@@ -686,10 +745,17 @@ def _receipt(clone, config, evidence, spec, branch, observer, outcome, elapsed):
         observer.replay()
         replay_time = monotonic() - replay_start
     rows = []
+    previous = ws._record(
+        clone,
+        records[spec.predecessor - 1]["translation"],
+        "translations",
+        catalog[spec.predecessor - 1]["translation_filename"],
+    ).read_text(encoding="utf8")
     for rec in records[spec.start - 1 :]:
         cid = rec["chapter_id"]
 
         artifacts = observer.artifacts[cid]
+        tail = accepted_tail(previous, chapter_boundary=True)
         promoted = rec["translation"]["status"] == "completed"
         if promoted:
             if stopped:
@@ -700,9 +766,8 @@ def _receipt(clone, config, evidence, spec, branch, observer, outcome, elapsed):
                 "translations",
                 catalog[cid - 1]["translation_filename"],
             )
-            artifacts["final"] = observer.save(
-                cid, "final", path.read_text(encoding="utf8")
-            )
+            previous = path.read_text(encoding="utf8")
+            artifacts["final"] = observer.save(cid, "final", previous)
             chapter_status = "completed"
         else:
             if completed:
@@ -733,6 +798,14 @@ def _receipt(clone, config, evidence, spec, branch, observer, outcome, elapsed):
                 raw_cjk=hybrid.count_cjk_chars(raw),
                 local_status=status,
                 local_score=None,
+                tail_echo_review=[
+                    key
+                    for key in ("local", "final")
+                    if key in artifacts
+                    and tail_suspect(
+                        tail, (clone / artifacts[key]).read_text(encoding="utf8")
+                    )
+                ],
                 local_replayed=cid in observer.replayed,
                 artifacts={
                     key: f"{clone.name}/{path}" for key, path in artifacts.items()

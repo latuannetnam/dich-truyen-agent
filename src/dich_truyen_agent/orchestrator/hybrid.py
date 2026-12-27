@@ -8,7 +8,7 @@ from uuid import uuid4
 
 from dich_truyen_agent.hybrid_warnings import QualityRecord
 from .hybrid_budget import is_cut
-from .hybrid_prompt import select_glossary, plan_prompt
+from .hybrid_prompt import accepted_tail, select_glossary, plan_prompt
 from .hybrid_chunks import (
     ChunkPlan,
     rebuild_source,
@@ -1661,7 +1661,7 @@ class HybridTranslationPipeline:
             if marker := part.boundary_after:
                 text += "\n\n" + state.raw[marker.start : marker.end].strip()
             state.texts.append(text)
-            state.tail = text[-LOCAL_CHUNK_PREV_TAIL_CHARS:]
+            state.tail = accepted_tail(text, chapter_boundary=False)
         self._part = None
         rebuild_source(state.raw, state.accepted)
         state.complete = True
@@ -1940,9 +1940,12 @@ class HybridTranslationPipeline:
                 prev_tail_chapter = ""
                 prev_path_str = work_data.get("prev_translation_path")
                 if prev_path_str and Path(prev_path_str).is_file():
-                    prev_tail_chapter = Path(prev_path_str).read_text(encoding="utf-8")[
-                        -CHAPTER_PREV_TAIL_CHARS:
-                    ]
+                    previous = Path(prev_path_str).read_text(encoding="utf-8")
+                    prev_tail_chapter = (
+                        accepted_tail(previous, chapter_boundary=True)
+                        if self.balanced
+                        else previous[-CHAPTER_PREV_TAIL_CHARS:]
+                    )
 
                 if not self.balanced:
                     chapter_ctx = build_chapter_glossary_context(

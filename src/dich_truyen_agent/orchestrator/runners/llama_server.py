@@ -270,6 +270,7 @@ def _load_shared_craft_rules() -> str:
 def _format_style_block(
     style_data: dict[str, Any], *, shared_craft: bool = True
 ) -> str:
+    """Render workspace fields only when balanced supplies its own craft rules."""
     sections: list[str] = []
     name = style_data.get("name", "general")
     desc = style_data.get("description", "")

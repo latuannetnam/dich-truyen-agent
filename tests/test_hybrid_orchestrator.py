@@ -3307,3 +3307,46 @@ def test_balanced_required_overflow_preserves_measured_object(
         assert "Tên bắt buộc " * 145 in sent[1]["content"]
     assert t["pipe"]._prompt_meta["required_glossary_overflow"]
     assert len(t["pipe"]._prompt_meta["effective_style_digest"]) == 64
+
+
+@pytest.mark.parametrize("size", [201, 116])
+def test_balanced_short_chapter_tail(tmp_path, size):
+    ws = _setup_workspace(tmp_path, {1: "风" * 900 + "。", 2: "雨" * (size - 1) + "。"})
+    cfg = OrchestratorConfig(
+        workspace_root=ws,
+        engine="hybrid",
+        hybrid_quality_profile="balanced",
+        hybrid_glossary_mode="off",
+        stop_after="translate",
+        seed_chapters=0,
+    )
+    sent = []
+
+    def translate(**kw):
+        sent.append(kw["messages"][1]["content"])
+        text = (
+            _BAL_HEADER + "Gió nhẹ thổi qua đồng. " * 130
+            if len(sent) == 1
+            else "# Chương 2: Mưa\n\n" + "Mưa rơi trên mái. " * (size // 5)
+        )
+        return LocalCompletionResult(
+            content=text.strip(),
+            wall_seconds=0.1,
+            finish_reason="stop",
+            requested_max_tokens=kw["max_tokens"],
+        )
+
+    local = _FakeLocalRunner(translate)
+    local.translate_balanced = translate
+    pipe, _, _ = _make_pipeline(ws, cfg, _FakeManager(), local)
+    result = pipe.run_translation_loop()
+    assert len(sent) == 2, result
+    previous = (ws / "translations/0001-ch1.txt").read_text(encoding="utf8")
+    assert len(previous) > 2500
+    assert (
+        "không dịch lại" in sent[1]
+        and f"<tail>\n{previous[-2500:]}\n</tail>" in sent[1]
+    )
+    assert "Gió nhẹ" not in (ws / "translations/0002-ch2.txt").read_text(
+        encoding="utf8"
+    )
