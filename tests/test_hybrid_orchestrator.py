@@ -3395,3 +3395,75 @@ def test_b2c_synthetic_regions():
                         [raw.index(marker)] if variant == row["variant"] else []
                     ),
                 )
+
+
+@pytest.mark.parametrize("mode", ["local", "agy", "off"])
+def test_balanced_mining_timing_and_limits(tmp_path, monkeypatch, mode):
+    from types import SimpleNamespace
+    from dich_truyen_agent.orchestrator import hybrid, hybrid_glossary as hg
+
+    for module in (hybrid, hg):
+        monkeypatch.setattr(
+            module, "extract_window_glossary_candidates", lambda *a, **k: []
+        )
+    ws = _setup_workspace(tmp_path, {1: "魏檗笑道。崔瀺看着他。" + "风" * 200 + "。"})
+    cfg = OrchestratorConfig(
+        workspace_root=ws,
+        engine="hybrid",
+        seed_chapters=0,
+        hybrid_quality_profile="balanced",
+        hybrid_glossary_mode=mode,
+        hybrid_glossary_batch_candidates=1,
+        stop_after="translate",
+    )
+    events = []
+
+    def mine(**kw):
+        events.append(
+            (
+                "local",
+                (ws / "translations" / "0001-ch1.txt").exists(),
+                len(kw["candidates"]),
+            )
+        )
+        term = GlossaryTerm(
+            translation="Fake", category="character", source="chapter_1_proposal"
+        )
+        return (
+            {k: term for k in ["陈平安", "魏檗", "崔瀺"]},
+            ["未知"],
+            LocalCompletionResult(content="{}", wall_seconds=0.1),
+        )
+
+    def translate(**kw):
+        events.append("translate")
+        return LocalCompletionResult(content=_BAL_GOOD, wall_seconds=0.1)
+
+    def send(prompt, **kw):
+        events.append("agy")
+        Path(prompt.split("output_yaml: ")[1].splitlines()[0]).write_text(
+            "accepted: {}\nrejected: []"
+        )
+        return _make_turn_result()
+
+    local = _FakeLocalRunner(translate, glossary_fn=mine)
+    local.translate_balanced = translate
+    agy = SimpleNamespace(
+        open_translation_session=lambda **kw: SimpleNamespace(
+            send_turn=send, close=lambda: None
+        )
+    )
+    pipe, _, _ = _make_pipeline(ws, cfg, _FakeManager(), local, agy_runner=agy)
+    assert pipe.run_translation_loop()["status"] == "completed"
+    assert (
+        events
+        == {
+            "agy": ["agy", "agy", "translate"],
+            "off": ["translate"],
+            "local": ["translate", ("local", True, 1)],
+        }[mode]
+    )
+    terms = _load_glossary(workspace_paths(ws.parent, ws.name)).terms
+    assert terms["陈平安"].translation == "Trần Bình An"
+    assert len({"魏檗", "崔瀺"} & terms.keys()) == int(mode == "local")
+    assert not hg.load_rejected_candidates(ws)

@@ -1040,6 +1040,7 @@ class LlamaServerRunner:
         candidates: list[dict[str, Any]],
         existing_glossary_text: str,
         max_tokens: int = 2048,
+        balanced: bool = False,
     ) -> tuple[dict[str, GlossaryTerm], list[str], LocalCompletionResult]:
         if not candidates:
             return {}, [], LocalCompletionResult(content="{}", wall_seconds=0.0)
@@ -1050,6 +1051,10 @@ class LlamaServerRunner:
             '{"accepted": {"<CJK>": {"translation": "<VN>", "category": "character|sect|location|item|cultivation|other", '
             '"narrator_pronoun": "<tùy chọn>", "dialogue_pronouns": "<tùy chọn>"}}, "rejected": ["<CJK>"]}'
         )
+        if balanced:
+            system_prompt += (
+                " Chỉ dùng khóa trong batch. Nếu không chắc, bỏ qua ở cả hai danh sách."
+            )
         user_payload = json.dumps(
             {
                 "chapter_id": chapter_id,
@@ -1066,8 +1071,21 @@ class LlamaServerRunner:
             max_tokens=max_tokens,
             temperature=0.1,
             top_p=0.9,
+            balanced=balanced,
+            strict_json=balanced,
         )
-        payload = _extract_json_object(res.content) or {}
+        if balanced:
+            from ..hybrid_budget import is_cut
+            from ..hybrid_glossary import unique_mapping, valid_mining_payload
+
+            try:
+                payload = json.loads(res.content, object_pairs_hook=unique_mapping)
+            except ValueError:
+                return {}, [], res
+            if is_cut(res) or not valid_mining_payload(payload):
+                return {}, [], res
+        else:
+            payload = _extract_json_object(res.content) or {}
         terms: dict[str, GlossaryTerm] = {}
         accepted = payload.get("accepted")
         if isinstance(accepted, dict):

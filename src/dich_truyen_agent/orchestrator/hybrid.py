@@ -51,6 +51,8 @@ from dich_truyen_agent.orchestrator.hybrid_glossary import (
     PreWindowGlossaryMiner,
     append_rejected_candidates,
     extract_window_glossary_candidates,
+    filter_batch,
+    rare_name_candidates,
     is_chapter_in_mined_window,
     load_rejected_candidates,
     record_mined_window,
@@ -1176,6 +1178,7 @@ class HybridTranslationPipeline:
                 ),
                 batch_size=self.config.hybrid_glossary_batch_candidates,
                 on_turn_result=_on_mining_turn,
+                balanced=self.balanced and self._benchmark_prompt is None,
             )
         stats = self._mining_session_owner.mine_window(
             chapter_ids=window_ids, raw_paths=window_paths
@@ -1201,10 +1204,8 @@ class HybridTranslationPipeline:
         record_mined_window(self.run_dir, window_ids[0], window_ids[-1], stats)
         gm = self.hs["glossary_windows_mined"]
         gm["windows"] += 1
-        gm["candidates_sent"] += stats["candidates_sent"]
-        gm["terms_accepted"] += stats["terms_accepted"]
-        gm["candidates_rejected"] += stats["candidates_rejected"]
-        gm["warnings"] += stats["warnings"]
+        for key, value in stats.items():
+            gm[key] = gm.get(key, 0) + value
         return None
 
     def _tag_invocation(self, inv: dict, res: Any):
@@ -2305,19 +2306,37 @@ class HybridTranslationPipeline:
                 existing_terms=set(glossary.terms.keys()),
                 rejected_terms=rejected,
             )
-            if not cands:
+            balanced = self.balanced and self._benchmark_prompt is None
+            extras = set()
+            cap = self.config.hybrid_glossary_batch_candidates
+            if balanced and len(cands) < cap:
+                extra = rare_name_candidates(
+                    [raw_text],
+                    excluded=set(glossary.terms) | rejected | {c.term for c in cands},
+                    limit=cap - len(cands),
+                )
+                extras = {c.term for c in extra}
+                cands.extend(extra)
+            batch = cands[:cap]
+            if not batch:
                 return
             terms, new_rej, res = self.llama_runner.extract_glossary_local(
                 chapter_id=chapter_id,
-                candidates=[
-                    c.to_dict()
-                    for c in cands[: self.config.hybrid_glossary_batch_candidates]
-                ],
+                candidates=[c.to_dict() for c in batch],
                 existing_glossary_text="",
+                **({"balanced": True} if balanced else {}),
             )
             self._record_local_invocation(
                 chapter_id=chapter_id, subphase="local_glossary", res=res
             )
+            if balanced:
+                gm = self.hs["glossary_windows_mined"]
+                gm["windows"] += 1
+                gm["candidates_sent"] += len(batch)
+                gm["extra_sent"] = gm.get("extra_sent", 0) + len(extras)
+                terms, new_rej = filter_batch(batch, extras, terms, new_rej, gm)
+                gm["terms_accepted"] += len(terms)
+                gm["candidates_rejected"] += len(new_rej)
             new_only = {k: v for k, v in terms.items() if k not in glossary.terms}
             if new_only:
                 merged, _ = prepare_glossary_merge(

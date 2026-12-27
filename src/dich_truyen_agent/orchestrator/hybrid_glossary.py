@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from functools import cache
 import json
 import logging
 from pathlib import Path
@@ -144,6 +145,145 @@ def _collect_snippets(
     return snippets
 
 
+# Minimal local surname list from the design §6.3 fixtures.
+_SURNAME = re.compile("欧阳|司马|魏|崔")
+_CUES = (
+    (
+        "笑",
+        "说",
+        "道",
+        "问",
+        "答",
+        "喊",
+        "叫",
+        "看",
+        "望",
+        "走",
+        "转身",
+        "摇头",
+        "点头",
+        "叹",
+        "起身",
+        "开口",
+        "低声",
+        "冷哼",
+        "皱眉",
+        "拱手",
+        "抬手",
+    ),
+    (
+        "先生",
+        "公子",
+        "姑娘",
+        "大人",
+        "前辈",
+        "师兄",
+        "师姐",
+        "长老",
+        "真人",
+        "夫人",
+        "老爷",
+    ),
+)
+
+
+@cache
+def _name_tokenizer():
+    return pseg.POSTokenizer(jieba.Tokenizer())
+
+
+def _split_names(text: str) -> set[int]:
+    """Offsets of surname + unknown/rare single character, without dictionary edits."""
+    offsets = set()
+    pos = 0
+    prev = None
+    for pair in _name_tokenizer().cut(text):
+        if (
+            prev
+            and prev.flag.startswith("nr")
+            and _SURNAME.fullmatch(prev.word)
+            and pair.flag in {"x", "zg"}
+            and len(pair.word) == 1
+        ):
+            offsets.add(pos - len(prev.word))
+        pos += len(pair.word)
+        prev = pair
+    return offsets
+
+
+def rare_name_candidates(
+    texts: list[str], *, excluded: set[str], limit: int = 20
+) -> list[GlossaryCandidate]:
+    evidence: dict[str, set[int]] = {}
+    first = {}
+    frequency = Counter()
+    blocked = tuple(key for key in excluded if _SURNAME.match(key))
+    for index, text in enumerate(texts):
+        matches = [
+            m
+            for m in _SURNAME.finditer(text)
+            if not text.startswith(blocked, m.start())
+        ]
+        if not matches:
+            continue
+        split = _split_names(text)
+        for match in matches:
+            fallback = None
+            for size in (1, 2):
+                end = match.end() + size
+                given = text[match.end() : end]
+                if (
+                    len(given) != size
+                    or not _COMPOUND_PREFIX_RE.fullmatch(given)
+                    or any(text.startswith(cues, end - 1) for cues in _CUES)
+                ):
+                    break
+                signals = {
+                    i for i, cues in enumerate(_CUES) if text.startswith(cues, end)
+                }
+                strong = bool(signals)
+                if size == 1 and match.start() in split:
+                    signals.add(2)
+                if signals:
+                    fallback = (text[match.start() : end], signals)
+                if strong:
+                    break
+            if fallback:
+                term, signals = fallback
+                first.setdefault(term, (index, match.start()))
+                evidence.setdefault(term, set()).update(signals)
+    for term in evidence:
+        frequency[term] = sum(t.count(term) for t in texts)
+    ranked = sorted(
+        evidence, key=lambda k: (-len(evidence[k]), -frequency[k], first[k], k)
+    )
+    return [
+        GlossaryCandidate(k, frequency[k], snippets=_collect_snippets(texts, k))
+        for k in ranked[: max(0, min(20, limit))]
+    ]
+
+
+def filter_extra_decisions(
+    sent: set[str], accepted: set[str], rejected: set[str], single_snippet: set[str]
+) -> tuple[set[str], set[str]]:
+    return (sent & accepted) - rejected, (sent & rejected) - accepted - single_snippet
+
+
+def filter_batch(
+    batch: list[GlossaryCandidate],
+    extras: set[str],
+    accepted: dict[str, GlossaryTerm],
+    rejected: list[str],
+    stats: dict[str, int],
+) -> tuple[dict[str, GlossaryTerm], list[str]]:
+    sent = {c.term for c in batch}
+    weak = {c.term for c in batch if c.term in extras and len(c.snippets) < 2}
+    keep, stop = filter_extra_decisions(sent, set(accepted), set(rejected), weak)
+    stats["extra_accepted"] = stats.get("extra_accepted", 0) + len(keep & extras)
+    stats["extra_rejected"] = stats.get("extra_rejected", 0) + len(stop & extras)
+    return {k: v for k, v in accepted.items() if k in keep}, sorted(stop)
+
+
 def extract_window_glossary_candidates(
     texts: list[str],
     *,
@@ -232,16 +372,62 @@ def record_mined_window(
     atomic_write_text(path, json.dumps(windows, ensure_ascii=False, indent=2))
 
 
+def unique_mapping(pairs):
+    data = {}
+    for key, value in pairs:
+        if not isinstance(key, str) or not key.strip() or key.strip() in data:
+            raise ValueError("invalid or duplicate mining key")
+        data[key.strip()] = value
+    return data
+
+
+class _MiningLoader(yaml.SafeLoader):
+    def construct_mapping(self, node, deep=False):
+        return unique_mapping(self.construct_pairs(node, deep=deep))
+
+
+def valid_mining_payload(data: Any) -> bool:
+    if not isinstance(data, dict):
+        return False
+    accepted = data.get("accepted", {})
+    rejected = data.get("rejected", [])
+    return (
+        isinstance(accepted, dict)
+        and isinstance(rejected, list)
+        and all(isinstance(x, str) and x.strip() for x in rejected)
+        and all(
+            isinstance(key, str)
+            and key.strip()
+            and isinstance(value, dict)
+            and isinstance(value.get("translation"), str)
+            and value["translation"].strip()
+            and all(
+                value.get(field) is None or isinstance(value[field], str)
+                for field in (
+                    "category",
+                    "note",
+                    "narrator_pronoun",
+                    "dialogue_pronouns",
+                )
+            )
+            for key, value in accepted.items()
+        )
+    )
+
+
 def _parse_mining_yaml(
-    yaml_path: Path, chapter_id: int
+    yaml_path: Path, chapter_id: int, *, balanced: bool = False
 ) -> tuple[dict[str, GlossaryTerm], list[str], bool]:
     if not yaml_path.is_file():
         return {}, [], True
     try:
-        loaded = yaml.safe_load(yaml_path.read_text(encoding="utf-8"))
+        loaded = yaml.load(
+            yaml_path.read_text(encoding="utf-8"),
+            Loader=_MiningLoader if balanced else yaml.SafeLoader,
+        )
     except Exception:
         return {}, [], True
-    if not isinstance(loaded, dict):
+    if not isinstance(loaded, dict) or (balanced and not valid_mining_payload(loaded)):
         return {}, [], True
     accepted_raw = loaded.get("accepted") or {}
     terms: dict[str, GlossaryTerm] = {}
@@ -293,6 +479,7 @@ class PreWindowGlossaryMiner:
         model: str | None,
         session_factory: Callable[[], Any],
         batch_size: int = 150,
+        balanced: bool = False,
         rotate_context_tokens: int = 120_000,
         on_turn_result: Callable[[Any], None] | None = None,
     ) -> None:
@@ -300,6 +487,7 @@ class PreWindowGlossaryMiner:
         self.run_dir = Path(run_dir)
         self.model = model
         self._session_factory = session_factory
+        self.balanced = balanced
         self.batch_size = max(1, batch_size)
         self.rotate_context_tokens = rotate_context_tokens
         self._on_turn_result = on_turn_result
@@ -352,6 +540,20 @@ class PreWindowGlossaryMiner:
             existing_terms=set(glossary.terms.keys()),
             rejected_terms=rejected_set,
         )
+        base_count = len(candidates)
+        extras = set()
+        if self.balanced:
+            extra = rare_name_candidates(
+                texts,
+                excluded=set(glossary.terms)
+                | rejected_set
+                | {c.term for c in candidates},
+            )
+            extras = {c.term for c in extra}
+            candidates.extend(extra)
+            stats.update(
+                extra_batches=0, extra_sent=0, extra_accepted=0, extra_rejected=0
+            )
         if not candidates:
             return stats
 
@@ -362,6 +564,9 @@ class PreWindowGlossaryMiner:
         for idx in range(0, len(candidates), self.batch_size):
             batch = candidates[idx : idx + self.batch_size]
             stats["candidates_sent"] += len(batch)
+            if self.balanced:
+                stats["extra_batches"] += int(idx >= base_count)
+                stats["extra_sent"] += sum(c.term in extras for c in batch)
             out_yaml = (
                 self.run_dir
                 / "staging"
@@ -380,6 +585,8 @@ class PreWindowGlossaryMiner:
                 f"output_yaml: {out_yaml.resolve()}\n\n"
                 f"Candidates:\n```json\n{payload_json}\n```\n"
             )
+            if self.balanced:
+                prompt += "Chỉ trả về khóa trong batch này. Nếu không chắc, bỏ qua ở cả hai danh sách."
             session = self._ensure_session()
             res = session.send_turn(prompt, timeout_seconds=timeout_seconds)
             if self._on_turn_result is not None:
@@ -389,7 +596,8 @@ class PreWindowGlossaryMiner:
             if isinstance(ctx, int) and not isinstance(ctx, bool):
                 self._last_context_tokens = ctx
             if (
-                getattr(res, "timed_out", False)
+                (self.balanced and res_data.get("status") == "ERROR")
+                or getattr(res, "timed_out", False)
                 or getattr(res, "cancelled", False)
                 or getattr(res, "exit_code", 0) not in (None, 0)
             ):
@@ -408,11 +616,17 @@ class PreWindowGlossaryMiner:
                     self.last_quota_error = err_detail
                     break
                 continue
-            accepted, rejected, had_err = _parse_mining_yaml(out_yaml, start_ch)
+            accepted, rejected, had_err = _parse_mining_yaml(
+                out_yaml, start_ch, balanced=self.balanced
+            )
             out_yaml.unlink(missing_ok=True)
             if had_err:
                 stats["warnings"] += 1
                 continue
+            if self.balanced:
+                accepted, rejected = filter_batch(
+                    batch, extras, accepted, rejected, stats
+                )
             # Strictly keep only terms absent from existing canonical glossary
             for term, gterm in accepted.items():
                 if term not in glossary.terms:

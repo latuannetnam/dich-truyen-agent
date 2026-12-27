@@ -233,6 +233,52 @@ def run_b2a_pair(
     return rows
 
 
+def b2d_pair(
+    *,
+    book: str,
+    chapter: int,
+    texts: list[str],
+    known: set[str],
+    rejected: set[str],
+    proposals: dict[str, str],
+    gold: dict[str, str],
+    batch_size: int,
+):
+    """Replay fixed synthetic decisions against both candidate sets, returning counts only."""
+    from dich_truyen_agent.orchestrator.hybrid_glossary import (
+        extract_window_glossary_candidates,
+        rare_name_candidates,
+    )
+
+    if batch_size < 1:
+        raise ValueError("positive batch size required")
+    base = {
+        c.term
+        for c in extract_window_glossary_candidates(
+            texts, existing_terms=known, rejected_terms=rejected
+        )
+    }
+    extra = {
+        c.term for c in rare_name_candidates(texts, excluded=base | known | rejected)
+    }
+    rows = []
+    for label, sent in (("control", base), ("B2d", base | extra)):
+        accepted = sent & proposals.keys()
+        correct = sum(k in gold and gold[k] == proposals[k] for k in accepted)
+        rows.append(
+            dict(
+                book_slug=book,
+                chapter_id=chapter,
+                variant=label,
+                candidates_sent=len(sent),
+                batches=(len(sent) + batch_size - 1) // batch_size,
+                correct=correct,
+                false_accepts=len(accepted) - correct,
+            )
+        )
+    return rows
+
+
 def b2b_prompts(*, ctx, raw, style, **region):
     """Synthetic paired probes only. Compare names to base, note and craft to names."""
     chunk = ctx.model_copy(
@@ -864,6 +910,10 @@ def _receipt(clone, config, evidence, spec, branch, observer, outcome, elapsed):
                     "candidates_sent",
                     "terms_accepted",
                     "candidates_rejected",
+                    "extra_batches",
+                    "extra_sent",
+                    "extra_accepted",
+                    "extra_rejected",
                     "warnings",
                 )
                 if type(mining.get(k)) is int

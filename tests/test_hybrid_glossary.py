@@ -499,3 +499,140 @@ def test_miner_breaks_immediately_on_reactive_quota_exhaustion(
     assert stats["terms_accepted"] == 1
     gl = yaml.safe_load((ws / "glossary.yaml").read_text(encoding="utf-8"))
     assert "玄铁剑" in gl["terms"]
+
+
+def test_rare_names_and_decisions():
+    from dich_truyen_agent.orchestrator.hybrid_glossary import (
+        rare_name_candidates,
+        filter_extra_decisions,
+    )
+
+    texts = ["魏檗笑道。崔瀺看着他。欧阳明月先生。司马光说。"]
+    terms = {c.term for c in rare_name_candidates(texts, excluded=set())}
+    assert terms == {"魏檗", "崔瀺", "欧阳明月", "司马光"}
+    assert {
+        c.term for c in rare_name_candidates(texts, excluded={"魏檗", "司马光"})
+    } == terms - {"魏檗", "司马光"}
+    assert (
+        len(
+            rare_name_candidates(
+                ["".join("魏" + chr(i) + "说。" for i in range(0x6500, 0x6530))],
+                excluded=set(),
+            )
+        )
+        == 20
+    )
+    assert filter_extra_decisions(
+        terms, {"魏檗", "未知"}, {"魏檗", "司马光", "崔瀺", "其他"}, {"崔瀺"}
+    ) == (set(), {"司马光"})
+
+
+def test_balanced_batch_isolation(tmp_path, monkeypatch):
+    from dich_truyen_agent.orchestrator import hybrid_glossary as hg
+    import json
+
+    monkeypatch.setattr(hg, "extract_window_glossary_candidates", lambda *a, **k: [])
+    ws = tmp_path / "test"
+    ws.mkdir()
+    atomic_write_yaml(ws / "glossary.yaml", BookGlossary())
+    raw = ws / "sample.txt"
+    raw.write_text("魏檗笑道。崔瀺看着他。", encoding="utf8")
+    sent = []
+
+    class Session:
+        def send_turn(self, prompt, **kw):
+            batch = json.loads(prompt.split("```json\n")[1].split("\n```")[0])
+            assert len(batch) == 1
+            sent.append(batch[0]["term"])
+            path = Path(prompt.split("output_yaml: ")[1].splitlines()[0])
+            path.write_text(
+                "accepted: {魏檗: {translation: Test}, 未知: {translation: Test}}\nrejected: [崔瀺, 未知]",
+                encoding="utf8",
+            )
+            return _make_turn_result()
+
+    miner = PreWindowGlossaryMiner(
+        workspace_root=ws,
+        run_dir=ws / "run",
+        model=None,
+        session_factory=Session,
+        batch_size=1,
+        balanced=True,
+    )
+    stats = miner.mine_window(chapter_ids=[1], raw_paths=[raw])
+    assert set(sent) == {"魏檗", "崔瀺"}
+    assert stats["extra_batches"] == 2 and stats["extra_accepted"] == 1
+    assert not load_rejected_candidates(ws)
+    assert set(_load_glossary(workspace_paths(ws.parent, ws.name)).terms) == {"魏檗"}
+
+
+def test_b2d_synthetic_pair_and_workspace_exclusion(monkeypatch):
+    from tools.hybrid_benchmark.run import b2d_pair
+    from dich_truyen_agent.orchestrator import hybrid_glossary as hg
+
+    monkeypatch.setattr(hg, "extract_window_glossary_candidates", lambda *a, **k: [])
+
+    def run(book, known):
+        return b2d_pair(
+            book=book,
+            chapter=1,
+            texts=["魏檗笑道。崔瀺看着他。"],
+            known=known,
+            rejected=set(),
+            proposals={"魏檗": "A", "崔瀺": "B"},
+            gold={"魏檗": "A"},
+            batch_size=1,
+        )
+
+    control, probe = run("first", {"魏檗"})
+    assert control["batches"] == 0 and probe["correct"] == 0
+    control, probe = run("second", set())
+    assert (
+        probe["batches"] == 2 and probe["correct"] == 1 and probe["false_accepts"] == 1
+    )
+    assert "魏檗" not in str(probe)
+
+
+def test_split_person_pos_requires_surname(monkeypatch):
+    from types import SimpleNamespace
+    from dich_truyen_agent.orchestrator import hybrid_glossary as hg
+
+    def cut(text):
+        return [
+            SimpleNamespace(word=w, flag=f)
+            for w, f in zip(text, ["nr", "x", "w", "n", "zg"], strict=True)
+        ]
+
+    monkeypatch.setattr(hg, "_name_tokenizer", lambda: SimpleNamespace(cut=cut))
+    assert [
+        c.term for c in hg.rare_name_candidates(["魏檗。崔瀺"], excluded=set())
+    ] == ["魏檗"]
+
+
+def test_balanced_malformed_decisions(tmp_path):
+    from types import SimpleNamespace
+    from dich_truyen_agent.orchestrator.runners.llama_server import (
+        LlamaServerRunner,
+        LocalCompletionResult,
+    )
+
+    path = tmp_path / "reply.yaml"
+    path.write_text("accepted: {}\nrejected: []\nrejected: [魏檗]", encoding="utf8")
+    assert _parse_mining_yaml(path, 1, balanced=True) == ({}, [], True)
+    for content, reason in [
+        ('{"rejected":["魏檗"]}', "length"),
+        ('{"accepted":[],"rejected":["魏檗"]}', "stop"),
+        ('{"rejected":[],"rejected":["魏檗"]}', "stop"),
+        ('prefix {"rejected":["魏檗"]}', "stop"),
+    ]:
+        result = LocalCompletionResult(
+            content=content, finish_reason=reason, wall_seconds=0.1
+        )
+        fake = SimpleNamespace(_chat_complete=lambda *a, res=result, **k: res)
+        assert LlamaServerRunner.extract_glossary_local(
+            fake,
+            chapter_id=1,
+            candidates=[{"term": "魏檗"}],
+            existing_glossary_text="",
+            balanced=True,
+        ) == ({}, [], result)
