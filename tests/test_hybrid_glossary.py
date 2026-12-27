@@ -636,3 +636,68 @@ def test_balanced_malformed_decisions(tmp_path):
             existing_glossary_text="",
             balanced=True,
         ) == ({}, [], result)
+
+
+def test_exact_exclusions_with_partial_batch_and_separate_stop_lists(
+    tmp_path, monkeypatch
+):
+    import json
+    from dich_truyen_agent.orchestrator import hybrid_glossary as hg
+
+    monkeypatch.setattr(
+        hg,
+        "extract_window_glossary_candidates",
+        lambda *a, **kw: [hg.GlossaryCandidate("魏檗笑", 2)],
+    )
+    for name, stop in (("one", {"魏檗"}), ("two", set())):
+        ws = tmp_path / name
+        ws.mkdir()
+        atomic_write_yaml(
+            ws / "glossary.yaml",
+            BookGlossary(
+                terms={
+                    "欧阳明": GlossaryTerm(
+                        translation="Locked", source="manual", is_canonical=True
+                    )
+                }
+            ),
+        )
+        append_rejected_candidates(ws, sorted(stop))
+        raw = ws / "sample.txt"
+        raw.write_text("欧阳明月说。魏檗笑道。魏檗笑道。欧阳明说。", encoding="utf8")
+        batches = []
+
+        class Session:
+            def send_turn(self, prompt, **kw):
+                batch = json.loads(prompt.split("```json\n")[1].split("\n```")[0])
+                batches.append([row["term"] for row in batch])
+                path = Path(prompt.split("output_yaml: ")[1].splitlines()[0])
+                path.write_text(
+                    "accepted: {欧阳明: {translation: Changed}}\nrejected: []",
+                    encoding="utf8",
+                )
+                return _make_turn_result()
+
+        miner = PreWindowGlossaryMiner(
+            workspace_root=ws,
+            run_dir=ws / "run",
+            model=None,
+            session_factory=Session,
+            batch_size=2,
+            balanced=True,
+        )
+        stats = miner.mine_window(chapter_ids=[1], raw_paths=[raw])
+        assert batches[0][0] == "魏檗笑" and len(batches[0]) == 2
+        assert {k for batch in batches for k in batch} == {
+            "魏檗笑",
+            "魏檗",
+            "欧阳明月",
+        } - stop
+        assert stats["extra_batches"] == len(batches) - 1 == int(not stop)
+        assert load_rejected_candidates(ws) == stop
+        assert (
+            _load_glossary(workspace_paths(ws.parent, ws.name))
+            .terms["欧阳明"]
+            .translation
+            == "Locked"
+        )

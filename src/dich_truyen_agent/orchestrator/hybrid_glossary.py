@@ -217,13 +217,8 @@ def rare_name_candidates(
     evidence: dict[str, set[int]] = {}
     first = {}
     frequency = Counter()
-    blocked = tuple(key for key in excluded if _SURNAME.match(key))
     for index, text in enumerate(texts):
-        matches = [
-            m
-            for m in _SURNAME.finditer(text)
-            if not text.startswith(blocked, m.start())
-        ]
+        matches = list(_SURNAME.finditer(text))
         if not matches:
             continue
         split = _split_names(text)
@@ -250,6 +245,8 @@ def rare_name_candidates(
                     break
             if fallback:
                 term, signals = fallback
+                if term in excluded:
+                    continue
                 first.setdefault(term, (index, match.start()))
                 evidence.setdefault(term, set()).update(signals)
     for term in evidence:
