@@ -424,6 +424,13 @@ def test_freeze_provenance(tmp_path, monkeypatch):
     key = "b" * 64
     runtime_file = tmp_path / "server.bin"
     runtime_file.write_bytes(b"fixture")
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(
+        run,
+        "configured_runtime",
+        lambda: SimpleNamespace(**dict.fromkeys(ev.RUNTIME, str(runtime_file))),
+    )
     source = dict(raw={}, files={}, snapshots={}, predecessors={})
     snapshots = tmp_path / "checkpoints" / "glossary-snapshots"
     snapshots.mkdir(parents=True)
@@ -896,3 +903,64 @@ def test_evaluate_all_cli_with_sealed_openings(
     rows[-2]["errors"] = 0
     next(root.glob("open-*.json")).unlink()
     assert execute("evaluate") == 2
+
+
+def test_runtime_trace_never_selects_a_file_to_hash(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from tools.hybrid_benchmark import evidence as ev
+
+    good = tmp_path / "runtime"
+    good.write_bytes(b"fake")
+    other = tmp_path / "same-bytes"
+    other.write_bytes(good.read_bytes())
+    allowed = dict.fromkeys(ev.RUNTIME, str(good))
+    monkeypatch.setattr(run, "configured_runtime", lambda: SimpleNamespace(**allowed))
+    monkeypatch.setattr(ev, "sha256_file", lambda path: pytest.fail("unexpected hash"))
+    for invalid in (
+        "relative",
+        "//remote/share/model",
+        str(other),
+        str(tmp_path / ".." / "file"),
+        str(tmp_path),
+        None,
+    ):
+        trace = {"run_policy": dict(allowed, llama_lora=invalid)}
+        with pytest.raises(ValueError):
+            ev._trace_files(trace, {})
+
+
+def test_configured_runtime_rejects_nonlocal_and_redirected_files(
+    tmp_path, monkeypatch
+):
+    import stat
+    from types import SimpleNamespace
+    from pathlib import Path
+
+    good = tmp_path / "model"
+    good.write_bytes(b"fixture")
+    assert run.local_runtime_file(good) == good
+    for invalid in (
+        "relative",
+        "//server/share/model",
+        tmp_path,
+        tmp_path / ".." / "model",
+    ):
+        with pytest.raises(ValueError):
+            run.local_runtime_file(invalid)
+    original = Path.lstat
+    for mode, attributes in (
+        (stat.S_IFLNK, 0),
+        (stat.S_IFDIR, stat.FILE_ATTRIBUTE_REPARSE_POINT),
+    ):
+
+        def redirected(path):
+            if path == tmp_path:
+                return SimpleNamespace(st_mode=mode, st_file_attributes=attributes)
+            if path == good:
+                pytest.fail("followed redirected ancestor")
+            return original(path)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(Path, "lstat", redirected)
+            with pytest.raises(ValueError, match="redirected"):
+                run.local_runtime_file(good)

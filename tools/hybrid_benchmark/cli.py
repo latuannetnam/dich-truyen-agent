@@ -19,7 +19,7 @@ from tools.hybrid_benchmark.evidence import (
     evaluate_all,
     prepare_reviews,
 )  # noqa: E402
-from tools.hybrid_benchmark.run import _load, _save, run_slice  # noqa: E402
+from tools.hybrid_benchmark.run import _load, _save, run_slice, runtime_environment  # noqa: E402
 from tools.hybrid_benchmark.score import GROUPS, blind  # noqa: E402
 
 
@@ -131,6 +131,8 @@ def main(argv: list[str] | None = None) -> int:
     for action in ("prepare", "run", "freeze", "evaluate", "bundles", "register"):
         sub = actions.add_parser(action)
         sub.add_argument("--root", type=Path, default=argparse.SUPPRESS)
+        if action in {"freeze", "evaluate", "bundles"}:
+            sub.add_argument("--env-file", type=Path)
         if action == "prepare":
             sub.add_argument("--books", type=Path, required=True)
         elif action == "run":
@@ -148,7 +150,8 @@ def main(argv: list[str] | None = None) -> int:
                 )
     args = parser.parse_args(argv)
     try:
-        return _execute(args)
+        with runtime_environment(getattr(args, "env_file", None)):
+            return _execute(args)
     except (
         OSError,
         ValueError,

@@ -380,17 +380,21 @@ def legacy_runtime(manifest):
     }
 
 
-def _trace_files(trace, candidate):
+def _trace_files(trace, candidate, *, measure=True):
+    # Neither the proposal nor the run trace is an authority to open paths.
+    config = run.configured_runtime()
     for key in RUNTIME:
-        value = trace["run_policy"][key]
-        if value is not None and (
-            not isinstance(value, str)
-            or not value
-            or Path(value).as_posix().startswith("//")
-        ):
-            raise ValueError("invalid local runtime path")
+        _same(trace["run_policy"][key], getattr(config, key))
+    if measure:
+        _measure_files(config, candidate)
+
+
+def _measure_files(config, candidate):
+    for key in RUNTIME:
+        value = getattr(config, key)
         _same(
-            sha256_file(Path(value)) if value else None, candidate["file_hashes"][key]
+            sha256_file(run.local_runtime_file(value)) if value is not None else None,
+            candidate["file_hashes"][key],
         )
 
 
@@ -510,6 +514,8 @@ def validate_receipt(root, name, pending, data, candidate, *, archive_only=False
     ):
         raise ValueError("invalid trace")
     _runtime(manifest, branch, candidate, trace, archived)
+    if branch == "selected" or (branch == "L0" and not archived):
+        _trace_files(trace, candidate, measure=False)
     if archive_only:
         _trace_files(trace, candidate)
         if "endpoint_digest" in manifest:
@@ -532,7 +538,6 @@ def validate_receipt(root, name, pending, data, candidate, *, archive_only=False
         if not re.fullmatch("[a-f0-9]{64}", parity):
             raise ValueError("invalid legacy parity")
         _same(manifest["parity_digest"], parity)
-        _trace_files(trace, candidate)
     records = ws._prefix(clone, spec.end, spec.end + 1)
     _inputs(
         root,
@@ -859,28 +864,7 @@ def _verify_materials(root, slices, sources, data, candidate):
             _evidence(sources[book], [s for s in slices if s.book == book]),
             data["evidence"][book],
         )
-    seen = set()
-    for name in _load(root / "proposal.json")["receipts"]:
-        directory = (root / name).parent
-        manifest = _load(directory / "manifest.json")
-        if manifest["branch"] != "selected":
-            continue
-        trace = _load(
-            directory
-            / manifest["slice"]["key"]
-            / "reports"
-            / "runs"
-            / manifest["run_id"]
-            / "run_summary.json"
-        )
-        for key in RUNTIME:
-            value = trace["run_policy"][key]
-            if (key, value) not in seen:
-                _same(
-                    sha256_file(Path(value)) if value else None,
-                    candidate["file_hashes"][key],
-                )
-                seen.add((key, value))
+    _measure_files(run.configured_runtime(), candidate)
 
 
 def check_freeze(root: Path) -> str:

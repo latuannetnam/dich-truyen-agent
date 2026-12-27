@@ -708,6 +708,7 @@ def test_native_selected_paused_receipts(
             f"DICH_TRUYEN_LLAMA_{k}={env}\n" for k in ("BIN", "MODEL", "MTP_MODEL")
         )
     )
+    monkeypatch.setattr(run, "configured_runtime", lambda: run._config(root, "L0", env))
     runtime = run._runtime_fields(run._config(root, "selected", env), "selected")
     monkeypatch.setattr(ev, "_revision", lambda: runtime["revision"])
     candidate = ev.candidate_for(runtime)

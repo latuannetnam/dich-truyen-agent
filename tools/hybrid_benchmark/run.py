@@ -3,6 +3,9 @@
 from collections import Counter, defaultdict
 from collections.abc import Callable
 from contextlib import contextmanager
+from contextvars import ContextVar
+import os
+import stat
 from copy import copy
 from dataclasses import asdict
 from hashlib import sha256
@@ -662,6 +665,49 @@ def _guard(spec, branch, source, output, frozen_digest, manifest):
     return digest
 
 
+_runtime_env = ContextVar("benchmark_runtime_env", default=None)
+
+
+@contextmanager
+def runtime_environment(env_file):
+    token = _runtime_env.set(env_file)
+    try:
+        yield
+    finally:
+        _runtime_env.reset(token)
+
+
+def configured_runtime():
+    return _config(ws.PROJECT_ROOT, "L0", _runtime_env.get())
+
+
+def local_runtime_file(value):
+    """Check configured paths from the volume root down, before following any links."""
+    path = Path(value)
+    if not path.is_absolute() or ".." in path.parts or path.as_posix().startswith("//"):
+        raise ValueError("expected absolute local runtime file")
+    if os.name == "nt":
+        import ctypes
+
+        if (
+            not re.fullmatch("[A-Za-z]:", path.drive)
+            or any(":" in part for part in path.parts[1:])
+            or ctypes.windll.kernel32.GetDriveTypeW(path.anchor) not in (2, 3, 6)
+        ):
+            raise ValueError("expected local volume")
+    for part in (*reversed(path.parents), path):
+        info = part.lstat()
+        if (
+            stat.S_ISLNK(info.st_mode)
+            or getattr(info, "st_file_attributes", 0)
+            & stat.FILE_ATTRIBUTE_REPARSE_POINT
+        ):
+            raise ValueError("redirected runtime file")
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError("expected regular runtime file")
+    return path
+
+
 def _runtime_fields(config, branch):
     settings = config.model_dump(
         mode="json", exclude={"workspace_root", "run_id", "llama_url"}
@@ -670,7 +716,7 @@ def _runtime_fields(config, branch):
     for key in ("llama_bin", "llama_model", "llama_mtp_model", "llama_lora"):
         value = settings.pop(key)
         files[key] = (
-            sha256_file(Path(value))
+            sha256_file(local_runtime_file(value))
             if value and branch in {"L0", "B1", "selected"}
             else None
         )
@@ -799,17 +845,18 @@ def run_slice(
     from tools.hybrid_benchmark import evidence as ev, lifecycle
 
     if branch in {"selected", "L0"} or spec.group != "kl_dev":
-        return lifecycle.execute(
-            output,
-            spec,
-            branch,
-            workspace,
-            default_slices() if manifest is None else manifest,
-            digest,
-            frozen_digest,
-            env_file,
-            native,
-        )
+        with runtime_environment(env_file):
+            return lifecycle.execute(
+                output,
+                spec,
+                branch,
+                workspace,
+                default_slices() if manifest is None else manifest,
+                digest,
+                frozen_digest,
+                env_file,
+                native,
+            )
     if branch == "B1" and ev._revision() != ev.B1:
         raise ValueError("B1 requires the archived cd38da9 checkout")
     snapshot = _snapshot(workspace, output, spec, native)
