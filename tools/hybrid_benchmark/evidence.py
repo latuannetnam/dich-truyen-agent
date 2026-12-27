@@ -56,6 +56,10 @@ def _revision():
         "tools/hybrid_benchmark",
         "tools/clone_book_benchmark.py",
         "uv.lock",
+        "pyproject.toml",
+        ".harness/source",
+        ".agents/agents",
+        "tools/phase3_sft/holdout.py",
     ):
         raise ValueError("uncommitted benchmark code")
     return git("rev-parse", "HEAD")
@@ -89,6 +93,7 @@ def candidate_for(manifest: dict) -> dict:
     settings = manifest["settings"]
     return dict(
         revision=manifest["revision"],
+        endpoint_digest=manifest["endpoint_digest"],
         settings=settings,
         thresholds={
             key: settings[key]
@@ -106,6 +111,28 @@ def candidate_for(manifest: dict) -> dict:
 
 
 def _runtime(manifest, branch, candidate, trace, archived):
+    _variant(manifest, branch, candidate, archived)
+    settings = manifest["settings"]
+    policy = trace["run_policy"]
+    _same(_digest(policy["llama_url"]), candidate["endpoint_digest"])
+    required = RunPolicy.model_fields.keys()
+    if archived:
+        if policy.keys() == required:
+            # A migrated run must explicitly preserve the original legacy defaults.
+            defaults = RunPolicy(
+                hybrid_quality_profile="legacy", hybrid_quality_revision="legacy-v2112"
+            ).model_dump()
+            for field in QUALITY:
+                _same(policy[field], defaults[field])
+        else:
+            required = required - set(QUALITY)
+    if policy.keys() != required:
+        raise ValueError("unexpected trace policy schema")
+    for key in required & settings.keys():
+        _same(policy[key], settings[key])
+
+
+def _variant(manifest, branch, candidate, archived=False):
     settings = manifest["settings"]
     expected = candidate["settings"].copy()
     if branch == "A":
@@ -127,6 +154,7 @@ def _runtime(manifest, branch, candidate, trace, archived):
         if manifest["template"] not in _archived_templates(manifest["revision"]):
             raise ValueError("wrong archived template")
     else:
+        _same(manifest["endpoint_digest"], candidate["endpoint_digest"])
         _same(
             manifest["template"],
             sha256_file(Path(inspect.getfile(run.hybrid.LlamaServerRunner))),
@@ -134,22 +162,6 @@ def _runtime(manifest, branch, candidate, trace, archived):
     if branch == "selected":
         _same(manifest["prompt_digest"], candidate["prompt_digest"])
         _same(candidate_for(manifest), candidate)
-    policy = trace["run_policy"]
-    required = RunPolicy.model_fields.keys()
-    if archived:
-        if policy.keys() == required:
-            # A migrated run must explicitly preserve the original legacy defaults.
-            defaults = RunPolicy(
-                hybrid_quality_profile="legacy", hybrid_quality_revision="legacy-v2112"
-            ).model_dump()
-            for field in QUALITY:
-                _same(policy[field], defaults[field])
-        else:
-            required = required - set(QUALITY)
-    if policy.keys() != required:
-        raise ValueError("unexpected trace policy schema")
-    for key in required & settings.keys():
-        _same(policy[key], settings[key])
 
 
 def _costs(summary, trace, spec, branch, lengths):
@@ -180,7 +192,11 @@ def _costs(summary, trace, spec, branch, lengths):
         ):
             if cid is None:
                 raise ValueError("missing translation key")
-            if call["status"] == "completed":
+            if call["status"] == "completed" or (
+                branch == "A"
+                and phase == "chapter_translation"
+                and call["status"] == "promoted"
+            ):
                 translated.add(cid)
                 if backend == "llama_server":
                     local.add(cid)
@@ -215,6 +231,16 @@ def _costs(summary, trace, spec, branch, lengths):
     start = datetime.fromisoformat(trace.get("started_at") or "")
     end = datetime.fromisoformat(trace.get("finished_at") or "")
     elapsed = (end - start).total_seconds()
+    last = start
+    if summary.get("pauses") and spec.group == "kl_dev" and branch != "selected":
+        raise ValueError("unsealed pauses")
+    for interval in summary.get("pauses", []):
+        pause = datetime.fromisoformat(interval["end"])
+        restart = datetime.fromisoformat(interval["restart"])
+        if not last <= pause <= restart <= end:
+            raise ValueError("invalid pause interval")
+        elapsed -= (restart - pause).total_seconds()
+        last = restart
     wall = summary["wall_seconds"]
     if (
         not _number(wait)
@@ -340,8 +366,10 @@ def _inputs(root, clone, spec, source, inputs, records, source_dir):
 
 
 def verified_legacy_parity(root, manifest, candidate):
-    """Task 17b must bind fresh legacy reruns to a verified parity fixture."""
-    raise ValueError("legacy parity evidence unavailable")
+    """Archive 3044d0d needs controlled prompt, decision, route and runtime proof."""
+    raise ValueError(
+        "legacy parity missing: no authenticated 3044d0d fixture and runtime"
+    )
 
 
 def validate_receipt(root, name, pending, data, candidate):
@@ -354,6 +382,8 @@ def validate_receipt(root, name, pending, data, candidate):
     manifest = _load(directory / "manifest.json")
     branch = summary["branch"]
     spec = pending.pop((summary["slice_key"], branch))
+    if spec.group != "kl_dev" and branch not in {"A", "L0", "selected"}:
+        raise ValueError("invalid independent variant")
     clone = ws._straight(directory / spec.key)
     run_id = summary["run_id"]
     archived = (
@@ -396,6 +426,12 @@ def validate_receipt(root, name, pending, data, candidate):
     ):
         raise ValueError("invalid trace")
     _runtime(manifest, branch, candidate, trace, archived)
+    if spec.group != "kl_dev" or branch == "selected":
+        from tools.hybrid_benchmark.lifecycle import validate_terminal
+
+        validate_terminal(
+            root, spec, branch, manifest, summary, data, candidate, directory, trace
+        )
     parity = None
     if branch == "L0" and not archived:
         parity = verified_legacy_parity(root, manifest, candidate)
@@ -445,7 +481,14 @@ def validate_receipt(root, name, pending, data, candidate):
                 run_id=run_id,
                 artifacts=hashes,
                 errors=qa[cid].get("error", 0),
-                label="prose",
+                label=next(
+                    (
+                        r["label"]
+                        for r in data["labels"]
+                        if r["book_slug"] == spec.book and r["chapter_id"] == cid
+                    ),
+                    "prose",
+                ),
             )
         )
     tokens, seconds = _costs(summary, trace, spec, branch, lengths)
@@ -577,7 +620,12 @@ def freeze_candidate(root: Path, candidate: dict) -> str:
         _same(_load(target), candidate)
     if any(root.glob("open-*.json")) or (root / "invalidated.json").exists():
         raise ValueError("prior opening")
+    from tools.hybrid_benchmark.lifecycle import require_unused
+
+    slices, sources, data = read_manifest(root)
+    require_unused(slices)
     _, freeze = development(root, candidate)
+    _verify_materials(root, slices, sources, data, candidate)
     if not retry:
         _publish(target, candidate)
     _same(_load(target), candidate)
@@ -585,11 +633,61 @@ def freeze_candidate(root: Path, candidate: dict) -> str:
     return freeze["config_digest"]
 
 
+def _verify_materials(root, slices, sources, data, candidate):
+    from tools.hybrid_benchmark.prepare import _evidence
+
+    for book in {s.book for s in slices}:
+        _same(
+            _evidence(sources[book], [s for s in slices if s.book == book]),
+            data["evidence"][book],
+        )
+    seen = set()
+    for name in _load(root / "proposal.json")["receipts"]:
+        directory = (root / name).parent
+        manifest = _load(directory / "manifest.json")
+        if manifest["branch"] != "selected":
+            continue
+        trace = _load(
+            directory
+            / manifest["slice"]["key"]
+            / "reports"
+            / "runs"
+            / manifest["run_id"]
+            / "run_summary.json"
+        )
+        for key in RUNTIME:
+            value = trace["run_policy"][key]
+            if (key, value) not in seen:
+                _same(
+                    sha256_file(Path(value)) if value else None,
+                    candidate["file_hashes"][key],
+                )
+                seen.add((key, value))
+
+
 def check_freeze(root: Path) -> str:
     root = ws._straight(root)
     ws.check_target(ws.PROJECT_ROOT / "books", root, root / "check-freeze")
     if (root / "invalidated.json").exists():
         raise ValueError("invalidated benchmark")
-    _, expected = development(root, _load(root / "candidate.json"))
-    _same(_load(root / "freeze.json"), expected)
+    from tools.hybrid_benchmark import lifecycle
+
+    try:
+        _, expected = development(root, _load(root / "candidate.json"))
+        _same(_load(root / "freeze.json"), expected)
+        slices, sources, data = read_manifest(root)
+        verify_sources(slices, sources, data)
+        _verify_materials(root, slices, sources, data, _load(root / "candidate.json"))
+        lifecycle.check_history(root, slices, data)
+    except (
+        ValueError,
+        OSError,
+        TypeError,
+        KeyError,
+        IndexError,
+        AttributeError,
+        yaml.YAMLError,
+    ):
+        lifecycle.invalidate(root)
+        raise
     return expected["config_digest"]

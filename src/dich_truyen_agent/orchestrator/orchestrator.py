@@ -154,12 +154,14 @@ class BookOrchestrator:
         quota_guard: UltraQuotaGuard | None = None,
         sleep_fn: Callable[[float], None] = time.sleep,
         cancel_event: threading.Event | None = None,
+        hybrid_observer: Callable[..., None] | None = None,
     ) -> None:
         self.runner = runner or AgyRunner()
         self.ops = ops or WorkspaceOps()
         self.quota_guard = quota_guard
         self.sleep_fn = sleep_fn
         self.cancel_event = cancel_event
+        self.hybrid_observer = hybrid_observer
 
     def _manifest_path(self, workspace_root: Path) -> Path:
         return workspace_root / "reports" / "runs" / "manifest.json"
@@ -568,6 +570,7 @@ class BookOrchestrator:
             journal=journal,
             tracer=tracer,
             quota_guard=self.quota_guard,
+            hybrid_observer=self.hybrid_observer,
         )
 
         try:
@@ -1017,6 +1020,7 @@ class BookOrchestrator:
                 journal=journal,
                 tracer=tracer,
                 quota_guard=self.quota_guard,
+                hybrid_observer=self.hybrid_observer,
             )
 
             thread_config = {"configurable": {"thread_id": run_id}}

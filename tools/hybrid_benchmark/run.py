@@ -364,6 +364,7 @@ class StageCollector:
         self.root = root
         self.book = book
         self.artifacts = defaultdict(dict)
+        self.previous_reviews = {}
         self.tails = {}
         self.whole_agy = set()
         self.pending = {}
@@ -375,6 +376,8 @@ class StageCollector:
 
     def tail_review(self, cid):
         # Only a local artifact provides evidence of a covered generation path.
+        if cid in self.previous_reviews:
+            return self.previous_reviews[cid]
         result = dict(local=None, final=None)
         tail = self.tails.get(cid)
         artifacts = self.artifacts[cid]
@@ -454,6 +457,8 @@ class StageCollector:
                 )
             )
         elif event == "call":
+            if getattr(pipe, "balanced", False):
+                return  # Native balanced telemetry is already complete.
             inv = data["inv"]
             if inv.get("backend") == "llama_server" and inv.get("usage"):
                 raw = getattr(data.get("res"), "raw_usage", {}) or {}
@@ -567,6 +572,8 @@ def observe(observer, *, b1=False):
 
 def _config(clone, branch, env_file):
     cls = OrchestratorConfig
+    if env_file is None:
+        env_file = ws.PROJECT_ROOT / ".env"
     global_model, translation = cls.resolve_models(env_file=env_file)
     fallback, explicit = cls.resolve_fallback_model(env_file=env_file)
     floor, weekly, wait = cls.resolve_quota_settings(env_file=env_file)
@@ -577,7 +584,14 @@ def _config(clone, branch, env_file):
         else "legacy",
         env_file=env_file,
     )
+    if branch != "A":
+        from dich_truyen_agent.orchestrator.runners.llama_server import (
+            validate_loopback_url,
+        )
+
+        validate_loopback_url(settings["llama_url"])
     return cls(
+        seed_chapters=cls.resolve_seed_chapters(env_file=env_file),
         workspace_root=clone,
         start_at="translate",
         stop_after="translate",
@@ -631,7 +645,9 @@ def _snapshot(source, output, spec, native):
 
 
 def _guard(spec, branch, source, output, frozen_digest, manifest):
-    if branch not in {"L0", "A", "B1"} or (branch == "B1" and spec.group != "kl_dev"):
+    if branch not in {"L0", "A", "B1", "selected"} or (
+        branch == "B1" and spec.group != "kl_dev"
+    ):
         raise ValueError("benchmark variant is not implemented")
     digest = manifest_digest(manifest)
     if (
@@ -641,23 +657,12 @@ def _guard(spec, branch, source, output, frozen_digest, manifest):
     ):
         raise ValueError("slice outside approved development manifest")
     ws.check_target(source, output, output / f"event-{uuid4()}.json")
-    if spec.group != "kl_dev" or frozen_digest is not None:
-        raise ValueError("independent run lifecycle not yet supported")
+    if (spec.group == "kl_dev") != (frozen_digest is None):
+        raise ValueError("incorrect freeze scope")
     return digest
 
 
-def _manifest(spec, branch, clone, snapshot, config, digest):
-    rows = ws._prefix(clone, spec.end, spec.start)
-    inputs = {
-        "snapshot": sha256_file(snapshot),
-        "style": sha256_file(clone / "style.yaml"),
-        "glossary": sha256_file(clone / "glossary.yaml"),
-        "stop_list": sha256_file(clone / ws.STOP_LIST)
-        if (clone / ws.STOP_LIST).is_file()
-        else None,
-        "predecessor": rows[spec.predecessor - 1]["translation"]["sha256"],
-        "raw": [row["raw"]["sha256"] for row in rows[spec.start - 1 :]],
-    }
+def _runtime_fields(config, branch):
     settings = config.model_dump(
         mode="json", exclude={"workspace_root", "run_id", "llama_url"}
     )
@@ -676,6 +681,34 @@ def _manifest(spec, branch, clone, snapshot, config, digest):
     revision = subprocess.check_output(
         ["git", "rev-parse", "HEAD"], cwd=Path(__file__).parent, text=True
     ).strip()
+    return dict(
+        endpoint_digest=_digest(config.llama_url),
+        settings=settings,
+        file_hashes=files,
+        revision=revision,
+        template=sha256_file(Path(inspect.getfile(hybrid.LlamaServerRunner))),
+        sampling=None
+        if branch == "A"
+        else dict(temperature=0.2, top_p=0.95, top_k=64, min_p=0.05),
+        prompt_digest=sha256_file(Path(hybrid_prompt.__file__))
+        if branch == "selected"
+        else None,
+    )
+
+
+def _manifest(spec, branch, clone, snapshot, config, digest, runtime=None):
+    rows = ws._prefix(clone, spec.end, spec.start)
+    inputs = {
+        "snapshot": sha256_file(snapshot),
+        "style": sha256_file(clone / "style.yaml"),
+        "glossary": sha256_file(clone / "glossary.yaml"),
+        "stop_list": sha256_file(clone / ws.STOP_LIST)
+        if (clone / ws.STOP_LIST).is_file()
+        else None,
+        "predecessor": rows[spec.predecessor - 1]["translation"]["sha256"],
+        "raw": [row["raw"]["sha256"] for row in rows[spec.start - 1 :]],
+    }
+    runtime = runtime or _runtime_fields(config, branch)
     style = yaml.safe_load((clone / "style.yaml").read_text(encoding="utf8"))
     if not isinstance(style, dict):
         style = {"name": "general", "tone": ""}
@@ -686,9 +719,7 @@ def _manifest(spec, branch, clone, snapshot, config, digest):
     )
     return dict(
         variant=branch,
-        prompt_digest=sha256_file(Path(hybrid_prompt.__file__))
-        if branch == "selected"
-        else None,
+        **runtime,
         effective_style_digest=sha256(effective.encode()).hexdigest()
         if effective
         else inputs["style"],
@@ -697,17 +728,10 @@ def _manifest(spec, branch, clone, snapshot, config, digest):
         branch=branch,
         run_id=config.run_id,
         manifest_digest=digest,
-        revision=revision,
         inputs=inputs,
         input_digest=_digest(inputs),
-        settings=settings,
-        file_hashes=files,
-        template=sha256_file(Path(inspect.getfile(hybrid.LlamaServerRunner))),
         seed=None,
         reconstructed_seed=snapshot.name == "seed-0003.yaml",
-        sampling=dict(temperature=0.2, top_p=0.95, top_k=64, min_p=0.05)
-        if branch in {"L0", "B1", "selected"}
-        else None,
     )
 
 
@@ -772,6 +796,22 @@ def run_slice(
         default_slices() if manifest is None else manifest,
     )
     native = run_native or (lambda target: _start(_config(target, "A", env_file)))
+    from tools.hybrid_benchmark import evidence as ev, lifecycle
+
+    if branch == "selected" or spec.group != "kl_dev":
+        return lifecycle.execute(
+            output,
+            spec,
+            branch,
+            workspace,
+            default_slices() if manifest is None else manifest,
+            digest,
+            frozen_digest,
+            env_file,
+            native,
+        )
+    if branch == "B1" and ev._revision() != ev.B1:
+        raise ValueError("B1 requires the archived cd38da9 checkout")
     snapshot = _snapshot(workspace, output, spec, native)
     clone = ws.prepare_slice(workspace, output, spec, snapshot)
     config = _config(clone, branch, env_file)
@@ -814,7 +854,19 @@ def wait_seconds(trace):
     return wait
 
 
-def _receipt(clone, config, evidence, spec, branch, observer, outcome, elapsed):
+def _receipt(
+    clone,
+    config,
+    evidence,
+    spec,
+    branch,
+    observer,
+    outcome,
+    elapsed,
+    *,
+    name="summary.json",
+    metadata=None,
+):
     directory = clone / "reports" / "runs" / config.run_id
     path = ws._straight(directory / "run_summary.json")
     completed = outcome.status == "completed"
@@ -866,9 +918,14 @@ def _receipt(clone, config, evidence, spec, branch, observer, outcome, elapsed):
                 "translations",
                 catalog[cid - 1]["translation_filename"],
             )
-            artifacts["final"] = observer.save(
-                cid, "final", path.read_text(encoding="utf8")
-            )
+            if "final" not in artifacts:
+                artifacts["final"] = observer.save(
+                    cid, "final", path.read_text(encoding="utf8")
+                )
+            elif ws._straight(clone / artifacts["final"]).read_text(
+                encoding="utf8"
+            ) != path.read_text(encoding="utf8"):
+                raise ValueError("prior promotion changed")
             chapter_status = "completed"
         else:
             if completed:
@@ -907,8 +964,9 @@ def _receipt(clone, config, evidence, spec, branch, observer, outcome, elapsed):
             )
         )
     return _save(
-        clone.parent / "summary.json",
+        clone.parent / name,
         dict(
+            **(metadata or {}),
             run_id=config.run_id,
             manifest_digest=evidence["manifest_digest"],
             status=outcome.status,

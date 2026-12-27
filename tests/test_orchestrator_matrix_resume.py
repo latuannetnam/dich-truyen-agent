@@ -509,3 +509,38 @@ def test_r15_export_completion_verifies_artifacts(tmp_path: Path) -> None:
         assert "export" in fixture.called_phases
     finally:
         graph_module.export_book = orig_export
+
+
+def test_passive_hybrid_observer_survives_native_pause(tmp_path, monkeypatch):
+    from dich_truyen_agent.orchestrator.hybrid import HybridTranslationPipeline
+
+    wf = build_crawl_approved_workspace(tmp_path / "observer")
+    observed = []
+
+    def simulate(self):
+        assert self.balanced
+        self.observer("probe", self.config.run_id)
+        if len(observed) == 1:
+            return dict(
+                status="paused",
+                current_phase="translate",
+                error_code="quota_weekly_floor",
+            )
+        return dict(status="completed", phase="translate")
+
+    monkeypatch.setattr(HybridTranslationPipeline, "run_translation_loop", simulate)
+    orch = BookOrchestrator(
+        runner=ResumeTestOrchestrator(wf).runner,
+        hybrid_observer=lambda event, rid: observed.append((event, rid)),
+    )
+    first = orch.start(
+        wf.root,
+        start_at="translate",
+        stop_after="translate",
+        engine="hybrid",
+        hybrid_quality_profile="balanced",
+    )
+    assert first.status == "paused", first
+    result = orch.resume(wf.root)
+    assert result.run_id == first.run_id and result.status == "completed"
+    assert observed == [("probe", first.run_id)] * 2

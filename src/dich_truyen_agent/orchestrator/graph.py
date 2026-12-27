@@ -5,6 +5,7 @@ import os
 import re
 import time
 from pathlib import Path
+from collections.abc import Callable
 from typing import Any
 
 import yaml
@@ -791,6 +792,7 @@ def build_orchestrator_graph(
     journal: AttemptJournal | None = None,
     config: OrchestratorConfig | None = None,
     quota_guard: UltraQuotaGuard | None = None,
+    hybrid_observer: Callable[..., None] | None = None,
 ) -> Any:
     """Construct and compile the LangGraph novel orchestration graph."""
     active_quota_guard = quota_guard
@@ -1469,6 +1471,7 @@ def build_orchestrator_graph(
                 journal=active_j,
                 agy_runner=runner,
                 quota_guard=active_quota_guard,
+                observer=hybrid_observer,
             )
             return hybrid_pipe.run_translation_loop()
 
@@ -2796,6 +2799,7 @@ class GraphRunner:
         journal: AttemptJournal | None = None,
         tracer: ActivityTracer | None = None,
         quota_guard: UltraQuotaGuard | None = None,
+        hybrid_observer: Callable[..., None] | None = None,
     ) -> None:
         self.ops = ops
         self.runner = runner
@@ -2843,6 +2847,7 @@ class GraphRunner:
             journal=self.journal,
             config=self.config,
             quota_guard=self.quota_guard,
+            hybrid_observer=hybrid_observer,
         )
 
     def run(self, resume_decision: Any = None) -> RunOutcome:

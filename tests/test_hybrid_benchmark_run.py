@@ -236,6 +236,9 @@ def test_run_slice_uses_real_clone_and_private_final(
     from tools.clone_book_benchmark import clone_book_for_benchmark
 
     monkeypatch.setattr(run.ws, "PROJECT_ROOT", tmp_path)
+    from tools.hybrid_benchmark import evidence as ev
+
+    monkeypatch.setattr(ev, "_revision", lambda: ev.B1)
     output = tmp_path / ".tmp-bench" / "runs"
     template = make_slice_source(tmp_path)
     source = tmp_path / "kiem-lai"
@@ -553,3 +556,239 @@ def test_balanced_pipeline_preserves_native_call_metadata(tmp_path, monkeypatch)
         ]
         == 1
     )
+
+
+def test_sample_history_is_shared_across_artifact_roots(tmp_path, monkeypatch):
+    from tools.hybrid_benchmark import lifecycle as lc
+
+    monkeypatch.setattr(run.ws, "PROJECT_ROOT", tmp_path)
+    root = tmp_path / ".tmp-bench" / "one"
+    root.mkdir(parents=True)
+    data = {"labels": [], "manifest_digest": "d"}
+    lc.require_unused(default_slices())
+    for name in ("one", "two"):
+        dest = root.parent / name
+        dest.mkdir(exist_ok=True)
+        run._save(dest / "freeze.json", {"config_digest": "a"})
+    claim = lc.claim_sample(root, default_slices(), data)
+    assert lc.claim_sample(root, default_slices(), data) == claim
+    with pytest.raises(ValueError):
+        lc.claim_sample(root.parent / "two", default_slices(), data)
+    with pytest.raises(ValueError):
+        lc.claim_sample(root, default_slices(), dict(data, labels=["changed"]))
+    with pytest.raises(ValueError, match="new sample"):
+        lc.require_unused(default_slices())
+
+
+def test_selected_call_observer_passive(tmp_path):
+    from types import SimpleNamespace
+
+    observer = run.StageCollector(tmp_path, "sample")
+    inv = {
+        "backend": "llama_server",
+        "usage": dict(cache_read_tokens=0, input_tokens=0, output_tokens=0),
+        "phase": "chapter_translation",
+    }
+    before = json.dumps(inv)
+    observer("call", SimpleNamespace(balanced=True), inv=inv)
+    assert json.dumps(inv) == before
+
+
+@pytest.mark.parametrize("group", ["kl_dev", "kl_eval"])
+def test_native_selected_paused_receipts(tmp_path, monkeypatch, group):
+    from datetime import datetime, UTC
+    from types import SimpleNamespace
+    from uuid import uuid4
+    import yaml
+    from test_clone_book_benchmark import make_slice_source
+    from tools.clone_book_benchmark import clone_book_for_benchmark
+    from tools.hybrid_benchmark import evidence as ev, lifecycle as lc, prepare
+
+    monkeypatch.setattr(run.ws, "PROJECT_ROOT", tmp_path)
+    root = tmp_path / ".tmp-bench" / "test"
+    root.mkdir(parents=True)
+    template = make_slice_source(tmp_path)
+    source = tmp_path / "kiem-lai"
+    clone_book_for_benchmark(
+        template, source, "kiem-lai", start_chapter=5, end_chapter=5
+    )
+    (source / "style.yaml").write_text("name: synthetic\n")
+    snapshots = source / prepare.SNAPS
+    snapshots.mkdir()
+    (snapshots / "chapter-0001.yaml").write_bytes(
+        (template / "glossary.yaml").read_bytes()
+    )
+    slices = list(default_slices())
+    i = 1 if group == "kl_dev" else 3
+    spec = slices[i] = replace(slices[i], start=3, end=4, snapshot="chapter-0001.yaml")
+    slices = tuple(slices)
+    monkeypatch.setattr(run, "default_slices", lambda: slices)
+    monkeypatch.setattr(run, "manifest_digest", lambda slices: "mock")
+    data = dict(
+        labels=[],
+        evidence={spec.book: prepare._evidence(source, [spec])},
+        sources={spec.book: str(source)},
+        manifest_digest="mock",
+    )
+    monkeypatch.setattr(
+        ev, "read_manifest", lambda root: (slices, {spec.book: source}, data)
+    )
+    monkeypatch.setattr(
+        ev,
+        "verify_sources",
+        lambda *a: prepare.verify_sources([spec], {spec.book: source}, data),
+    )
+    env = tmp_path / "synthetic.env"
+    env.write_text(
+        "DICH_TRUYEN_SEED_CHAPTERS=2\n"
+        + "".join(
+            f"DICH_TRUYEN_LLAMA_{k}={env}\n" for k in ("BIN", "MODEL", "MTP_MODEL")
+        )
+    )
+    runtime = run._runtime_fields(run._config(root, "selected", env), "selected")
+    monkeypatch.setattr(ev, "_revision", lambda: runtime["revision"])
+    candidate = ev.candidate_for(runtime)
+    frozen = None
+    if group != "kl_dev":
+        frozen = run._digest(candidate)
+        freeze = dict(config_digest=frozen, manifest_digest="mock")
+        run._save(root / "freeze.json", freeze)
+        run._save(root / "candidate.json", candidate)
+        monkeypatch.setattr(ev, "development", lambda *a: (None, freeze))
+        monkeypatch.setattr(ev, "_verify_materials", lambda *a: None)
+    seen = []
+
+    def invoke():
+        return run.run_slice(
+            spec, "selected", source, root, env_file=env, frozen_digest=frozen
+        )
+
+    class Native:
+        def __init__(self, hybrid_observer):
+            self.observer = hybrid_observer
+
+        def start(self, config):
+            assert config.seed_chapters == 2
+            assert config.hybrid_quality_revision == "balanced-v1"
+            seen.append(config)
+            directory = config.workspace_root / "reports" / "runs" / config.run_id
+            directory.mkdir(parents=True)
+            run._save(
+                directory.parent / "manifest.json", dict(current_run_id=config.run_id)
+            )
+            (directory / "checkpoint.sqlite").touch()
+            trace = dict(
+                invocations=[],
+                quota_wait_events=[],
+                run_id=config.run_id,
+                run_policy=lc._policy(config),
+                start_at="translate",
+                stop_after="translate",
+                started_at=datetime.now(UTC).isoformat(),
+            )
+            self.promote(config, trace, 3)
+            self.observer("chapter", self, chapter=4)
+            if group == "kl_eval":
+                self.finish(directory, trace, "running")
+                raise InterruptedError
+            return self.finish(directory, trace, "paused")
+
+        def resume(self, clone):
+            config = seen[0]
+            assert config.workspace_root == clone and len(seen) == 1
+            seen.append(config)
+            directory = clone / "reports" / "runs" / config.run_id
+            trace = run._load(directory / "run_summary.json")
+            trace["finished_at"] = datetime.now(UTC).isoformat()
+            self.promote(config, trace, 4)
+            return self.finish(directory, trace, "completed")
+
+        balanced = True
+
+        def promote(self, config, trace, cid):
+            self.config = config
+            self._attempt_id = str(uuid4())
+            self.observer("chapter", self, chapter=cid)
+            self.observer(
+                "balanced_chapter", self, chapter=cid, text="product", source_clean=True
+            )
+            clone = config.workspace_root
+            state = run.ws._read(clone / "state.yaml")
+            rel = (
+                "translations/"
+                + run.ws._read(clone / "chapters.yaml")["chapters"][cid - 1][
+                    "translation_filename"
+                ]
+            )
+            (clone / rel).write_text("product")
+            state["chapters"][cid - 1]["translation"].update(
+                status="completed",
+                canonical_path=rel,
+                sha256=run.sha256_file(clone / rel),
+            )
+            (clone / "state.yaml").write_text(yaml.safe_dump(state))
+            trace["invocations"].append(
+                dict(
+                    id=str(uuid4()),
+                    chapter_id=cid,
+                    attempt_id=self._attempt_id,
+                    phase="chapter_translation",
+                    backend="llama_server",
+                    status="completed",
+                    usage=dict(input_tokens=5, output_tokens=3, cache_read_tokens=2),
+                )
+            )
+
+        def finish(self, directory, trace, status):
+            trace["status"] = status
+            (directory / "run_summary.json").write_text(json.dumps(trace))
+            return SimpleNamespace(run_id=trace["run_id"], status=status)
+
+    monkeypatch.setattr(run, "BookOrchestrator", Native)
+    monkeypatch.setattr(run, "observe", lambda *a, **k: pytest.fail("monkeypatch path"))
+    if frozen:
+        with pytest.raises(ValueError, match="legacy parity"):
+            run.run_slice(spec, "L0", source, root, env_file=env, frozen_digest=frozen)
+        assert not list(root.glob("open-*"))
+        assert not list(root.glob(f"{spec.key}-*"))
+    first = invoke()
+    assert first.name == "pause-0.json"
+    if frozen:
+        assert run._load(first)["error_code"] == "interrupted"
+    checkpoint = (
+        seen[0].workspace_root
+        / "reports"
+        / "runs"
+        / seen[0].run_id
+        / "checkpoint.sqlite"
+    )
+    checkpoint.write_text("tampered")
+    with pytest.raises(ValueError):
+        invoke()
+    assert len(seen) == 1
+    checkpoint.write_bytes(b"")
+    result = invoke()
+    summary = run._load(result)
+    assert first.parent == result.parent and len(summary["calls"]) == 2
+    assert summary["totals"]["local_total"] == 16
+    assert summary["rows"][-1]["artifacts"]["local"].endswith("attempt-2-local.txt")
+    assert invoke() == result and len(seen) == 2
+
+    def verify():
+        return ev.validate_receipt(
+            root,
+            result.relative_to(root).as_posix(),
+            {(spec.key, "selected"): spec},
+            data,
+            candidate,
+        )
+
+    assert len(verify()[0]) == 2
+    result.write_text(json.dumps(dict(summary, opening_digest="wrong")))
+    with pytest.raises(ValueError):
+        verify()
+    if frozen:
+        env.write_text(env.read_text() + "#changed")
+        with pytest.raises(ValueError):
+            invoke()
+        assert (root / "invalidated.json").exists()

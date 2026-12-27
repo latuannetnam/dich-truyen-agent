@@ -48,15 +48,18 @@ def _execute(args):
             _save(root / f"evaluation-{uuid4().hex}.json", result)
             print(f"group=kl_dev coverage={result['coverage']} passed=1")
         return 0
-    slices, sources, data = read_manifest(root)
     branches = args.branches.split(",")
     if (
-        args.group != "kl_dev"
+        (args.group != "kl_dev" and "B1" in branches)
         or args.screen is not None
-        or not set(branches) <= {"L0", "A", "B1"}
+        or not set(branches) <= {"L0", "A", "B1", "selected"}
         or len(set(branches)) != len(branches)
     ):
         raise ValueError("unsupported branch, screen or group")
+    from tools.hybrid_benchmark.evidence import check_freeze
+
+    frozen = check_freeze(root) if args.group != "kl_dev" else None
+    slices, sources, data = read_manifest(root)
     specs = [s for s in slices if s.group == args.group]
     verify_sources(specs, sources, data)
     exit_code = 0
@@ -68,6 +71,7 @@ def _execute(args):
                 sources[spec.book],
                 root,
                 manifest=slices,
+                frozen_digest=frozen,
                 env_file=args.env_file,
             )
             result = _load(receipt)

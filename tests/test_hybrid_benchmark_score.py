@@ -205,9 +205,10 @@ def test_cli_dev_only(tmp_path, monkeypatch, rows):
         )
         == 0
     )
-    for branch in ("B2", "selected"):
+    assert cli.main(["run", "--group", "kl_dev", "--branches", "selected"]) == 0
+    for branch in ("B2", "B2a"):
         assert cli.main(["run", "--group", "kl_dev", "--branches", branch]) != 0
-    assert len(calls) == 9
+    assert len(calls) == 12
     for status, code, expected_exit, count in [
         ("blocked", None, 2, 1),
         ("blocked", "glossary_alias_collision", 3, 3),
@@ -412,6 +413,10 @@ def test_freeze_provenance(tmp_path, monkeypatch):
     root = tmp_path / ".tmp-bench" / "private"
     root.mkdir(parents=True)
     monkeypatch.setattr(ws, "PROJECT_ROOT", tmp_path)
+    from tools.hybrid_benchmark import lifecycle
+
+    monkeypatch.setattr(lifecycle, "validate_terminal", lambda *a: None)
+    monkeypatch.setattr(ev, "_verify_materials", lambda *a: None)
     revision = "a" * 40
     monkeypatch.setattr(ev, "_revision", lambda: revision)
     monkeypatch.setattr(ev, "verify_sources", lambda *args: None)
@@ -497,6 +502,7 @@ def test_freeze_provenance(tmp_path, monkeypatch):
                 if branch == "B1"
                 else revision,
                 settings=settings,
+                endpoint_digest=run._digest(cfg.llama_url),
                 inputs=inputs,
                 comparison="operational_fresh_mining" if branch == "B1" else None,
                 template=next(
@@ -558,7 +564,9 @@ def test_freeze_provenance(tmp_path, monkeypatch):
                         id=str(uuid4()),
                         phase="chapter_translation",
                         attempt_id=attempt_id,
-                        status="completed",
+                        status="promoted"
+                        if branch == "A" and archived
+                        else "completed",
                         chapter_id=i,
                         backend="agy" if branch == "A" else "llama_server",
                         usage=dict(
