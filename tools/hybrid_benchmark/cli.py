@@ -37,6 +37,14 @@ def write_blind_bundle(root, book, chapter, outputs):
 
 
 def _execute(args):
+    if args.action == "run" and (args.screen is not None or "B2" in args.branches):
+        from tools.hybrid_benchmark.screen import execute, ScreenBlocked
+
+        try:
+            return execute(args)
+        except ScreenBlocked as exc:
+            print(f"blocked=1 reason={exc}", file=sys.stderr)
+            return 2
     root = ws._straight(args.root)
     ws.check_target(ws.PROJECT_ROOT / "books", root, root / f"command-{uuid4().hex}")
     if args.action == "prepare":

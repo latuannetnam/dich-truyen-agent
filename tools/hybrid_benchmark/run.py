@@ -888,7 +888,11 @@ def _receipt(
     }
     if completed and translated != measured:
         raise ValueError("missing chapter translation evidence")
-    decisions = _decisions(directory, spec) if branch in {"B1", "selected"} else {}
+    decisions = (
+        _decisions(directory, spec)
+        if branch in {"B1", "selected"} or branch.startswith("B2")
+        else {}
+    )
     mining = (trace.get("hybrid_summary") or {}).get("glossary_windows_mined") or {}
     code = getattr(outcome, "error_code", None)
     if code and not re.fullmatch("[a-z0-9_]{1,80}", code):
