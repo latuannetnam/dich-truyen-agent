@@ -41,7 +41,8 @@ def test_guard(monkeypatch, index, value):
     assert cli.main(args) == 2
 
 
-def test_screen(tmp_path, monkeypatch):
+@pytest.mark.parametrize("extras", [False, True])
+def test_screen(tmp_path, monkeypatch, extras):
     from tools.hybrid_benchmark import screen
 
     monkeypatch.setattr(run.ws, "PROJECT_ROOT", tmp_path)
@@ -85,8 +86,26 @@ def test_screen(tmp_path, monkeypatch):
         lambda *a, **kw: [],
     )
     monkeypatch.setattr(
-        screen.hybrid_glossary, "rare_name_candidates", lambda *a, **kw: []
+        screen.hybrid_glossary,
+        "rare_name_candidates",
+        lambda *a, **kw: (
+            [screen.hybrid_glossary.GlossaryCandidate("魏明", 1)] if extras else []
+        ),
     )
+
+    def fake_turn(prompt, **kw):
+        from pathlib import Path
+
+        assert extras and "魏明" in prompt
+        path = Path(prompt.split("output_yaml: ", 1)[1].splitlines()[0])
+        path.write_text("accepted: {}\nrejected: []\n")
+        return SimpleNamespace(
+            data=dict(
+                usage=dict(input_tokens=30, cache_read_tokens=5, output_tokens=9),
+                llm_call_count=1,
+            ),
+            exit_code=0,
+        )
 
     def start(self, cfg):
         clone = cfg.workspace_root
@@ -111,7 +130,9 @@ def test_screen(tmp_path, monkeypatch):
             _FakeManager(),
             local,
             agy_runner=SimpleNamespace(
-                open_translation_session=lambda **kw: pytest.fail("native")
+                open_translation_session=lambda **kw: SimpleNamespace(
+                    send_turn=fake_turn, close=lambda: None
+                )
             ),
         )
         outcome = pipe.run_translation_loop()
@@ -142,6 +163,14 @@ def test_screen(tmp_path, monkeypatch):
         assert r["rows"][0]["qa"] is not None
         assert r["role_errors"] is None
     assert all(r["mining"]["windows"] == 1 for r in receipts[-2:])
+    probe = receipts[-1]["mining_probe"]
+    assert probe["status"] == ("submitted" if extras else "no_extra_candidates")
+    assert probe["extra_sent"] == int(extras)
+    assert probe["totals"]["agy_calls"] == int(extras)
+    assert probe["totals"]["agy_total"] == (44 if extras else None)
+    assert probe["call_ids"] == [
+        c["id"] for c in receipts[-1]["calls"] if c["phase"] == "glossary_mining"
+    ]
     next((source / "translations").glob("0004*")).write_text("changed")
     assert cli.main(args) == 2 and len(clones) == 11
 
@@ -218,3 +247,35 @@ def test_real_target_ids():
     assert [(s.group, cid) for s, cid in screen.targets(run.default_slices())] == [
         ("kl_dev", cid) for cid in (5, 84, 1081)
     ]
+
+
+@pytest.mark.parametrize("missing", ["render", "result", "attempt"])
+def test_two_regions_require_matching_local_evidence(missing):
+    from tools.hybrid_benchmark import screen
+
+    reference = [(None, None, "first"), (None, None, "second")]
+    regions = [
+        dict(
+            pair_digest=key,
+            prompt_digest="render",
+            before="artifact",
+            attempts=["returned"],
+        )
+        for key in ("first", "second")
+    ]
+    assert screen._paired_complete(reference, regions)
+    if missing == "render":
+        del regions[1]["pair_digest"]
+    elif missing == "result":
+        del regions[1]["before"]
+        regions[1]["attempts"] = ["failed"]
+    else:
+        regions[1]["attempts"] = []
+    assert not screen._paired_complete(reference, regions)
+
+
+def test_unsent_extras_cannot_qualify():
+    from tools.hybrid_benchmark import screen
+
+    stats = dict(windows=1, candidates_sent=1, extra_sent=1)
+    assert screen._mining_probe("extras", stats, [], 150)["status"] == "incomplete"

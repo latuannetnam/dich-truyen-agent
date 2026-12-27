@@ -154,6 +154,7 @@ def experiment(branch, arm, reference, regions, pins):
             elif state.tail != reference[i][1]:
                 raise ScreenBlocked("screen predecessor drift")
         row = dict(
+            attempts=[],
             source_span=span,
             source_length=len(state.raw),
             tail_digest=run._digest(state.tail),
@@ -182,7 +183,17 @@ def experiment(branch, arm, reference, regions, pins):
         translate = self.llama_runner.translate_balanced
 
         def measured(**kwargs):
-            result = translate(**kwargs)
+            if paired and (
+                row.get("prompt_digest") != run._digest(kwargs["messages"])
+                or row.get("max_tokens") != kwargs["max_tokens"]
+            ):
+                raise ScreenBlocked("unpaired local request")
+            try:
+                result = translate(**kwargs)
+            except Exception:
+                row["attempts"].append("failed")
+                raise
+            row["attempts"].append("returned")
             stage = run.record_stage(
                 self.workspace_root,
                 "kiem-lai",
@@ -251,12 +262,12 @@ def experiment(branch, arm, reference, regions, pins):
 
 
 class ScreenCollector(run.StageCollector):
-    mined = False
+    mining = None
 
     def __call__(self, event, pipe, **data):
         super().__call__(event, pipe, **data)
         if event == "chapter":
-            self.mined = bool(pipe.hs.get("glossary_windows_mined", {}).get("windows"))
+            self.mining = dict(pipe.hs.get("glossary_windows_mined", {}))
         if (
             event == "call"
             and (result := data.get("res")) is not None
@@ -275,6 +286,55 @@ class ScreenCollector(run.StageCollector):
             ):
                 if not usage.get(key) and field not in raw:
                     usage[key] = None
+
+
+def _paired_complete(reference, regions):
+    """A region entered without a paired local return cannot support a comparison."""
+    return (
+        bool(regions)
+        and len(reference) == len(regions)
+        and all(
+            row.get("prompt_digest")
+            and row.get("pair_digest")
+            and row["pair_digest"] == expected[2]
+            and row.get("before")
+            and row.get("attempts", [])[-1:] == ["returned"]
+            for expected, row in zip(reference, regions, strict=True)
+        )
+    )
+
+
+def _mining_probe(arm, stats, calls, batch_size):
+    turns = [run._call(inv) for inv in calls if inv.get("phase") == "glossary_mining"]
+    ids = [t.get("id") for t in turns]
+    sent = stats.get("candidates_sent")
+    extra = stats.get("extra_sent")
+    valid = (
+        stats.get("windows") == 1
+        and type(sent) is int
+        and type(extra) is int
+        and 0 <= extra <= sent
+        and (arm != "base" or not extra)
+        and len(turns) == (sent + batch_size - 1) // batch_size
+        and all(ids)
+        and len(set(ids)) == len(turns)
+        and all(t["backend"] == "agy" and t.get("status") == "completed" for t in turns)
+    )
+    status = "incomplete"
+    if valid:
+        status = (
+            "control"
+            if arm == "base"
+            else ("submitted" if extra else "no_extra_candidates")
+        )
+    return dict(
+        status=status,
+        exercised=status == "submitted",
+        extra_sent=extra,
+        candidates_sent=sent,
+        call_ids=ids,
+        totals=run.summarize_calls(turns),
+    )
 
 
 def _inputs(root, slices, sources, data):
@@ -339,6 +399,23 @@ def execute(args):
     if runtime["revision"] != revision:
         raise ScreenBlocked("code revision drift")
     batch.mkdir(parents=True)
+    try:
+        return _execute_batch(batch, branches, inputs, data, base, runtime, revision)
+    except Exception as exc:
+        run._save(
+            batch / "failure.json",
+            dict(
+                status="blocked",
+                error=type(exc).__name__,
+                reason=str(exc)
+                if isinstance(exc, ScreenBlocked)
+                else "screen setup, execution or evidence validation failed",
+            ),
+        )
+        raise
+
+
+def _execute_batch(batch, branches, inputs, data, base, runtime, revision):
     pins = {}
     contexts = {}
     receipts = []
@@ -395,14 +472,34 @@ def execute(args):
                     ):
                         outcome = run.BookOrchestrator().start(config)
                     measured = any("before" in r for r in regions)
-                    mined = branch != "B2d" or observer.mined
+                    probe = None
+                    if branch == "B2d":
+                        trace_path = (
+                            clone
+                            / "reports"
+                            / "runs"
+                            / config.run_id
+                            / "run_summary.json"
+                        )
+                        trace = run._load(trace_path) if trace_path.exists() else {}
+                        stats = (trace.get("hybrid_summary") or {}).get(
+                            "glossary_windows_mined"
+                        ) or {}
+                        probe = _mining_probe(
+                            arm,
+                            stats,
+                            trace.get("invocations", []),
+                            config.hybrid_glossary_batch_candidates,
+                        )
+                        if observer.mining != stats:
+                            probe["status"] = "incomplete"
                     ok = (
                         outcome.status == "completed"
                         and measured
-                        and mined
+                        and (probe is None or probe["status"] != "incomplete")
                         and (
                             branch not in {"B2a", "B2b"}
-                            or len(reference) == len(regions)
+                            or _paired_complete(reference, regions)
                         )
                     )
                     path = run._receipt(
@@ -421,6 +518,7 @@ def execute(args):
                             regions=regions,
                             runtime_pins=pins,
                             config_digest=evidence["config_digest"],
+                            mining_probe=probe,
                             role_errors=None,
                             correct_new_names=None,
                             false_accepts=None,
@@ -430,10 +528,10 @@ def execute(args):
                     )
                     if not ok:
                         raise ScreenBlocked("incomplete probe or mining evidence")
-                    if branch == "B2d" and not run._load(path)["mining"].get("windows"):
-                        raise ScreenBlocked("incomplete probe or mining evidence")
+
                     receipts.append(
                         dict(
+                            mining_status=probe["status"] if probe else None,
                             path=path.relative_to(batch).as_posix(),
                             sha256=run.sha256_file(path),
                             manifest=run.sha256_file(clone.parent / "manifest.json"),
@@ -444,6 +542,7 @@ def execute(args):
                         clone.parent / "failure.json",
                         dict(
                             status="blocked",
+                            regions=regions,
                             branch=branch,
                             variant=arm,
                             error=type(exc).__name__,
