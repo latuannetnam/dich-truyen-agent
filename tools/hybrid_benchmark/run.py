@@ -16,6 +16,8 @@ from unittest.mock import patch
 from uuid import uuid4
 
 from dich_truyen_agent.orchestrator import hybrid
+from dich_truyen_agent.orchestrator.hybrid_budget import budget, prompt_tokens
+from dich_truyen_agent.orchestrator.hybrid_prompt import render_balanced
 from dich_truyen_agent.orchestrator.models import OrchestratorConfig
 from dich_truyen_agent.orchestrator.orchestrator import BookOrchestrator
 from dich_truyen_agent.qa import run_qa_check
@@ -113,6 +115,8 @@ def _call(inv):
             "finish_reason",
             "requested_max_tokens",
             "truncated",
+            "effective_style_digest",
+            "required_glossary_overflow",
         )
         if k in inv
     }
@@ -153,6 +157,35 @@ def _spans(raw, chunks):
             cursor = pos + len(line)
         spans.append([cursor if start is None else start, cursor])
     return spans
+
+
+def b2a_pair(**region):
+    """Offline placement control. Swap only the two delimited data blocks."""
+    after = render_balanced(**region)
+    user = after[1]["content"]
+    prefix, body = user.split("<source>\n", 1)
+    source, rest = body.split("\n\n<glossary>\n", 1)
+    table, suffix = rest.split("</glossary>", 1)
+    moved = (
+        prefix + "<glossary>\n" + table + "</glossary>\n\n<source>\n" + source + suffix
+    )
+    return [after[0].copy(), dict(role="user", content=moved)], after
+
+
+def _b1_prompt(state, part, raw, compact):
+    """Keep archived Task 12 prompt and budgeting independent of B2 changes."""
+    messages = hybrid.LlamaServerRunner.translation_messages(
+        chapter_id=state.cid,
+        style_data=state.style,
+        glossary_context_text=compact,
+        system_glossary_context_text=hybrid._format_local_glossary_compact(state.ctx),
+        prev_tail_text=state.tail,
+        raw_text=raw,
+        is_continuation=part.continuation,
+    )
+    return messages, budget(
+        state.slot, prompt_tokens(messages), part.cjk_count, len(raw)
+    )
 
 
 class StageCollector:
@@ -309,13 +342,15 @@ class StageCollector:
 
 
 @contextmanager
-def observe(observer):
+def observe(observer, *, b1=False):
     original = hybrid.HybridTranslationPipeline.__init__
 
     def create(self, **kwargs):
         if kwargs["workspace_root"] == observer.root:
             kwargs["observer"] = observer
-        return original(self, **kwargs)
+        original(self, **kwargs)
+        if b1 and kwargs.get("observer") is observer:
+            self._benchmark_prompt = _b1_prompt
 
     with patch.object(hybrid.HybridTranslationPipeline, "__init__", create):
         yield
@@ -535,7 +570,7 @@ def run_slice(
     begin = monotonic()
 
     try:
-        with observe(observer):
+        with observe(observer, b1=branch == "B1"):
             outcome = BookOrchestrator().start(config)
         elapsed = monotonic() - begin
         return _receipt(

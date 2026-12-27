@@ -2939,6 +2939,7 @@ def balanced_case(tmp_path, monkeypatch):
         )
 
         def translate(**kw):
+            trace.setdefault("sent", []).append(kw["messages"])
             trace["local_translate"] += 1
             n = trace["local_translate"]
             text = _BAL_GOOD
@@ -3276,3 +3277,33 @@ def test_balanced_unsent_overflow_no_usage(balanced_case):
     result, t = balanced_case.run("unsent")
     assert result["status"] == "completed"
     assert len(t["tracer"].summary.invocations) == 2
+
+
+def test_balanced_required_overflow_preserves_measured_object(
+    balanced_case, monkeypatch
+):
+    from dich_truyen_agent.orchestrator import hybrid, hybrid_prompt
+
+    measured = []
+    original = hybrid_prompt.prompt_tokens
+
+    def measure(messages):
+        measured.append(messages)
+        return original(messages)
+
+    monkeypatch.setattr(hybrid_prompt, "prompt_tokens", measure)
+    monkeypatch.setattr(
+        hybrid,
+        "select_glossary",
+        lambda raw, ctx: hybrid_prompt.PromptGlossary(
+            ("Tên bắt buộc " * 145,), (), True
+        ),
+    )
+    result, t = balanced_case.run("clean")
+    assert result["status"] == "completed"
+    assert len(measured) == len(t["sent"]) == 2
+    for sent, expected in zip(t["sent"], measured, strict=True):
+        assert sent is expected
+        assert "Tên bắt buộc " * 145 in sent[1]["content"]
+    assert t["pipe"]._prompt_meta["required_glossary_overflow"]
+    assert len(t["pipe"]._prompt_meta["effective_style_digest"]) == 64

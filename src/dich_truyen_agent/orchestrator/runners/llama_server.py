@@ -174,10 +174,14 @@ class LocalCompletionResult:
 
 
 def _estimate_prompt_tokens(text: str) -> int:
+    return _estimate_content_tokens(text) + 128
+
+
+def _estimate_content_tokens(text: str) -> int:
     """Estimate prompt token count distinguishing East-Asian glyphs (~0.90) from Latin/Vietnamese (~0.34)."""
     east_asian = len(EAST_ASIAN_SCRIPT_RE.findall(text))
     other = max(0, len(text) - east_asian)
-    return math.ceil(east_asian * 0.90 + other * 0.34) + 128
+    return math.ceil(east_asian * 0.90 + other * 0.34)
 
 
 def _extract_cached_tokens(
@@ -263,7 +267,9 @@ def _load_shared_craft_rules() -> str:
     return rules
 
 
-def _format_style_block(style_data: dict[str, Any]) -> str:
+def _format_style_block(
+    style_data: dict[str, Any], *, shared_craft: bool = True
+) -> str:
     sections: list[str] = []
     name = style_data.get("name", "general")
     desc = style_data.get("description", "")
@@ -302,7 +308,8 @@ def _format_style_block(style_data: dict[str, Any]) -> str:
                 rendered.append(f"- Trung: {ex['chinese']}\n  Việt: {ex['vietnamese']}")
         if rendered:
             sections.append("Ví dụ mẫu:\n" + "\n".join(rendered))
-    sections.append(f"{_SHARED_CRAFT_HEADER}:\n{_load_shared_craft_rules()}")
+    if shared_craft:
+        sections.append(f"{_SHARED_CRAFT_HEADER}:\n{_load_shared_craft_rules()}")
     return "\n\n".join(sections)
 
 

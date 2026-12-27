@@ -7,7 +7,8 @@ from hashlib import sha256
 from uuid import uuid4
 
 from dich_truyen_agent.hybrid_warnings import QualityRecord
-from .hybrid_budget import budget, is_cut, prompt_tokens
+from .hybrid_budget import is_cut
+from .hybrid_prompt import select_glossary, plan_prompt
 from .hybrid_chunks import (
     ChunkPlan,
     rebuild_source,
@@ -332,6 +333,8 @@ class HybridTranslationPipeline:
         observer: Callable[..., None] | None = None,
     ) -> None:
         self.observer = observer
+        self._benchmark_prompt: Callable | None = None
+        self._prompt_meta: dict = {}
         self.config = config
         self.balanced = config.hybrid_quality_profile == "balanced"
         self._state: BalancedChapter | None = None
@@ -1212,6 +1215,8 @@ class HybridTranslationPipeline:
                 chunk_index=len(self._state.accepted),
             )
         if inv["backend"] == "llama_server":
+            if inv.get("subphase") in ("translate", "chunk"):
+                inv.update(self._prompt_meta)
             inv["slot_context"] = self.hs.get("slot_context")
             for key in ("finish_reason", "requested_max_tokens", "truncated"):
                 inv[key] = getattr(res, key, None)
@@ -1389,16 +1394,32 @@ class HybridTranslationPipeline:
             terms={k: v for k, v in state.ctx.terms.items() if k in raw},
         )
         compact = _format_local_glossary_compact(ctx)
-        messages = LlamaServerRunner.translation_messages(
-            chapter_id=state.cid,
-            style_data=state.style,
-            glossary_context_text=compact,
-            system_glossary_context_text=_format_local_glossary_compact(state.ctx),
-            prev_tail_text=state.tail,
-            raw_text=raw,
-            is_continuation=part.continuation,
-        )
-        planned = budget(state.slot, prompt_tokens(messages), part.cjk_count, len(raw))
+        self._prompt_meta = {}
+        if self._benchmark_prompt is not None:
+            messages, planned = self._benchmark_prompt(state, part, raw, compact)
+        else:
+            terms = select_glossary(raw, ctx)
+            if terms.overflow:
+                children = split_for_budget(state.raw, part)
+                if children:
+                    self._event("deterministic", "split", action="resplit")
+                    return ChunkOutcome("split", children=children)
+            messages, planned = plan_prompt(
+                slot=state.slot,
+                cjk=part.cjk_count,
+                chapter=state.cid,
+                continuation=part.continuation,
+                style=state.style,
+                tail=state.tail,
+                raw=raw,
+                terms=terms,
+            )
+            self._prompt_meta = dict(
+                required_glossary_overflow=terms.overflow,
+                effective_style_digest=sha256(
+                    messages[0]["content"].encode()
+                ).hexdigest(),
+            )
         repairs = 0
         repaired = False
 
