@@ -115,6 +115,8 @@ def _call(inv):
             "duration_seconds",
             "source_span",
             "chunk_index",
+            "boundary_reason",
+            "scene_class",
             "agy_tail",
             "llm_call_count",
             "attempt_id",
@@ -881,3 +883,52 @@ def _receipt(clone, config, evidence, spec, branch, observer, outcome, elapsed):
             replay_seconds=replay_time,
         ),
     )
+
+
+def run_b2c(*, book, raw, ctx, tone, role_errors: Callable):
+    """Offline paired diagnostic. The caller supplies reviewed source offsets per variant."""
+    state = hybrid.BalancedChapter(ctx.chapter_id, raw, ctx, {"tone": tone})
+    legacy = (
+        hybrid.split_chapter_into_semantic_chunks(raw, target_cjk=4000)
+        if hybrid.count_cjk_chars(raw) > 6500
+        else [raw]
+    )
+    variants = {"legacy": hybrid._initial_ranges(state, legacy)}
+    for label, overrides in (
+        ("fixed", dict(hybrid_chunk_threshold_cjk=2000, hybrid_chunk_target_cjk=2000)),
+        ("adaptive", {}),
+    ):
+        cfg = OrchestratorConfig(
+            workspace_root=Path("."),
+            engine="hybrid",
+            hybrid_quality_profile="balanced",
+            **overrides,
+        )
+        variants[label] = hybrid.plan_chapter(raw, ctx, cfg, tone=tone)
+    rows = []
+    for variant, plans in variants.items():
+        errors = list(role_errors(variant, tuple(plans)))
+        if any(type(i) is not int or not 0 <= i < len(raw) for i in errors):
+            raise ValueError("role error outside source")
+        rows.append(
+            dict(
+                book_slug=book,
+                chapter_id=ctx.chapter_id,
+                variant=variant,
+                source_span=[0, len(raw)],
+                chunk_count=len(plans),
+                role_errors=errors,
+                chunks=[
+                    dict(
+                        source_span=[part.start, part.end],
+                        reason=part.reason,
+                        boundary_after=asdict(part.boundary_after)
+                        if part.boundary_after
+                        else None,
+                        role_errors=[i for i in errors if part.start <= i < part.end],
+                    )
+                    for part in plans
+                ],
+            )
+        )
+    return rows

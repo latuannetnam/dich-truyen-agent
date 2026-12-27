@@ -114,3 +114,115 @@ def test_later_continuation_cannot_open_a_boundary_in_nested_dialogue():
     left, right = split_for_retry(raw, root)
     assert raw[left.start : left.end] == first
     assert raw[right.start : right.end] == second
+
+
+def test_scene_priority_and_tone():
+    from dich_truyen_agent.orchestrator.hybrid_chunks import scene_target
+
+    def target(text, tone="archaic", characters=0):
+        return scene_target(text, tone=tone, characters=characters)
+
+    assert target("诗曰" + "“甲。”\n" * 4, "modern") == 1400
+    assert target("之" * 12 + "甲" * 188) == 1400
+    assert target("之" * 12 + "甲" * 187) == 3200
+    assert target("之" * 12 + "甲" * 189) == 3200
+    assert target("之" * 12 + "甲" * 188, "modern") == 3200
+    assert target("“甲。”\n" * 4) == 1800
+    assert target("“甲。”\n乙。") == 2200
+    lines = "问：“甲。”\n" * 3
+    assert target(lines, characters=3) == 1800
+    assert target("第一章 标题\n" + lines + "乙。\n" * 7) == 2200
+    assert target(lines + "乙。\n" * 6) == 2200
+    assert target(lines + "乙。\n" * 8) == 3200
+    assert target("甲" * 3500 + "碑文") == target("甲\n---\n碑文") == 3200
+
+
+def _plan(raw, **opts):
+    from dich_truyen_agent.models import GlossaryContext
+    from dich_truyen_agent.orchestrator.models import OrchestratorConfig
+    from dich_truyen_agent.orchestrator.hybrid_chunks import plan_chapter
+
+    cfg = OrchestratorConfig(
+        workspace_root=".", hybrid_quality_profile="balanced", **opts
+    )
+    ctx = GlossaryContext(chapter_id=7, terms={})
+    plans = plan_chapter(raw, ctx, cfg, tone="archaic")
+    assert rebuild_source(raw, plans) == raw
+    return plans
+
+
+def test_overrides_and_short_tail():
+    raw = ("甲" * 100 + "。\n") * 60
+    assert [p.cjk_count for p in _plan(raw)] == [3200, 2800]
+    assert [p.cjk_count for p in _plan(raw, hybrid_chunk_target_cjk=4000)] == [
+        4000,
+        2000,
+    ]
+    short = raw[: 24 * 102] + "乙" * 48
+    assert _plan(short)[0].cjk_count == 2448
+    assert len(_plan(short, hybrid_chunk_threshold_cjk=2447)) == 2
+    assert (
+        len(_plan(short, hybrid_chunk_threshold_cjk=2448, hybrid_chunk_target_cjk=1000))
+        == 1
+    )
+    assert [
+        p.cjk_count
+        for p in _plan(
+            short, hybrid_chunk_threshold_cjk=2000, hybrid_chunk_target_cjk=2400
+        )
+    ] == [1200, 1248]
+    assert len(_plan(raw[: 39 * 102])) == 1
+    assert len(_plan(raw[: 41 * 102])) == 2
+
+
+def test_scene_tie_and_nearby_markers():
+    raw = (
+        "甲" * 1500
+        + "。\n---\n"
+        + "乙" * 500
+        + "。\n"
+        + "丙" * 500
+        + "。\n***\n"
+        + "丁" * 900
+    )
+    first, second = _plan(raw, hybrid_chunk_target_cjk=2000)
+    assert first.cjk_count == 1500 and first.boundary_after
+    assert len(second.markers) == 1
+    raw = "甲" * 2000 + "。\n---\n乙。\n***\n丙。"
+    plans = _plan(raw, hybrid_chunk_target_cjk=2000)
+    assert sum(len(p.markers) + bool(p.boundary_after) for p in plans) == 2
+    assert raw[plans[-1].start : plans[-1].end].endswith("丙。")
+    with pytest.raises(ValueError):
+        rebuild_source(raw, [plans[0], replace(plans[1], markers=())])
+
+
+def test_character_snapshot_and_classification_after_boundary():
+    from dich_truyen_agent.models import GlossaryContext, GlossaryContextTerm
+    from dich_truyen_agent.orchestrator.models import OrchestratorConfig
+    from dich_truyen_agent.orchestrator.hybrid_chunks import plan_chapter
+
+    ctx = GlossaryContext(
+        chapter_id=8,
+        terms={
+            k: GlossaryContextTerm(translation=v, category="character")
+            for k, v in zip("甲乙丙", ["Giáp", "Ất", "Bính"])
+        },
+    )
+    raw = "甲乙丙\n" + "答：“是。”\n" * 3 + "丁" * 1791 + "。\n---\n诗曰" + "甲" * 2000
+    plans = plan_chapter(
+        raw,
+        ctx,
+        OrchestratorConfig(workspace_root=".", hybrid_quality_profile="balanced"),
+        tone="modern",
+    )
+    assert [p.scene_class for p in plans] == ["multi_speaker", "classical"]
+    assert plans[0].boundary_after and plans[0].cjk_count == 1800
+    assert rebuild_source(raw, plans) == raw
+
+
+def test_merge_only_a_short_tail_and_keep_scene_with_substantial_tail():
+    raw = "甲" * 2500 + "。\n---\n" + "乙" * 1200
+    first, second = _plan(raw)
+    assert first.boundary_after and second.cjk_count == 1200
+    assert len(_plan("甲" * 3200 + "。\n---\n" + "乙" * 799)) == 1
+    assert len(_plan("甲" * 3200 + "。\n---\n" + "乙" * 800)) == 2

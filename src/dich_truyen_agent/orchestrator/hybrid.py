@@ -15,6 +15,7 @@ from .hybrid_chunks import (
     split_for_budget,
     split_for_retry,
     plan_ranges,
+    plan_chapter,
 )
 from .hybrid_policy import QualityDecision, assess
 from .hybrid_repair import accept_edit, repair_targets, validate_patches
@@ -1213,6 +1214,8 @@ class HybridTranslationPipeline:
         if self._part:
             inv.update(
                 order=list(self._part.order),
+                boundary_reason=self._part.reason,
+                scene_class=self._part.scene_class,
                 source_span=self._span(),
                 agy_tail=self._state.escalated > 0,
                 chunk_index=len(self._state.accepted),
@@ -1646,7 +1649,12 @@ class HybridTranslationPipeline:
 
     def _balanced_ranges(self, state, chunks):
         state.slot = self._slot_context()
-        pending = deque(_initial_ranges(state, chunks))
+        plans = (
+            _initial_ranges(state, chunks)
+            if self._benchmark_prompt is not None
+            else plan_chapter(state.raw, state.ctx, self.config, tone=state.tone)
+        )
+        pending = deque(plans)
         while pending:
             part = pending.popleft()
             result = self._run_balanced_chunk(part, state)
@@ -1656,6 +1664,7 @@ class HybridTranslationPipeline:
                 return result.stop
             if result.children:
                 pending.extendleft(reversed(result.children))
+                rebuild_source(state.raw, [*state.accepted, *pending])
                 continue
             self.hs["local_chunks"]["total"] += 1
             if result.action != "accept":
@@ -1944,6 +1953,7 @@ class HybridTranslationPipeline:
                         raw_text, target_cjk=self.config.hybrid_chunk_target_cjk
                     )
                     if is_chunked
+                    and (not self.balanced or self._benchmark_prompt is not None)
                     else [raw_text]
                 )
                 prev_tail_chapter = ""

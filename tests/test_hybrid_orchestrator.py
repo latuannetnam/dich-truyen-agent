@@ -3106,6 +3106,9 @@ def test_cut_then_child_cut(balanced_case):
     assert result["status"] == "completed"
     assert trace["local_translate"] == 3 and trace["chunk_escalations"] == 1
     assert trace["right_tail_source"] == "accepted_left"
+    assert [i["boundary_reason"] for i in trace["tracer"].summary.invocations] == [
+        "adaptive"
+    ] + ["retry_split"] * 3
 
 
 @pytest.mark.parametrize(
@@ -3208,7 +3211,10 @@ def test_balanced_post_agy_patch_cap(balanced_case, limit, calls):
 
 
 def test_balanced_budget_splits_before_model(balanced_case):
-    result, t = balanced_case.run("budget")
+    result, t = balanced_case.run("budget", hybrid_chunk_threshold_cjk=6500)
+    assert [i["boundary_reason"] for i in t["tracer"].summary.invocations] == [
+        "context_budget"
+    ] * 2
     assert not t["local_translate"] and t["chunk_escalations"] == 2
     assert t["pipe"].hs["slot_context"]["source"] == "props"
     assert result["status"] == "completed"
@@ -3350,3 +3356,26 @@ def test_balanced_short_chapter_tail(tmp_path, size):
     assert "Gió nhẹ" not in (ws / "translations/0002-ch2.txt").read_text(
         encoding="utf8"
     )
+
+
+def test_b2c_synthetic_regions():
+    from tools.hybrid_benchmark.run import run_b2c
+    from dich_truyen_agent.models import GlossaryContext
+
+    raw = ("甲" * 100 + "。\n") * 60
+    rows = run_b2c(
+        book="fake",
+        raw=raw,
+        ctx=GlossaryContext(chapter_id=7, terms={}),
+        tone="modern",
+        role_errors=lambda variant, plans: [plans[-1].start],
+    )
+    assert [r["chunk_count"] for r in rows] == [1, 3, 2]
+    for row in rows:
+        assert row["source_span"] == [0, len(raw)]
+        assert row["role_errors"] == [row["chunks"][-1]["source_span"][0]]
+        assert row["chunks"][0]["reason"] in {
+            "threshold",
+            "explicit_target",
+            "adaptive",
+        }

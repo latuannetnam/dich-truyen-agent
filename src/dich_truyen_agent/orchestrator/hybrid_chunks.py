@@ -3,6 +3,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+import re
+
+from dich_truyen_agent.models import GlossaryContext
+from dich_truyen_agent.text_norm import CJK_IDEOGRAPH_RE
+from .models import OrchestratorConfig
 
 from .hybrid_quality import SOURCE_QUOTE_PAIRS, is_scene_divider_line
 from .session_budget import count_cjk_chars
@@ -138,6 +143,7 @@ def _choose(
     goal: int,
     *,
     midpoint: bool = False,
+    allow_merge: bool = False,
 ) -> _Cut | None:
     text = raw[start:end]
     first = next((i for i, c in enumerate(text, start) if c.isalnum()), end)
@@ -166,7 +172,7 @@ def _choose(
             # Use sentence boundaries when the surrounding paragraph is oversized.
             tiny_tail = length - measured < aim / 4
             key = (
-                tiny_tail,
+                tiny_tail and not allow_merge,
                 rank,
                 distance > aim / 4,
                 distance <= aim / 4 and cut.kind == "sentence",
@@ -230,6 +236,18 @@ def rebuild_source(raw: str, chunks: list[ChunkPlan]) -> str:
             cursor = marker.end
     if cursor != len(raw):
         raise ValueError("incomplete source coverage")
+    observed = [
+        marker
+        for part in chunks
+        for marker in (*part.markers, part.boundary_after)
+        if marker is not None
+    ]
+    if observed != _scan(raw, 0, len(raw))[1] or any(
+        not part.start <= marker.start < marker.end <= part.end
+        for part in chunks
+        for marker in part.markers
+    ):
+        raise ValueError("invalid scene marker coverage")
     return "".join(pieces)
 
 
@@ -250,7 +268,7 @@ def _split(
             order=(*part.order, index),
             depth=part.depth + int(retry),
             continuation=part.continuation or bool(index),
-            reason=f"{'retry' if retry else 'budget'}_{cut.kind}",
+            reason="retry_split" if retry else "context_budget",
             markers=tuple(m for m in markers if start <= m.start and m.end <= end),
             cjk_count=count_cjk_chars(raw[start:end]),
             boundary_after=boundary,
@@ -271,3 +289,121 @@ def split_for_budget(raw: str, part: ChunkPlan) -> tuple[ChunkPlan, ChunkPlan] |
 def split_for_retry(raw: str, part: ChunkPlan) -> tuple[ChunkPlan, ChunkPlan] | None:
     """Split each planned range at most once after a failed generation."""
     return None if part.depth else _split(raw, part, True)
+
+
+_TARGETS = {
+    1400: "classical",
+    1800: "multi_speaker",
+    2200: "dialogue",
+    3200: "narrative",
+}
+_DIALOGUE = re.compile(r'“[^”]*”|「[^」]*」|『[^』]*』|"[^"]*"')
+_TITLE = re.compile(r"^(?:#|第[零〇一二三四五六七八九十百千万两0-9]+[章节回卷])")
+
+
+def _window(text: str) -> str:
+    remaining = 3500
+    offset = 0
+    for line in text.splitlines(keepends=True):
+        if is_scene_divider_line(line.rstrip("\r\n")):
+            break
+        for match in CJK_IDEOGRAPH_RE.finditer(line):
+            remaining -= 1
+            if remaining == 0:
+                return text[: offset + match.end()]
+        offset += len(line)
+    return text[:offset]
+
+
+def scene_target(text: str, *, tone: str, characters: int) -> int:
+    return _classify(_window(text), tone, characters)
+
+
+def _classify(window: str, tone: str, characters: int) -> int:
+    if any(signal in window for signal in ("诗曰", "词曰", "诏曰", "碑文")):
+        return 1400
+    total = count_cjk_chars(window)
+    if tone == "archaic" and total >= 200:
+        particles = sum(ch in "之乎者也矣焉哉岂孰吾汝尔乃遂既" for ch in window)
+        if particles * 100 >= total * 6:
+            return 1400
+    prose = dialogue = consecutive = 0
+    for line in window.splitlines():
+        line = line.strip()
+        if not line or (not prose and _TITLE.match(line)):
+            continue
+        prose += 1
+        dialogue += bool(_DIALOGUE.search(line))
+        consecutive = consecutive + 1 if _DIALOGUE.fullmatch(line) else 0
+        if consecutive >= 4 or (characters >= 3 and dialogue >= 3):
+            return 1800
+    return 2200 if prose and 10 * dialogue >= 3 * prose else 3200
+
+
+def plan_chapter(
+    raw: str, ctx: GlossaryContext, config: OrchestratorConfig, *, tone: str
+) -> list[ChunkPlan]:
+    """Plan balanced spans. The actual accepted tail determines final prompt fit at dispatch."""
+    if not any(c.isalnum() for c in raw):
+        raise ValueError("source prose required")
+    threshold = (
+        config.hybrid_chunk_threshold_cjk
+        if config.hybrid_chunk_threshold_explicit
+        else None
+    )
+    fixed = (
+        config.hybrid_chunk_target_cjk if config.hybrid_chunk_target_explicit else None
+    )
+    cuts, markers = _scan(raw, 0, len(raw))
+    plans = []
+    start = 0
+    while start < len(raw):
+        window = _window(raw[start:])
+        names = {
+            t.translation
+            for k, t in ctx.terms.items()
+            if k and k in window and t.category == "character"
+        }
+        scene = _classify(window, tone, len(names))
+        goal = fixed or scene
+        size = count_cjk_chars(raw[start:])
+        # Threshold governs the chapter once. Only target-only overrides
+        # independently require a split when the chapter exceeds that target.
+        gate = threshold if threshold is not None else fixed
+        forced = not plans and gate is not None and size > gate
+        single = not plans and gate is not None and size <= gate
+        reason = "explicit_target" if fixed else "adaptive"
+        if not plans and threshold is not None and (single or fixed is None):
+            reason = "threshold"
+        cut = None
+        if forced or (not single and size > goal):
+            mergeable = not forced and size <= goal * 1.25
+            cut = _choose(
+                raw,
+                start,
+                len(raw),
+                cuts,
+                goal,
+                midpoint=forced and size < goal * 1.25,
+                allow_merge=mergeable,
+            )
+            if mergeable and cut and count_cjk_chars(raw[cut.right :]) < goal / 4:
+                cut = None
+        end = cut.left if cut else len(raw)
+        plans.append(
+            ChunkPlan(
+                ctx.chapter_id,
+                start,
+                end,
+                (len(plans),),
+                count_cjk_chars(raw[start:end]),
+                bool(plans),
+                reason,
+                tuple(m for m in markers if start <= m.start and m.end <= end),
+                cut.marker if cut else None,
+                scene_class=_TARGETS[scene],
+            )
+        )
+        start = cut.right if cut else end
+    rebuild_source(raw, plans)
+    return plans
