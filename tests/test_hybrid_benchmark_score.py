@@ -4,7 +4,7 @@ import pytest
 import yaml
 
 from dich_truyen_agent.text_norm import normalize_cjk_punctuation
-from tools.hybrid_benchmark import cli, workspace as ws
+from tools.hybrid_benchmark import cli, run, workspace as ws
 from tools.hybrid_benchmark.manifest import default_slices, manifest_digest
 from tools.hybrid_benchmark.prepare import stage_legacy
 from tools.hybrid_benchmark.score import (
@@ -233,7 +233,7 @@ def test_cli_dev_only(tmp_path, monkeypatch, rows):
     assert cli.main(["evaluate", "--group", "all"]) != 0
 
 
-def test_cli_flow(tmp_path, monkeypatch, rows):
+def test_cli_rejects_unbacked_scores_and_key_only_receipts(tmp_path, monkeypatch, rows):
     root = tmp_path / ".tmp-bench" / "v2113"
     root.mkdir(parents=True)
     monkeypatch.chdir(tmp_path)
@@ -284,7 +284,7 @@ def test_cli_flow(tmp_path, monkeypatch, rows):
     assert cli.main(["prepare", "--books", "books"]) == 0
     assert cli.main(["prepare", "--books", "books"]) != 0
     save("scores.json", rows[:51])
-    assert cli.main(["evaluate", "--group", "kl_dev"]) == 0
+    assert cli.main(["evaluate", "--group", "kl_dev"]) != 0
     assert cli.main(["freeze", "--candidate", "selected"]) != 0
     data = json.loads((root / "manifest.json").read_text())
     candidate = dict(
@@ -317,14 +317,17 @@ def test_cli_flow(tmp_path, monkeypatch, rows):
             receipts=receipts,
         ),
     )
-    assert cli.main(["freeze", "--candidate", "selected"]) == 0
+    assert cli.main(["freeze", "--candidate", "selected"]) != 0
+    assert not (root / "freeze.json").exists()
     assert cli.main(["evaluate", "--group", "all"]) != 0
     for row in rows[51:]:
-        row["config_digest"] = cli._digest(candidate)
+        row["config_digest"] = run._digest(candidate)
     save("independent-scores.json", rows[51:])
-    assert cli.main(["evaluate", "--group", "all"]) == 0
+    assert cli.main(["evaluate", "--group", "all"]) != 0
     labels[0]["label"] = "prose"
     save("labels.json", labels)
+    with pytest.raises(ValueError):
+        prep.read_manifest(root)
     assert cli.main(["evaluate", "--group", "all"]) != 0
 
 
@@ -374,3 +377,297 @@ def test_fractional_adjudication_boundary():
     with pytest.raises(ValueError, match="adjudication"):
         review_score(rating)
     assert review_score(dict(rating, adjudication=review(7))) == (7, 0)
+
+
+def test_release_never_uses_a_pooled_average():
+    from tools.hybrid_benchmark.score import release_decision
+
+    groups = {"kl_dev": True, "kl_eval": True, "gz_eval": True}
+    for n in (0, 1, 2):
+        assert release_decision(groups, coverage=39, note_count=n, invalidated=False)
+    for bad in (
+        dict(groups, gz_eval=False),
+        {"kl_dev": True},
+        dict(groups, other=True),
+        dict(groups, kl_dev=1),
+    ):
+        assert not release_decision(bad, coverage=39, note_count=0, invalidated=False)
+    for n, c, i in [
+        (0, 38, False),
+        (1, 39, True),
+        (False, 39, False),
+        (3, 39, False),
+        (2, 39.0, False),
+        (0, 39, None),
+    ]:
+        assert not release_decision(groups, coverage=c, note_count=n, invalidated=i)
+
+
+def test_freeze_provenance(tmp_path, monkeypatch):
+    from dataclasses import asdict
+    from uuid import uuid4
+    from collections import defaultdict, Counter
+    from tools.hybrid_benchmark import evidence as ev
+
+    root = tmp_path / ".tmp-bench" / "private"
+    root.mkdir(parents=True)
+    monkeypatch.setattr(ws, "PROJECT_ROOT", tmp_path)
+    revision = "a" * 40
+    monkeypatch.setattr(ev, "_revision", lambda: revision)
+    monkeypatch.setattr(ev, "verify_sources", lambda *args: None)
+    monkeypatch.setattr(run, "_qa_counts", lambda *args: defaultdict(Counter))
+    key = "b" * 64
+    source = dict(raw={}, files={}, snapshots={}, predecessors={})
+    data = dict(
+        manifest_digest=manifest_digest(SLICES),
+        labels=[],
+        evidence={SLICES[0].book: source},
+    )
+    monkeypatch.setattr(ev, "read_manifest", lambda root: (SLICES, {}, data))
+    paths = []
+    prefixes = {}
+    monkeypatch.setattr(ws, "_prefix", lambda clone, *args: prefixes[clone])
+    for spec in SLICES[:3]:
+        source["snapshots"][spec.snapshot] = {"sha256": key}
+        source["predecessors"][spec.key] = key
+        for branch in ("A", "L0", "B1", "selected"):
+            directory = root / f"{spec.key}-{branch.lower()}"
+            clone = directory / spec.key
+            clone.mkdir(parents=True)
+            (clone / "style.yaml").write_text("name: synthetic")
+            style = source["files"]["style.yaml"] = run.sha256_file(
+                clone / "style.yaml"
+            )
+            (clone / "raw.txt").write_text("甲" * 100, encoding="utf8")
+            raw = run.sha256_file(clone / "raw.txt")
+            (clone / "final.txt").write_text("synthetic")
+            records = prefixes[clone] = [
+                dict(
+                    chapter_id=i,
+                    raw=dict(canonical_path="raw.txt", sha256=raw),
+                    translation=dict(canonical_path="final.txt", sha256=key),
+                )
+                for i in range(1, spec.end + 1)
+            ]
+            inputs = dict(
+                snapshot=key,
+                predecessor=key,
+                style=style,
+                glossary=key,
+                stop_list=None,
+                raw=[raw] * (spec.end - spec.start + 1),
+            )
+            run_id = str(uuid4())
+            archived = branch in ("A", "L0")
+            cfg = run.OrchestratorConfig(
+                workspace_root=clone,
+                engine="agy" if branch == "A" else "hybrid",
+                start_at="translate",
+                stop_after="translate",
+                hybrid_quality_profile="legacy" if archived else "balanced",
+            )
+            settings = cfg.model_dump(
+                mode="json",
+                exclude={"workspace_root", "run_id", "llama_url", *ev.RUNTIME},
+            )
+            if archived:
+                for name in ev.QUALITY:
+                    del settings[name]
+            identity = dict(
+                run_id=run_id,
+                branch=branch,
+                manifest_digest=data["manifest_digest"],
+                input_digest=run._digest(inputs),
+            )
+            manifest = dict(
+                **identity,
+                slice=asdict(spec),
+                revision=ev.BASELINE
+                if archived
+                else ev.B1
+                if branch == "B1"
+                else revision,
+                settings=settings,
+                inputs=inputs,
+                comparison="operational_fresh_mining" if branch == "B1" else None,
+                template=next(
+                    iter(ev._archived_templates(ev.BASELINE if archived else ev.B1))
+                )
+                if branch != "selected"
+                else run.sha256_file(
+                    run.Path(run.inspect.getfile(run.hybrid.LlamaServerRunner))
+                ),
+                file_hashes=dict.fromkeys(ev.RUNTIME, None if branch == "A" else key),
+                sampling=None if branch == "A" else ev.SAMPLING,
+            )
+            if branch == "selected":
+                manifest["variant"] = branch
+                candidate = ev.candidate_for(manifest)
+                manifest["prompt_digest"] = candidate["prompt_digest"]
+            run._save(directory / "manifest.json", manifest)
+            rows = []
+            calls = []
+            for rec in records[spec.start - 1 :]:
+                i = rec["chapter_id"]
+                source["raw"][str(i)] = raw
+                stages = ["final", "local"] if branch == "selected" else ["final"]
+                products = {
+                    stage: run.record_stage(
+                        clone, spec.book, i, "attempt-1-" + stage, "synthetic"
+                    )
+                    .relative_to(directory)
+                    .as_posix()
+                    for stage in stages
+                }
+                row = dict(
+                    book_slug=spec.book,
+                    chapter_id=i,
+                    branch=branch,
+                    raw_cjk=100,
+                    artifacts=products,
+                    local_status="complete" if "local" in products else "not_measured",
+                )
+                if not archived:
+                    row["status"] = "completed"
+                rows.append(row)
+                calls.append(
+                    dict(
+                        id=str(uuid4()),
+                        phase="chapter_translation",
+                        status="completed",
+                        chapter_id=i,
+                        backend="agy" if branch == "A" else "llama_server",
+                        usage=dict(
+                            input_tokens=900, cache_read_tokens=50, output_tokens=50
+                        ),
+                    )
+                )
+            if branch == "selected":
+                for status in ("failed", "completed"):
+                    calls.append(
+                        dict(
+                            id=str(uuid4()),
+                            phase="glossary_mining",
+                            status=status,
+                            usage=dict(
+                                input_tokens=10, cache_read_tokens=1, output_tokens=4
+                            ),
+                        )
+                    )
+            trace = dict(
+                run_id=run_id,
+                status="completed",
+                start_at="translate",
+                stop_after="translate",
+                run_policy=ev.RunPolicy.from_config(cfg).model_dump(),
+                invocations=calls,
+                quota_wait_events=[dict(actual_seconds=10)],
+            )
+            folder = clone / "reports" / "runs" / run_id
+            folder.mkdir(parents=True)
+            run._save(folder / "run_summary.json", trace)
+            normalized = list(map(run._call, calls))
+            if archived:
+                for call in normalized:
+                    call["source_span"] = [0, 100]
+            summary = dict(
+                **identity,
+                group=spec.group,
+                slice_key=spec.key,
+                book_slug=spec.book,
+                rows=rows,
+                calls=normalized,
+                totals=run.summarize_calls(normalized),
+                wall_seconds=110,
+                wait_seconds=10,
+                replay_seconds=20,
+            )
+            if not archived:
+                summary.update(
+                    status="completed", trace_available=True, error_code=None
+                )
+            paths.append(
+                run._save(directory / "summary.json", summary)
+                .relative_to(root)
+                .as_posix()
+            )
+    run._save(
+        root / "proposal.json",
+        dict(candidate=candidate, prepared_digest=run._digest(data), receipts=paths),
+    )
+    with pytest.raises(ValueError, match="authenticated"):
+        ev.freeze_candidate(root, candidate)
+    assert not (root / "candidate.json").exists()
+
+    def reviewed(root, rows, receipts):
+        assert len(receipts) == 12 and len(rows) == 51
+        assert sum(r["agy_tokens"] for r in rows if r["branch"] == "selected") == 90
+        assert (
+            sum(r["active_seconds"] for r in rows if r["branch"] == "selected") == 300
+        )
+        return {
+            (r["book_slug"], r["chapter_id"], r["branch"]): {
+                k: dict(reviews=[review(8), review(8)]) for k in r["artifacts"]
+            }
+            for r in rows
+        }, key
+
+    monkeypatch.setattr(ev, "verified_reviews", reviewed)
+    for index, change in [
+        (0, lambda r: r.update(variant="A", status="blocked")),
+        (2, lambda r: r["rows"][-1].update(status="not_run")),
+        (2, lambda r: r.update(status="blocked")),
+        (3, lambda r: r["rows"][0].update(local_status="not_measured")),
+        (3, lambda r: r["rows"][0]["artifacts"].update(local="../final.txt")),
+        (3, lambda r: r["totals"].update(agy_total=0)),
+        (3, lambda r: r["calls"].pop()),
+        (3, lambda r: r.update(wait_seconds=0)),
+        (1, lambda r: r["rows"].reverse()),
+    ]:
+        path = root / paths[index]
+        original = path.read_bytes()
+        receipt = json.loads(original)
+        change(receipt)
+        path.write_text(json.dumps(receipt))
+        with pytest.raises(ValueError):
+            ev.freeze_candidate(root, candidate)
+        path.write_bytes(original)
+    selected = (root / paths[3]).parent
+    archive = (root / paths[0]).parent
+    for path, change in [
+        (selected / "manifest.json", lambda m: m.update(prompt_digest=key)),
+        (selected / "manifest.json", lambda m: m.update(variant="L0")),
+        (
+            selected / "manifest.json",
+            lambda m: m["settings"].update(hybrid_quality_profile="legacy"),
+        ),
+        (selected / "manifest.json", lambda m: m.update(revision=ev.B1)),
+        (archive / "manifest.json", lambda m: m.update(branch="L0")),
+        (archive / "manifest.json", lambda m: m.update(template="a" * 64)),
+        (archive / "manifest.json", lambda m: m["slice"].update(end=9)),
+        (next(archive.rglob("run_summary.json")), lambda m: m.update(status="blocked")),
+        (next(archive.rglob("run_summary.json")), lambda m: m["invocations"].pop()),
+    ]:
+        original = path.read_bytes()
+        changed = json.loads(original)
+        change(changed)
+        path.write_text(json.dumps(changed))
+        with pytest.raises(ValueError):
+            ev.freeze_candidate(root, candidate)
+        path.write_bytes(original)
+    digest = ev.freeze_candidate(root, candidate)
+    assert ev.check_freeze(root) == digest == run._digest(candidate)
+    with pytest.raises(ValueError):
+        ev.freeze_candidate(root, candidate)
+    for name in ("candidate.json", "proposal.json", "freeze.json"):
+        path = root / name
+        original = path.read_bytes()
+        path.write_text(json.dumps(dict(json.loads(original), revision="bad")))
+        with pytest.raises(ValueError):
+            ev.check_freeze(root)
+        path.write_bytes(original)
+    path = root / paths[3]
+    row = run._load(path)["rows"][0]
+    (path.parent / row["artifacts"]["local"]).write_text("changed")
+    with pytest.raises(ValueError):
+        ev.check_freeze(root)

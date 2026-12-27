@@ -179,7 +179,9 @@ def test_mixed_tail_and_replay_are_isolated(tmp_path, monkeypatch, recover):
     assert len(observer.replay_calls) == 1 + int(recover)
 
 
-def test_guard_logs_before_clone_and_handles_exception(tmp_path, monkeypatch):
+def test_superficial_freeze_never_reaches_clone_and_observer_restores(
+    tmp_path, monkeypatch
+):
     monkeypatch.setattr(run.ws, "PROJECT_ROOT", tmp_path)
     root = tmp_path / ".tmp-bench"
     root.mkdir()
@@ -194,11 +196,10 @@ def test_guard_logs_before_clone_and_handles_exception(tmp_path, monkeypatch):
     )
 
     def stop(*args):
-        assert len(list(root.glob("open-*.json"))) == 1
-        raise InterruptedError
+        pytest.fail("opened unverified holdout")
 
     monkeypatch.setattr(run.ws, "prepare_slice", stop)
-    with pytest.raises(InterruptedError):
+    with pytest.raises(ValueError):
         run.run_slice(
             default_slices()[3], "A", tmp_path / "source", root, frozen_digest=digest
         )

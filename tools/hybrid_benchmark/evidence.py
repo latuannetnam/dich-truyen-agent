@@ -1,0 +1,476 @@
+"""Rebuild development gates from run evidence. Never authorize a raw scores file."""
+
+from dataclasses import asdict
+from functools import cache
+from hashlib import sha256
+import inspect
+from pathlib import Path
+import re
+import subprocess
+from uuid import UUID
+
+from dich_truyen_agent.orchestrator import hybrid_prompt
+from dich_truyen_agent.orchestrator.models import OrchestratorConfig, RunPolicy
+from dich_truyen_agent.storage import sha256_file
+from tools.hybrid_benchmark import run, workspace as ws
+from tools.hybrid_benchmark.prepare import read_manifest, verify_sources
+from tools.hybrid_benchmark.run import _digest, _load, _save
+from tools.hybrid_benchmark.score import _number, evaluate
+
+BASELINE = "2daafde5c5b9d0a307662dc9e23cb6ec6e13de20"
+B1 = "cd38da90a7817004e38365dc0aa7c5d00fec8f6a"
+SAMPLING = dict(temperature=0.2, top_p=0.95, top_k=64, min_p=0.05)
+RUNTIME = ("llama_bin", "llama_model", "llama_mtp_model", "llama_lora")
+QUALITY = (
+    "hybrid_quality_profile",
+    "hybrid_quality_revision",
+    "hybrid_chunk_threshold_explicit",
+    "hybrid_chunk_target_explicit",
+)
+
+
+def _same(actual, expected):
+    # Python equality aliases booleans and integers in untrusted JSON.
+    if _digest(actual) != _digest(expected):
+        raise ValueError("benchmark evidence mismatch")
+
+
+def _revision():
+    def git(*args):
+        result = subprocess.run(
+            ["git", *args], cwd=ws.PROJECT_ROOT, capture_output=True, text=True
+        )
+        if result.returncode:
+            raise ValueError("cannot verify code revision")
+        return result.stdout.strip()
+
+    if git(
+        "status",
+        "--porcelain",
+        "--",
+        "src",
+        "tools/hybrid_benchmark",
+        "tools/clone_book_benchmark.py",
+        "uv.lock",
+    ):
+        raise ValueError("uncommitted benchmark code")
+    return git("rev-parse", "HEAD")
+
+
+@cache
+def _archived_templates(revision):
+    if revision not in {BASELINE, B1}:
+        raise ValueError("unapproved archive")
+    blob = subprocess.run(
+        [
+            "git",
+            "show",
+            f"{revision}:src/dich_truyen_agent/orchestrator/runners/llama_server.py",
+        ],
+        cwd=Path(__file__).parent,
+        capture_output=True,
+        check=False,
+    )
+    if blob.returncode or not blob.stdout:
+        raise ValueError("missing archive")
+    # Git stores LF but a Windows checkout may have CRLF.
+    return {
+        sha256(template).hexdigest()
+        for template in (blob.stdout, blob.stdout.replace(b"\n", b"\r\n"))
+    }
+
+
+def candidate_for(manifest: dict) -> dict:
+    """Selected configuration shared across slices. No clone, run or branch IDs."""
+    settings = manifest["settings"]
+    return dict(
+        revision=manifest["revision"],
+        settings=settings,
+        thresholds={
+            key: settings[key]
+            for key in (
+                "hybrid_chunk_threshold_cjk",
+                "hybrid_chunk_target_cjk",
+                "hybrid_max_local_cjk",
+            )
+        },
+        prompt_digest=sha256_file(Path(hybrid_prompt.__file__)),
+        template=manifest["template"],
+        file_hashes=manifest["file_hashes"],
+        sampling=manifest["sampling"],
+    )
+
+
+def _runtime(manifest, branch, candidate, trace, archived):
+    settings = manifest["settings"]
+    expected = candidate["settings"].copy()
+    if branch == "A":
+        expected["engine"] = "agy"
+    if archived:
+        for key in QUALITY:
+            expected.pop(key)
+    elif branch in ("L0", "A"):
+        expected.update(
+            hybrid_quality_profile="legacy", hybrid_quality_revision="legacy-v2112"
+        )
+    _same(settings, expected)
+    _same(manifest["sampling"], None if branch == "A" else SAMPLING)
+    _same(
+        manifest["file_hashes"],
+        dict.fromkeys(RUNTIME) if branch == "A" else candidate["file_hashes"],
+    )
+    if archived or branch == "B1":
+        if manifest["template"] not in _archived_templates(manifest["revision"]):
+            raise ValueError("wrong archived template")
+    else:
+        _same(
+            manifest["template"],
+            sha256_file(Path(inspect.getfile(run.hybrid.LlamaServerRunner))),
+        )
+    if branch == "selected":
+        _same(manifest["prompt_digest"], candidate["prompt_digest"])
+        _same(candidate_for(manifest), candidate)
+    policy = trace["run_policy"]
+    for key in RunPolicy.model_fields.keys() & settings.keys():
+        _same(policy[key], settings[key])
+
+
+def _costs(summary, trace, spec, branch, lengths):
+    calls = [run._call(inv) for inv in trace["invocations"]]
+    ids = set()
+    translated = set()
+    local = set()
+    tokens = dict.fromkeys(lengths, 0)
+    for call in calls:
+        cid = call.get("chapter_id")
+        backend = call["backend"]
+        if (
+            not isinstance(call["id"], str)
+            or not call["id"]
+            or call["id"] in ids
+            or backend not in {"agy", "llama_server"}
+            or (branch == "A" and backend != "agy")
+            or (cid is not None and (type(cid) is not int or cid not in lengths))
+        ):
+            raise ValueError("invalid invocation")
+        ids.add(call["id"])
+        phase = call["phase"]
+        if branch in {"L0", "A"} and phase == "chapter_translation" and cid is not None:
+            call.setdefault("source_span", [0, lengths[cid]])
+        if phase == "chunk_escalation" or (
+            phase == "chapter_translation"
+            and call.get("subphase") in (None, "translate", "chunk")
+        ):
+            if cid is None:
+                raise ValueError("missing translation key")
+            if call["status"] == "completed":
+                translated.add(cid)
+                if backend == "llama_server":
+                    local.add(cid)
+        if any(
+            call[k] is not None and (type(call[k]) is not int or call[k] < 0)
+            for k in ("input_tokens", "cached_tokens", "output_tokens")
+        ):
+            raise ValueError("invalid usage")
+        if backend == "agy":
+            if (
+                any(
+                    call[k] is None
+                    for k in ("input_tokens", "cached_tokens", "output_tokens")
+                )
+                or call["cached_tokens"] > call["input_tokens"]
+            ):
+                raise ValueError("unmeasured agy invocation")
+            # Slice-level calls (e.g. mining) charged once on the opening row.
+            tokens[cid if cid is not None else spec.start] += (
+                call["input_tokens"] + call["output_tokens"]
+            )
+    if branch == "selected" and local != lengths.keys():
+        raise ValueError("missing local invocation")
+    if translated != lengths.keys() or (branch == "A" and not sum(tokens.values())):
+        raise ValueError("missing translation trace")
+    _same(summary["calls"], calls)
+    _same(summary["totals"], run.summarize_calls(calls))
+    wait = run.wait_seconds(trace)
+    _same(summary["wait_seconds"], wait)
+    wall = summary["wall_seconds"]
+    if (
+        not _number(wait)
+        or not _number(wall)
+        or wall <= wait
+        or not _number(summary["replay_seconds"])
+    ):
+        raise ValueError("missing operational time")
+    # No chapter timer in historical records. Equal shares preserve exact slice
+    # and group costs. Replay was measured separately after the wall interval.
+    return tokens, (wall - wait) / len(lengths)
+
+
+def _artifacts(directory, spec, row, final):
+    cid = row["chapter_id"]
+    artifacts = row["artifacts"]
+    if (
+        not artifacts.keys() <= {"final", "normalized", "local"}
+        or row["local_status"] not in {"complete", "not_measured", "local_failed"}
+        or (row["local_status"] == "complete") != ("local" in artifacts)
+    ):
+        raise ValueError("inconsistent local evidence")
+    hashes = {}
+    for stage, name in artifacts.items():
+        prefix = f"{spec.key}/private/{spec.book}/{cid}/attempt-"
+        if not re.fullmatch(re.escape(prefix) + r"[0-9]+-" + stage + r"\.txt", name):
+            raise ValueError("wrong artifact path")
+        path = ws._straight(directory / name)
+        if not path.read_text(encoding="utf8").strip():
+            raise ValueError("empty product")
+        hashes[stage] = sha256_file(path)
+    if hashes["final"] != sha256_file(final) and (
+        directory / artifacts["final"]
+    ).read_text(encoding="utf8") != final.read_text(encoding="utf8"):
+        raise ValueError("artifact differs from promotion")
+    return hashes
+
+
+def _inputs(root, clone, spec, source, inputs, records):
+    snap = source["snapshots"][spec.snapshot]
+    predecessor = source["predecessors"][spec.key]
+    if snap.get("reconstruct") is True:
+        path = ws._straight(root / _load(root / "seed.json")["snapshot"])
+        if not path.is_relative_to(root) or path.name != spec.snapshot:
+            raise ValueError("wrong seed")
+        seed = ws._read(ws._straight(path.parent / "seed-evidence.yaml"))
+        if (
+            seed["book"] != spec.book
+            or seed["glossary"] != sha256_file(path)
+            or seed["translations"]
+            != [row["translation"]["sha256"] for row in records[:3]]
+            or seed["raw"] != [row["raw"]["sha256"] for row in records[:3]]
+        ):
+            raise ValueError("stale reconstructed seed")
+        predecessor = seed["translations"][-1]
+        snap = {"sha256": seed["glossary"]}
+    if (
+        inputs["snapshot"] != snap["sha256"]
+        or inputs["style"] != source["files"]["style.yaml"]
+        or inputs["style"] != sha256_file(ws._straight(clone / "style.yaml"))
+        or inputs["predecessor"] != predecessor
+        or records[spec.predecessor - 1]["translation"]["sha256"] != predecessor
+        or inputs["raw"]
+        != [source["raw"][str(i)] for i in range(spec.start, spec.end + 1)]
+        or inputs["raw"] != [row["raw"]["sha256"] for row in records[spec.start - 1 :]]
+        or not re.fullmatch("[0-9a-f]{64}", inputs["glossary"])
+        or (
+            inputs["stop_list"] is not None
+            and not re.fullmatch("[0-9a-f]{64}", inputs["stop_list"])
+        )
+    ):
+        raise ValueError("wrong initial state")
+
+
+def validate_receipt(root, name, pending, data, candidate):
+    """Consume exactly one expected branch/slice and return proven operational rows."""
+    if not re.fullmatch(r"[a-z0-9_-]+/summary\.json", name):
+        raise ValueError("invalid receipt path")
+    path = ws._straight(root / name)
+    directory = path.parent
+    summary = _load(path)
+    manifest = _load(directory / "manifest.json")
+    branch = summary["branch"]
+    spec = pending.pop((summary["slice_key"], branch))
+    clone = ws._straight(directory / spec.key)
+    run_id = summary["run_id"]
+    archived = (
+        spec.group == "kl_dev"
+        and branch in {"A", "L0"}
+        and manifest["revision"] == BASELINE
+    )
+    revision = BASELINE if archived else B1 if branch == "B1" else candidate["revision"]
+    if (
+        not directory.name.startswith(spec.key + "-")
+        or str(UUID(run_id)) != run_id
+        or summary["book_slug"] != spec.book
+        or summary["group"] != spec.group
+        or (branch == "L0" and spec.group == "kl_dev" and not archived)
+        or manifest["revision"] != revision
+        or manifest["branch"] != branch
+        or manifest["run_id"] != run_id
+        or manifest.get("variant", branch if archived or branch == "B1" else None)
+        != branch
+        or manifest["manifest_digest"] != data["manifest_digest"]
+        or summary["manifest_digest"] != data["manifest_digest"]
+        or summary["input_digest"] != manifest["input_digest"]
+        or manifest["input_digest"] != _digest(manifest["inputs"])
+        or summary.get("status", "completed" if archived else None) != "completed"
+        or summary.get("trace_available", archived) is not True
+        or summary.get("error_code") is not None
+        or (directory / "failure.json").exists()
+        or (branch == "B1" and manifest.get("comparison") != "operational_fresh_mining")
+    ):
+        raise ValueError("incomplete or misbound receipt")
+    _same(manifest["slice"], asdict(spec))
+    if summary.get("variant", branch) != branch:
+        raise ValueError("misbound variant")
+    trace = _load(clone / "reports" / "runs" / run_id / "run_summary.json")
+    if (
+        trace["run_id"] != run_id
+        or trace["status"] != "completed"
+        or trace["start_at"] != "translate"
+        or trace["stop_after"] != "translate"
+        or trace.get("error_code") is not None
+    ):
+        raise ValueError("invalid trace")
+    _runtime(manifest, branch, candidate, trace, archived)
+    records = ws._prefix(clone, spec.end, spec.end + 1)
+    _inputs(root, clone, spec, data["evidence"][spec.book], manifest["inputs"], records)
+    qa = run._qa_counts(clone, spec)
+    rows = []
+    lengths = {}
+    for row, record in zip(summary["rows"], records[spec.start - 1 :], strict=True):
+        cid = record["chapter_id"]
+        raw = (clone / record["raw"]["canonical_path"]).read_text(encoding="utf8")
+        lengths[cid] = len(raw)
+        if (
+            row["book_slug"] != spec.book
+            or type(row["chapter_id"]) is not int
+            or row["chapter_id"] != cid
+            or row["branch"] != branch
+            or row.get("status", "completed" if archived else None) != "completed"
+            or type(row["raw_cjk"]) is not int
+            or row["raw_cjk"] <= 0
+            or row["raw_cjk"] != run.hybrid.count_cjk_chars(raw)
+            or (branch == "selected" and row["local_status"] != "complete")
+        ):
+            raise ValueError("incomplete chapter")
+        hashes = _artifacts(
+            directory, spec, row, clone / record["translation"]["canonical_path"]
+        )
+        rows.append(
+            dict(
+                book_slug=spec.book,
+                chapter_id=cid,
+                branch=branch,
+                raw_cjk=row["raw_cjk"],
+                local_status=row["local_status"],
+                input_digest=manifest["input_digest"],
+                manifest_digest=manifest["manifest_digest"],
+                run_id=run_id,
+                artifacts=hashes,
+                errors=qa[cid].get("error", 0),
+                label="prose",
+            )
+        )
+    tokens, seconds = _costs(summary, trace, spec, branch, lengths)
+    for row in rows:
+        row.update(agy_tokens=tokens[row["chapter_id"]], active_seconds=seconds)
+    return rows, _digest([manifest, summary, trace, rows])
+
+
+def verified_reviews(root, rows, receipts):
+    """Task 17c must verify reviewer identities, adjudication, opaque bundle order,
+    content hashes and exact run IDs against these receipt and artifact digests.
+    Return {(book,cid,branch): {stage: rating}}, plus review/evidence digest
+    only after validating independent operational/regression checks.
+    """
+    raise ValueError("authenticated review evidence unavailable")
+
+
+def development(root, candidate):
+    slices, sources, data = read_manifest(root)
+    specs = [s for s in slices if s.group == "kl_dev"]
+    proposal = _load(root / "proposal.json")
+    _same(proposal["candidate"], candidate)
+    settings = candidate["settings"]
+    config = OrchestratorConfig(workspace_root=root, **settings)
+    _same(
+        config.model_dump(
+            mode="json", exclude={"workspace_root", "run_id", "llama_url", *RUNTIME}
+        ),
+        settings,
+    )
+    if (
+        proposal["prepared_digest"] != _digest(data)
+        or candidate["revision"] != _revision()
+        or settings["start_at"] != "translate"
+        or settings["stop_after"] != "translate"
+        or settings["engine"] != "hybrid"
+        or settings["hybrid_quality_revision"] != "balanced-v1"
+        or settings["hybrid_quality_profile"] != "balanced"
+        or candidate["file_hashes"].keys() != set(RUNTIME)
+        or (
+            candidate["file_hashes"]["llama_lora"] is not None
+            and not re.fullmatch("[a-f0-9]{64}", candidate["file_hashes"]["llama_lora"])
+        )
+        or any(
+            not re.fullmatch("[0-9a-f]{64}", candidate["file_hashes"][key])
+            for key in RUNTIME[:3]
+        )
+    ):
+        raise ValueError("stale or incomplete candidate")
+    verify_sources(specs, sources, data)
+    pending = {(s.key, b): s for s in specs for b in ("A", "L0", "B1", "selected")}
+    receipts = {}
+    runs = set()
+    inputs = {}
+    rows = []
+    for name in proposal["receipts"]:
+        batch, digest = validate_receipt(root, name, pending, data, candidate)
+        receipts[name] = digest
+        run_id = batch[0]["run_id"]
+        if run_id in runs:
+            raise ValueError("reused run")
+        runs.add(run_id)
+        for row in batch:
+            key = (row["book_slug"], row["chapter_id"])
+            if inputs.setdefault(key, row["input_digest"]) != row["input_digest"]:
+                raise ValueError("unpaired inputs")
+            if row["branch"] != "B1":
+                rows.append(row)
+    if pending:
+        raise ValueError("missing development branch")
+    reviews, review_digest = verified_reviews(root, rows, receipts)
+    for row in rows:
+        trial = row["branch"] == "selected"
+        products = reviews.pop((row["book_slug"], row["chapter_id"], row["branch"]))
+        if products.keys() != (row["artifacts"].keys() if trial else {"final"}):
+            raise ValueError("unpaired review")
+        row.update(products, operational_ok=True, regressions_ok=True)
+    result = evaluate(rows, slices)
+    if (
+        reviews
+        or not result["groups"]["kl_dev"]["passed"]
+        or not re.fullmatch("[a-f0-9]{64}", review_digest)
+    ):
+        raise ValueError("development gate failed")
+    freeze = dict(
+        config_digest=_digest(candidate),
+        prepared_digest=_digest(data),
+        manifest_digest=data["manifest_digest"],
+        labels_digest=_digest(data["labels"]),
+        proposal_digest=_digest(proposal),
+        receipts=receipts,
+        scores_digest=_digest(rows),
+        review_digest=review_digest,
+    )
+    return result, freeze
+
+
+def freeze_candidate(root: Path, candidate: dict) -> str:
+    root = ws._straight(root)
+    for filename in ("candidate.json", "freeze.json"):
+        ws.check_target(ws.PROJECT_ROOT / "books", root, root / filename)
+    if any(root.glob("open-*.json")) or (root / "invalidated.json").exists():
+        raise ValueError("prior opening")
+    _, freeze = development(root, candidate)
+    _save(root / "candidate.json", candidate)
+    _save(root / "freeze.json", freeze)
+    return freeze["config_digest"]
+
+
+def check_freeze(root: Path) -> str:
+    root = ws._straight(root)
+    ws.check_target(ws.PROJECT_ROOT / "books", root, root / "check-freeze")
+    if (root / "invalidated.json").exists():
+        raise ValueError("invalidated benchmark")
+    _, expected = development(root, _load(root / "candidate.json"))
+    _same(_load(root / "freeze.json"), expected)
+    return expected["config_digest"]

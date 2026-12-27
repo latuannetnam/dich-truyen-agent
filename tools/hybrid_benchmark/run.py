@@ -18,7 +18,7 @@ from uuid import uuid4
 
 import yaml
 
-from dich_truyen_agent.orchestrator import hybrid
+from dich_truyen_agent.orchestrator import hybrid, hybrid_prompt
 from dich_truyen_agent.orchestrator.hybrid_budget import budget, prompt_tokens
 from dich_truyen_agent.orchestrator.hybrid_prompt import (
     plan_prompt,
@@ -40,7 +40,6 @@ from tools.hybrid_benchmark import workspace as ws
 from tools.hybrid_benchmark.manifest import (
     SliceSpec,
     default_slices,
-    guard_open,
     manifest_digest,
 )
 
@@ -561,7 +560,9 @@ def _config(clone, branch, env_file):
     floor, weekly, wait = cls.resolve_quota_settings(env_file=env_file)
     settings = cls.resolve_hybrid_settings(
         explicit_engine="agy" if branch == "A" else "hybrid",
-        explicit_quality_profile="balanced" if branch == "B1" else "legacy",
+        explicit_quality_profile="balanced"
+        if branch in {"B1", "selected"}
+        else "legacy",
         env_file=env_file,
     )
     return cls(
@@ -628,25 +629,8 @@ def _guard(spec, branch, source, output, frozen_digest, manifest):
     ):
         raise ValueError("slice outside approved development manifest")
     ws.check_target(source, output, output / f"event-{uuid4()}.json")
-    actual = None
-    locked = None
     if spec.group != "kl_dev" or frozen_digest is not None:
-        if not frozen_digest:
-            raise ValueError("independent slice requires freeze")
-        freeze = _load(output / "freeze.json")
-        actual = _digest(_load(output / "candidate.json"))
-        if freeze.get("invalidated") or freeze.get("config_digest") != actual:
-            raise ValueError("invalid configuration freeze")
-        locked = freeze.get("manifest_digest")
-    guard_open(
-        spec,
-        branch,
-        frozen_digest=frozen_digest,
-        actual_digest=actual or "",
-        frozen_manifest_digest=locked,
-        actual_manifest_digest=digest,
-        record_event=lambda event: _save(output / f"open-{uuid4()}.json", event),
-    )
+        raise ValueError("independent run lifecycle not yet supported")
     return digest
 
 
@@ -669,9 +653,11 @@ def _manifest(spec, branch, clone, snapshot, config, digest):
     for key in ("llama_bin", "llama_model", "llama_mtp_model", "llama_lora"):
         value = settings.pop(key)
         files[key] = (
-            sha256_file(Path(value)) if value and branch in {"L0", "B1"} else None
+            sha256_file(Path(value))
+            if value and branch in {"L0", "B1", "selected"}
+            else None
         )
-    if branch in {"L0", "B1"} and not all(
+    if branch in {"L0", "B1", "selected"} and not all(
         files[k] for k in ("llama_bin", "llama_model", "llama_mtp_model")
     ):
         raise ValueError("hybrid requires explicit server, model and MTP paths")
@@ -681,9 +667,16 @@ def _manifest(spec, branch, clone, snapshot, config, digest):
     style = yaml.safe_load((clone / "style.yaml").read_text(encoding="utf8"))
     if not isinstance(style, dict):
         style = {"name": "general", "tone": ""}
-    effective = hybrid._format_style_block(style) if branch in {"L0", "B1"} else None
+    effective = (
+        hybrid._format_style_block(style)
+        if branch in {"L0", "B1", "selected"}
+        else None
+    )
     return dict(
         variant=branch,
+        prompt_digest=sha256_file(Path(hybrid_prompt.__file__))
+        if branch == "selected"
+        else None,
         effective_style_digest=sha256(effective.encode()).hexdigest()
         if effective
         else inputs["style"],
@@ -701,7 +694,7 @@ def _manifest(spec, branch, clone, snapshot, config, digest):
         seed=None,
         reconstructed_seed=snapshot.name == "seed-0003.yaml",
         sampling=dict(temperature=0.2, top_p=0.95, top_k=64, min_p=0.05)
-        if branch in {"L0", "B1"}
+        if branch in {"L0", "B1", "selected"}
         else None,
     )
 
@@ -797,6 +790,18 @@ def run_slice(
         raise RuntimeError("benchmark failed") from exc
 
 
+def wait_seconds(trace):
+    events = trace.get("quota_wait_events")
+    wait = None
+    if isinstance(events, list):
+        waits = [
+            event.get("actual_seconds", event.get("wait_seconds")) for event in events
+        ]
+        if all(type(t) in (float, int) and t >= 0 for t in waits):
+            wait = sum(waits)
+    return wait
+
+
 def _receipt(clone, config, evidence, spec, branch, observer, outcome, elapsed):
     directory = clone / "reports" / "runs" / config.run_id
     path = ws._straight(directory / "run_summary.json")
@@ -819,19 +824,12 @@ def _receipt(clone, config, evidence, spec, branch, observer, outcome, elapsed):
     }
     if completed and translated != measured:
         raise ValueError("missing chapter translation evidence")
-    decisions = _decisions(directory, spec) if branch == "B1" else {}
+    decisions = _decisions(directory, spec) if branch in {"B1", "selected"} else {}
     mining = (trace.get("hybrid_summary") or {}).get("glossary_windows_mined") or {}
     code = getattr(outcome, "error_code", None)
     if code and not re.fullmatch("[a-z0-9_]{1,80}", code):
         code = "unknown"
-    events = trace.get("quota_wait_events")
-    wait = None
-    if isinstance(events, list):
-        waits = [
-            event.get("actual_seconds", event.get("wait_seconds")) for event in events
-        ]
-        if all(type(t) in (float, int) and t >= 0 for t in waits):
-            wait = sum(waits)
+    wait = wait_seconds(trace)
     records = ws._prefix(clone, spec.end, spec.start)
     catalog = ws._rows(clone, "chapters.yaml", spec.end)
     qa = _qa_counts(clone, spec)

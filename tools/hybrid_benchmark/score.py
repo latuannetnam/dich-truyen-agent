@@ -27,6 +27,21 @@ GROUPS = {"kl_dev": 0.8, "kl_eval": 0.8, "gz_eval": 0.9}
 HISTORICAL = {1075, 1077, 1078, 1080, 1083, 1084}
 
 
+def release_decision(
+    groups: dict[str, bool], *, coverage: int, note_count: int, invalidated: bool
+) -> bool:
+    return (
+        invalidated is False
+        and type(coverage) is int
+        and coverage == 39
+        and type(note_count) is int
+        and 0 <= note_count <= 2
+        and isinstance(groups, dict)
+        and groups.keys() == GROUPS.keys()
+        and all(value is True for value in groups.values())
+    )
+
+
 def blind(outputs: dict, *, seed: int):
     """Call with a private per-chapter seed. Only the first mapping goes to graders."""
     names = sorted(outputs)
@@ -297,5 +312,10 @@ def evaluate(rows: list[dict], slices: tuple[SliceSpec, ...]) -> dict:
             for book in sorted({s.book for s in slices})
         },
         coverage=len(pairs),
-        passed=all(m["passed"] for m in groups.values()),
+        passed=release_decision(
+            {name: m["passed"] for name, m in groups.items()},
+            coverage=len(pairs),
+            note_count=sum(m["note_count"] for m in groups.values()),
+            invalidated=False,
+        ),
     )
