@@ -24,8 +24,18 @@ def test_selected_local_stages(tmp_path, monkeypatch, route):
     body = "Gió nhẹ thổi qua đồng. " * 17
     good = "# Chương 1: Mở\n\n" + body
     messages = []
+    reads = []
+    requests = []
+    real_slot = hybrid.HybridTranslationPipeline._slot_context
+
+    def read_slot(pipe):
+        reads.append(pipe)
+        return real_slot(pipe) if len(reads) <= 2 else 7000
+
+    monkeypatch.setattr(hybrid.HybridTranslationPipeline, "_slot_context", read_slot)
 
     def translate(**kw):
+        requests.append(("translate", kw["slot_ctx"]))
         messages.append(deepcopy(kw["messages"]))
         return LocalCompletionResult(
             content=good + "あ",
@@ -37,6 +47,7 @@ def test_selected_local_stages(tmp_path, monkeypatch, route):
         )
 
     def repair(**kw):
+        requests.append(("repair", kw["slot_ctx"]))
         ok = route == "clean" or (len(messages) > 1 and route == "recover")
         return ([dict(line=3, text=body)] if ok else []), LocalCompletionResult(
             content="{}", wall_seconds=0.1, prompt_tokens=6, completion_tokens=4
@@ -47,7 +58,7 @@ def test_selected_local_stages(tmp_path, monkeypatch, route):
             translate_balanced=translate,
             repair_lines=repair,
             observed_slot_context=lambda: (
-                8000 if route == "slot" and messages else 16384
+                8000 if route == "slot" and messages else 12000
             ),
         )
 
@@ -105,33 +116,65 @@ def test_selected_local_stages(tmp_path, monkeypatch, route):
         source_clean=not state.escalated,
     )
     before = deepcopy((calls, pipe.hs, state))
-    observer.replay_selected(1, calls)
+    directory = clone / "reports" / "runs" / cfg.run_id
+    directory.mkdir(parents=True)
+    run._save(directory / "run_summary.json", dict(invocations=calls))
+    (clone / "raw.txt").write_text(raw, encoding="utf8")
+    final = clone / "final.txt"
+    final.write_text(hybrid.canonical_chapter_text(state.texts[0], 1), encoding="utf8")
+    monkeypatch.setattr(
+        run.ws,
+        "_prefix",
+        lambda *a: [
+            dict(
+                chapter_id=1,
+                translation=dict(status="completed"),
+                raw=dict(canonical_path="raw.txt"),
+            )
+        ],
+    )
+    monkeypatch.setattr(
+        run.ws, "_rows", lambda *a: [dict(translation_filename=final.name)]
+    )
+    monkeypatch.setattr(run.ws, "_record", lambda *a: final)
+    monkeypatch.setattr(run, "_qa_counts", lambda *a: {1: {}})
+    summary = run._load(
+        run._receipt(
+            clone,
+            cfg,
+            dict(manifest_digest="test", input_digest="test"),
+            SimpleNamespace(start=1, end=1, key="slice", book="book", group="kl_dev"),
+            "selected",
+            observer,
+            SimpleNamespace(status="completed"),
+            1,
+        )
+    )
+    row = summary["rows"][0]
+    assert row["local_status"] == {"slot": "not_measured", "fail": "local_failed"}.get(
+        route, "complete"
+    )
+    assert row["local_score"] is None
+    assert len(reads) == (1 if route == "clean" else 2)
+    assert requests == [("translate", 12000), ("repair", 12000)] * (
+        2 if route in {"recover", "fail"} else 1
+    )
+    assert summary["calls"] == list(map(run._call, calls))
+    assert summary["replay_calls"] == observer.replay_calls
     assert (calls, pipe.hs, state) == before
     assert not (clone / "staging").exists()
     if route == "slot":
-        assert not observer.replayed and not observer.artifacts[1]
+        assert not observer.replayed and set(observer.artifacts[1]) == {"final"}
         return
     if route != "clean":
         assert observer.replayed == {1} and messages[0] == messages[1]
         assert len(observer.replay_calls) == 2
     if route == "fail":
-        assert not observer.artifacts[1]
+        assert set(observer.artifacts[1]) == {"final"}
         return
     artifacts = observer.artifacts[1]
     assert "あ" in (clone / artifacts["normalized"]).read_text(encoding="utf8")
     assert "あ" not in (clone / artifacts["local"]).read_text(encoding="utf8")
-    artifacts["final"] = observer.save(
-        1, "final", hybrid.canonical_chapter_text(state.texts[0], 1)
-    )
-    row = dict(
-        chapter_id=1,
-        branch="selected",
-        local_replayed=route != "clean",
-        local_status="complete",
-        artifacts={k: "slice/" + v for k, v in artifacts.items()},
-    )
-    if route == "recover":
-        row["replay_proof"] = observer.selected_proofs[1]
     trace = dict(
         run_id=cfg.run_id,
         invocations=calls,

@@ -1651,7 +1651,8 @@ class HybridTranslationPipeline:
         return ChunkOutcome("fallback")
 
     def _balanced_ranges(self, state, chunks, *, local_only=False):
-        state.slot = self._slot_context()
+        if not local_only:  # Isolated replay already verified its frozen slot.
+            state.slot = self._slot_context()
         if self.observer and not local_only and self._benchmark_prompt is None:
             self.observer("balanced_inputs", self, state=state)
         plans = (
