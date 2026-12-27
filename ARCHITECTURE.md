@@ -123,6 +123,29 @@ Current versions:
     prompt token estimation (`0.90` East-Asian / `0.34` Latin), and adds
     `--llama-lora` (`DICH_TRUYEN_LLAMA_LORA`) plus `--llama-mtp-model none`
     (or `DICH_TRUYEN_LLAMA_MTP_MODEL=none`) toggle support.
+  - **v2.11.3:** Adds opt-in `--hybrid-quality-profile <legacy|balanced>`
+    (`DICH_TRUYEN_HYBRID_QUALITY_PROFILE`, revisions `legacy-v2112` and
+    `balanced-v1`; `--engine agy` remains the global default and `legacy`
+    remains the hybrid default until cross-book acceptance passes). Preserves
+    explicit `--hybrid-chunk-threshold` / `--hybrid-chunk-target` provenance
+    (`*_explicit` flags) and override history across pause/`--resume` and
+    bidirectional `hybrid <-> agy` engine switches, while legacy runs missing
+    profile fields decode to `legacy-v2112`. Adds single-render prompt
+    budgeting (`hybrid_budget.py`) with `finish_reason`/`truncated`
+    enforcement, region-scoped name/alias collision detection (`hybrid_terms.py`,
+    blocking on `glossary_alias_collision`), unified `QualityDecision`
+    (`hybrid_policy.py`), bounded source-range splitting and adaptive
+    scene-aware chunking (`hybrid_chunks.py`), single-render balanced
+    prompt/craft/tail packaging (`hybrid_prompt.py`), rare-name balanced mining
+    with stop-list protection (`hybrid_glossary.py`), `hybrid-quality.jsonl`
+    telemetry, and transactional `reports/hybrid-quality-warnings.yaml`
+    persistence in `PromotionTargetWrite`. Adds isolated cross-book benchmark
+    harness (`tools/hybrid_benchmark/`) covering 39 `tien_hiep` chapters across
+    *Kiếm Lai* (17 dev + 12 eval) and *Cẩu Tại* (10 eval); benchmark evidence is
+    scoped to `tien_hiep` only and does not generalize to other genres. Rollback
+    uses `--hybrid-quality-profile legacy` on new runs or valid `--resume`
+    without downgrading promoted chapters. See
+    [2026-12-26-v2113-hybrid-balanced-quality-design.md](docs/superpowers/specs/2026-12-26-v2113-hybrid-balanced-quality-design.md).
 
 
 Versioned changes must update:

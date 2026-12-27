@@ -308,3 +308,18 @@ def test_cli_tty_quota_pause_without_pending_approval_does_not_prompt(
         assert outcome.error_code == "quota_weekly_floor"
         assert mock_input.call_count == 0
         assert mock_orch.resume.call_count == 0
+
+
+def test_cli_orchestrate_help_exposes_hybrid_quality_profile_opt_in() -> None:
+    from dich_truyen_agent.cli import build_parser
+
+    proc = run_cli("orchestrate", "--help")
+    assert proc.returncode == 0
+    assert "--hybrid-quality-profile" in proc.stdout
+    assert "{legacy,balanced}" in proc.stdout
+    assert "--engine" in proc.stdout
+    assert "{agy,hybrid}" in proc.stdout
+
+    args = build_parser().parse_args(["orchestrate", "--workspace", "ws"])
+    assert args.engine is None
+    assert args.hybrid_quality_profile is None

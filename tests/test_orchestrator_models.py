@@ -171,8 +171,8 @@ def test_package_version_and_quota_validation(tmp_path: Path) -> None:
     import dich_truyen_agent
     from dich_truyen_agent.models import CrawlSettings, TranslationSettings
 
-    assert dich_truyen_agent.__version__ == "2.11.2"
-    assert CrawlSettings().user_agent == "dich-truyen-agent/2.11.2"
+    assert dich_truyen_agent.__version__ == "2.11.3"
+    assert CrawlSettings().user_agent == "dich-truyen-agent/2.11.3"
     assert TranslationSettings().glossary_snapshot_interval == 50
 
     with pytest.raises(ValueError):
@@ -446,3 +446,27 @@ def test_quality_policy_provenance(tmp_path, monkeypatch):
         ]
         == "balanced-v1"
     )
+
+
+def test_v2113_metadata_and_old_policy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import dich_truyen_agent
+    from dich_truyen_agent.models import CrawlSettings
+    from dich_truyen_agent.orchestrator.models import resolve_quality_policy
+
+    monkeypatch.delenv("DICH_TRUYEN_HYBRID_QUALITY_PROFILE", raising=False)
+    env = tmp_path / ".env"
+    env.write_text("", encoding="utf-8")
+
+    assert dich_truyen_agent.__version__ == "2.11.3"
+    assert CrawlSettings().user_agent == "dich-truyen-agent/2.11.3"
+    assert OrchestratorConfig(workspace_root=tmp_path).engine == "agy"
+    assert (
+        OrchestratorConfig.resolve_hybrid_settings(env_file=env)[
+            "hybrid_quality_profile"
+        ]
+        == "legacy"
+    )
+    assert resolve_quality_policy({}, {})["hybrid_quality_profile"] == "legacy"
+    assert resolve_quality_policy({}, {})["hybrid_quality_revision"] == "legacy-v2112"
