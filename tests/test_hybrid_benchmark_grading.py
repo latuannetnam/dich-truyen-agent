@@ -117,3 +117,14 @@ def test_response_tampering(tmp_path, monkeypatch):
     path.write_text(json.dumps(record))
     with pytest.raises(ValueError):
         g.verify(root, rows, receipts)
+
+
+@pytest.mark.parametrize("note", [False, True])
+def test_unrequested_judge(tmp_path, monkeypatch, note):
+    root, rows, receipts = fake(tmp_path, monkeypatch, note)
+    for role in ("first", "second"):
+        respond(root, role, str(uuid4()), note=note)
+    with pytest.raises(ValueError):
+        respond(root, "judge", str(uuid4()), note=note)
+    assert not list((root / "reviews-dev").glob("*-judge.json"))
+    g.verify(root, rows, receipts)

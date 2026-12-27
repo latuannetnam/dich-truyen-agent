@@ -102,6 +102,7 @@ def passes_group(group: str, metrics: dict) -> bool:
     return (
         m.get("complete") is True
         and m.get("operational_ok") is True
+        and m.get("failed_notes", 0) == 0
         and m["errors"] == 0
         and 7.5 <= m["local"] <= 10
         and 8 <= m["hybrid"] <= 10
@@ -117,7 +118,7 @@ def _score_product(product, note):
         if (
             product.get("status") != "note_checked"
             or any(product.get(k) is not None for k in ("reviews", "values", "score"))
-            or not all(product.get(k) is True for k in NOTE_CHECKS)
+            or not all(type(product.get(k)) is bool for k in NOTE_CHECKS)
         ):
             raise ValueError("incomplete note review")
         return None, 0
@@ -161,6 +162,8 @@ def _pair(rows, spec, cid, digest):
     scores = {k: _score_product(v, note) for k, v in products.items()}
     return dict(
         note=note,
+        failed_note=note
+        and any(not product[k] for product in products.values() for k in NOTE_CHECKS),
         cjk=trial["raw_cjk"],
         warnings=trial.get("warnings", 0),
         cost=trial["agy_tokens"],
@@ -190,6 +193,7 @@ def _metrics(pairs, expected):
         expected=expected,
         complete=len(pairs) == expected,
         note_count=len(pairs) - len(prose),
+        failed_notes=total("failed_note"),
         scored=len(prose),
         errors=total("errors"),
         qa_warnings=total("warnings"),

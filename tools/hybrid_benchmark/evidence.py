@@ -710,6 +710,12 @@ def evaluate_all(root, candidate):
     _apply_reviews(rows, reviews)
     _same(check_freeze(root), _digest(candidate))
     result = _report(dev + rows, slices)
+    result.update(
+        candidate_digest=_digest(candidate),
+        freeze_digest=_digest(freeze),
+        development_review_digest=freeze["review_digest"],
+        independent_review_digest=digest,
+    )
     if result["coverage"] != 39:
         raise ValueError("incomplete release evaluation")
     return result

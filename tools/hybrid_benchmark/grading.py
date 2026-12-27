@@ -175,6 +175,18 @@ def _responses(directory, bundle, binding, submission=None):
     challenge = bundle["challenge"]
     for role in ROLES:
         path = ws._straight(directory / f"{challenge}-{role}.json")
+        if (
+            role == "judge"
+            and (submission or path.exists())
+            and (
+                bundle["label"] != "prose"
+                or not any(
+                    score.needs_adjudication(results[0][k], results[1][k])
+                    for k in results[0]
+                )
+            )
+        ):
+            raise ValueError("unsolicited adjudication")
         if submission and submission[0] == role:
             response = submission[1]
             current = _validate(response, bundle, seen)
@@ -235,9 +247,10 @@ def verify(root, rows, receipts, scope="dev"):
             branch, stage = product.split("/")
             a, b, *judge = [r[name] for r in responses]
             if bundle["label"] == "author_note":
-                if not all(a.values()) or not all(b.values()):
-                    raise ValueError("failed mandatory note check")
-                rating = dict(status="note_checked", **a)
+                rating = dict(
+                    status="note_checked",
+                    **{k: a[k] and b[k] for k in score.NOTE_CHECKS},
+                )
             else:
                 rating = dict(reviews=[a, b])
                 if score.needs_adjudication(a, b) and judge:

@@ -765,7 +765,10 @@ def test_freeze_provenance(tmp_path, monkeypatch):
         ev.check_freeze(root)
 
 
-def test_evaluate_all_cli_with_sealed_openings(rows, tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("failed_note", [False, True])
+def test_evaluate_all_cli_with_sealed_openings(
+    failed_note, rows, tmp_path, monkeypatch, capsys
+):
     from tools.hybrid_benchmark import evidence as ev, lifecycle, grading
     from uuid import uuid4
 
@@ -774,11 +777,13 @@ def test_evaluate_all_cli_with_sealed_openings(rows, tmp_path, monkeypatch, caps
     monkeypatch.setattr(ws, "PROJECT_ROOT", tmp_path)
     candidate = {"revision": "fake"}
     run._save(root / "proposal.json", {"candidate": candidate})
-    run._save(root / "freeze.json", {"fake": 1})
+    run._save(root / "freeze.json", {"review_digest": "f" * 64})
     monkeypatch.setattr(ev, "check_freeze", lambda root: run._digest(candidate))
     monkeypatch.setattr(ev, "read_manifest", lambda root: (SLICES, {}, {}))
     monkeypatch.setattr(
-        ev, "_scored_dev", lambda root, candidate: ({}, {"fake": 1}, rows[:51])
+        ev,
+        "_scored_dev",
+        lambda root, candidate: ({}, {"review_digest": "f" * 64}, rows[:51]),
     )
     monkeypatch.setattr(ev, "_revision", lambda: "fake")
     monkeypatch.setattr(
@@ -844,6 +849,8 @@ def test_evaluate_all_cli_with_sealed_openings(rows, tmp_path, monkeypatch, caps
             else dict(review(8), findings=[])
         )
         for role in ("first", "second"):
+            if failed_note and role == "second" and data["label"] == "author_note":
+                rating["numbers"] = False
             grading.register(
                 root,
                 "eval",
@@ -854,8 +861,13 @@ def test_evaluate_all_cli_with_sealed_openings(rows, tmp_path, monkeypatch, caps
                     ratings=dict.fromkeys(data["texts"], rating),
                 ),
             )
-    assert execute("evaluate") == 0
-    assert "coverage=39 passed=1" in capsys.readouterr().out
+    assert execute("evaluate") == (3 if failed_note else 0)
+    report = run._load(next(root.glob("evaluation-*.json")))
+    assert report["groups"]["gz_eval"]["failed_notes"] == (2 if failed_note else 0)
+    assert report["candidate_digest"] == run._digest(candidate)
+    assert report["development_review_digest"] == "f" * 64
+    assert len(report["independent_review_digest"]) == 64
+    assert f"coverage=39 passed={int(not failed_note)}" in capsys.readouterr().out
     rows[-2]["errors"] = 1
     assert execute("evaluate") == 2
     rows[-2]["errors"] = 0
