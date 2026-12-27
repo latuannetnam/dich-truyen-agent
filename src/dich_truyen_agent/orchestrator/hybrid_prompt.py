@@ -48,12 +48,16 @@ def note_clause(note: str | None) -> str | None:
     ):
         return None
     # Accept only a complete relation or identity with a named complement.
-    if match := re.fullmatch(
-        r"(?i:(?:là )?(?:sư phụ|đệ tử|sư huynh|sư muội|cha|mẹ|con trai|con gái|anh trai|em gái|biệt danh|tên thật|thân phận|chưởng môn)(?: của| là)?)"
-        r"((?: [^\W\d_]+)+)",
-        clause,
-    ):
-        if all(word[0].isupper() for word in match[1].split()):
+    name = r"(?: [^\W\d_]+)+"
+    relation = r"(?i:(?:là )?(?:sư phụ|đệ tử|sư huynh|sư muội|cha|mẹ|con trai|con gái|anh trai|em gái|chưởng môn)(?: của)?)"
+    identity = rf"(?i:biệt danh|tên thật|thân phận)(?: của({name}))? là"
+    if match := re.fullmatch(rf"(?:{relation}|{identity})({name})", clause):
+        if all(
+            word[0].isupper()
+            for group in match.groups()
+            if group
+            for word in group.split()
+        ):
             return clause
     return None
 

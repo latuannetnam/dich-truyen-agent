@@ -267,6 +267,11 @@ def _load_shared_craft_rules() -> str:
     return rules
 
 
+def legacy_prompt_tail(text: str) -> str:
+    """The legacy template strips only outer whitespace."""
+    return text.strip()
+
+
 def _format_style_block(
     style_data: dict[str, Any], *, shared_craft: bool = True
 ) -> str:
@@ -798,10 +803,8 @@ class LlamaServerRunner:
         ]
         if not use_static_glossary and glossary_context_text.strip():
             user_parts.append(f"### Glossary Context\n{glossary_context_text.strip()}")
-        if prev_tail_text.strip():
-            user_parts.append(
-                f"### Ngữ cảnh liền trước (prev_tail)\n{prev_tail_text.strip()}"
-            )
+        if rendered_tail := legacy_prompt_tail(prev_tail_text):
+            user_parts.append(f"### Ngữ cảnh liền trước (prev_tail)\n{rendered_tail}")
         user_parts.append(f"### Nguyên tác tiếng Trung\n{raw_text.strip()}")
         user_content = "\n\n".join(user_parts)
 

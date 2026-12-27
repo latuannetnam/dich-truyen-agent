@@ -273,3 +273,69 @@ def test_b2b_frozen_inputs(wei_ctx):
             row["effective_style_digest"]
             == sha256(row["messages"][0]["content"].encode()).hexdigest()
         )
+
+
+@pytest.mark.parametrize("label", ["Tên thật", "Biệt danh", "Thân phận"])
+def test_identity_requires_predicate(label):
+    from dich_truyen_agent.orchestrator.hybrid_prompt import note_clause
+
+    for fragment in (f"{label} của A", f"{label} của A/B", f"{label} là"):
+        assert note_clause(fragment) is None
+    for complete in (f"{label} của A là Ngụy Bách", f"{label} là Ngụy Bách"):
+        assert note_clause(complete) == complete
+
+
+def test_specific_lock_overrides_custom_style(wei_ctx):
+    messages = render_balanced(
+        raw="魏檗",
+        style=dict(name="tien_hiep", guidelines=["Mặc định gọi là hắn"]),
+        terms=select_glossary("魏檗", wei_ctx),
+        tail="",
+        chapter=4,
+        continuation=False,
+    )
+    assert "Mặc định gọi là hắn" in messages[0]["content"]
+    assert "Luôn ưu tiên khóa riêng từng nhân vật" in messages[0]["content"]
+    assert "ngôi kể: y" in messages[1]["content"]
+
+
+def test_tail_review_requires_exact_observation(tmp_path):
+    from tools.hybrid_benchmark.run import StageCollector, tail_suspect
+
+    tail = " " + "a" * 101 + "\n"
+    assert not tail_suspect(tail, tail.strip())
+    assert not tail_suspect("a" * 99, tail)
+    obs = StageCollector(tmp_path, "fake")
+    obs("chapter", None, chapter=1, raw="雨", chunks=["雨"], tail="b" * 2500)
+    (tmp_path / "artifact").write_text(tail, encoding="utf8")
+    obs.artifacts[1] = dict(local="artifact", final="artifact")
+    assert obs.tail_review(1) == dict(local=None, final=None)
+    obs("local_tail", None, tail=tail)
+    assert obs.tail_review(1) == dict(local=True, final=True)
+    obs("whole_agy", None, chapter=1)
+    assert obs.tail_review(1) == dict(local=True, final=None)
+    obs("local_tail", None, tail="a" * 99)
+    assert obs.tail_review(1) == dict(local=None, final=None)
+
+
+def test_observed_rendered_boundary(wei_ctx):
+    from types import SimpleNamespace
+    from tools.hybrid_benchmark.run import _b1_prompt, rendered_tail
+
+    tail = "  Lời <cũ> & mới. " * 17 + "\n"
+    state = SimpleNamespace(cid=4, ctx=wei_ctx, style={}, tail=tail, slot=16384)
+    msgs, _ = _b1_prompt(
+        state, SimpleNamespace(continuation=False, cjk_count=2), "魏檗", "Ngụy Bách"
+    )
+    assert rendered_tail(msgs) == tail.strip()
+    messages = render_balanced(
+        chapter=4,
+        continuation=False,
+        style={},
+        tail=tail,
+        raw="魏檗",
+        terms=select_glossary("魏檗", wei_ctx),
+    )
+    assert rendered_tail(messages) == tail
+    messages[1]["content"] = "warm"
+    assert rendered_tail(messages) is None

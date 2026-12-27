@@ -81,6 +81,7 @@ from dich_truyen_agent.orchestrator.runners.llama_server import (
     LlamaServerRunner,
     LlamaServerUnavailableError,
     _format_style_block,
+    legacy_prompt_tail,
 )
 from dich_truyen_agent.orchestrator.session_budget import count_cjk_chars
 from dich_truyen_agent.orchestrator.tracer import ActivityTracer
@@ -866,6 +867,8 @@ class HybridTranslationPipeline:
         resume_attempt: int | None = None,
         snapshot_interval: int = 50,
     ) -> tuple[bool, dict[str, Any] | None]:
+        if self.observer:
+            self.observer("whole_agy", self, chapter=chapter_id)
         if self.balanced:
             self._check_previous_collision(self._state)
         if self.agy_runner is None:
@@ -1502,6 +1505,8 @@ class HybridTranslationPipeline:
                     else "translate",
                     res=result,
                 )
+                if self.observer and not part.continuation:
+                    self.observer("rendered_tail", self, messages=messages)
                 cut = is_cut(result)
                 candidate = result.content
             else:
@@ -1709,6 +1714,10 @@ class HybridTranslationPipeline:
             raw_text=chunk_raw,
         )
         if self.observer:
+            if not is_cont:
+                self.observer(
+                    "local_tail", self, tail=legacy_prompt_tail(prev_chunk_tail)
+                )
             self.observer("normalized", self, text=text)
         ver = verify_chunk_translation(
             chunk_raw,

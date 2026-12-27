@@ -6,6 +6,7 @@ from contextlib import contextmanager
 from copy import copy
 from dataclasses import asdict
 from hashlib import sha256
+from html import unescape
 import inspect
 import json
 from pathlib import Path
@@ -21,7 +22,6 @@ from dich_truyen_agent.orchestrator import hybrid
 from dich_truyen_agent.orchestrator.hybrid_budget import budget, prompt_tokens
 from dich_truyen_agent.orchestrator.hybrid_prompt import (
     plan_prompt,
-    accepted_tail,
     select_glossary,
     render_balanced,
     PromptGlossary,
@@ -268,9 +268,32 @@ def b2b_prompts(*, ctx, raw, style, **region):
     return rows
 
 
+MIN_ECHO_CHARS = 100
+
+
+def rendered_tail(messages):
+    """Extract only unambiguous bounded context from the actual first local prompt."""
+    user = messages[1]["content"]
+    if user.startswith("### chapter_id:"):
+        start, end = (
+            "### Ngữ cảnh liền trước (prev_tail)\n",
+            "\n\n### Nguyên tác tiếng Trung\n",
+        )
+        decode = False
+    else:
+        start, end = "\n<tail>\n", "\n</tail>\n\n<source>\n"
+        decode = True
+    if user.count(start) != 1 or user.count(end) != 1:
+        return None
+    tail, found, _ = user.partition(start)[2].partition(end)
+    if not found:
+        return None
+    return unescape(tail) if decode else tail
+
+
 def tail_suspect(tail: str, text: str) -> bool:
     """Exact long echo requires isolated review, never alter the candidate."""
-    return len(tail.strip()) >= 100 and tail.strip() in text
+    return len(tail) >= MIN_ECHO_CHARS and tail in text
 
 
 def _b1_prompt(state, part, raw, compact):
@@ -294,12 +317,30 @@ class StageCollector:
         self.root = root
         self.book = book
         self.artifacts = defaultdict(dict)
+        self.tails = {}
+        self.whole_agy = set()
         self.pending = {}
         self.attempts = defaultdict(int)
         self.replay_calls = []
         self.replaying = False
         self.replayed = set()
         self.meta = {}
+
+    def tail_review(self, cid):
+        # Only a local artifact provides evidence of a covered generation path.
+        result = dict(local=None, final=None)
+        tail = self.tails.get(cid)
+        artifacts = self.artifacts[cid]
+        if not tail or len(tail) < MIN_ECHO_CHARS or "local" not in artifacts:
+            return result
+        for key in result:
+            if key == "final" and (cid in self.whole_agy or cid in self.replayed):
+                continue
+            if key in artifacts:
+                result[key] = tail_suspect(
+                    tail, (self.root / artifacts[key]).read_text(encoding="utf8")
+                )
+        return result
 
     def save(self, cid, stage, text):
         path = record_stage(
@@ -312,6 +353,8 @@ class StageCollector:
             cid = self.cid = data["chapter"]
             self.attempts[cid] += 1
             self.artifacts[cid] = {}
+            self.tails.pop(cid, None)
+            self.whole_agy.discard(cid)
             self.spans = (
                 []
                 if getattr(pipe, "balanced", False)
@@ -321,6 +364,12 @@ class StageCollector:
             self.after = []
             self.inputs = data
             self.meta = {}
+        elif event == "whole_agy":
+            self.whole_agy.add(data["chapter"])
+        elif event == "local_tail":
+            self.tails[self.cid] = data["tail"]
+        elif event == "rendered_tail":
+            self.tails[self.cid] = rendered_tail(data["messages"])
         elif event == "balanced_chapter":
             if data["chapter"] != self.cid:
                 raise ValueError("unexpected balanced chapter")
@@ -745,17 +794,10 @@ def _receipt(clone, config, evidence, spec, branch, observer, outcome, elapsed):
         observer.replay()
         replay_time = monotonic() - replay_start
     rows = []
-    previous = ws._record(
-        clone,
-        records[spec.predecessor - 1]["translation"],
-        "translations",
-        catalog[spec.predecessor - 1]["translation_filename"],
-    ).read_text(encoding="utf8")
     for rec in records[spec.start - 1 :]:
         cid = rec["chapter_id"]
 
         artifacts = observer.artifacts[cid]
-        tail = accepted_tail(previous, chapter_boundary=True)
         promoted = rec["translation"]["status"] == "completed"
         if promoted:
             if stopped:
@@ -766,8 +808,9 @@ def _receipt(clone, config, evidence, spec, branch, observer, outcome, elapsed):
                 "translations",
                 catalog[cid - 1]["translation_filename"],
             )
-            previous = path.read_text(encoding="utf8")
-            artifacts["final"] = observer.save(cid, "final", previous)
+            artifacts["final"] = observer.save(
+                cid, "final", path.read_text(encoding="utf8")
+            )
             chapter_status = "completed"
         else:
             if completed:
@@ -798,14 +841,7 @@ def _receipt(clone, config, evidence, spec, branch, observer, outcome, elapsed):
                 raw_cjk=hybrid.count_cjk_chars(raw),
                 local_status=status,
                 local_score=None,
-                tail_echo_review=[
-                    key
-                    for key in ("local", "final")
-                    if key in artifacts
-                    and tail_suspect(
-                        tail, (clone / artifacts[key]).read_text(encoding="utf8")
-                    )
-                ],
+                tail_echo_review=observer.tail_review(cid),
                 local_replayed=cid in observer.replayed,
                 artifacts={
                     key: f"{clone.name}/{path}" for key, path in artifacts.items()
