@@ -905,11 +905,19 @@ def run_b2c(*, book, raw, ctx, tone, role_errors: Callable):
             **overrides,
         )
         variants[label] = hybrid.plan_chapter(raw, ctx, cfg, tone=tone)
+    # Use one source mask even when a divider is internal in one arm
+    # and separates two spans in another.
+    prose = {i for i, char in enumerate(raw) if char.isalnum()}
+    for plans in variants.values():
+        for part in plans:
+            for marker in (*part.markers, part.boundary_after):
+                if marker is not None:
+                    prose.difference_update(range(marker.start, marker.end))
     rows = []
     for variant, plans in variants.items():
         errors = list(role_errors(variant, tuple(plans)))
-        if any(type(i) is not int or not 0 <= i < len(raw) for i in errors):
-            raise ValueError("role error outside source")
+        if any(type(i) is not int or i not in prose for i in errors):
+            raise ValueError("role error outside source prose")
         rows.append(
             dict(
                 book_slug=book,
@@ -931,4 +939,8 @@ def run_b2c(*, book, raw, ctx, tone, role_errors: Callable):
                 ],
             )
         )
+        if sum(len(chunk["role_errors"]) for chunk in rows[-1]["chunks"]) != len(
+            errors
+        ):
+            raise ValueError("role error coverage mismatch")
     return rows

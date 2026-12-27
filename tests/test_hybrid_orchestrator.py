@@ -3361,21 +3361,37 @@ def test_balanced_short_chapter_tail(tmp_path, size):
 def test_b2c_synthetic_regions():
     from tools.hybrid_benchmark.run import run_b2c
     from dich_truyen_agent.models import GlossaryContext
+    from dich_truyen_agent.orchestrator.hybrid_chunks import rebuild_source
 
-    raw = ("甲" * 100 + "。\n") * 60
-    rows = run_b2c(
-        book="fake",
-        raw=raw,
-        ctx=GlossaryContext(chapter_id=7, terms={}),
-        tone="modern",
-        role_errors=lambda variant, plans: [plans[-1].start],
+    raw = (
+        ("甲" * 100 + "。\n") * 32 + "---\n" + ("乙" * 100 + "。\n") * 36 + "***\n丙。"
     )
-    assert [r["chunk_count"] for r in rows] == [1, 3, 2]
+    offsets = [0, raw.index("乙"), raw.index("丙")]
+    inputs = dict(
+        book="fake", raw=raw, ctx=GlossaryContext(chapter_id=7, terms={}), tone="modern"
+    )
+
+    def review(variant, plans):
+        assert rebuild_source(raw, list(plans)) == raw
+        return offsets
+
+    rows = run_b2c(**inputs, role_errors=review)
+    assert [r["chunk_count"] for r in rows] == [2, 4, 2]
+    assert rows[-1]["chunks"][0]["boundary_after"]["start"] == raw.index("---")
     for row in rows:
         assert row["source_span"] == [0, len(raw)]
-        assert row["role_errors"] == [row["chunks"][-1]["source_span"][0]]
+        assert row["role_errors"] == offsets
+        assert [i for chunk in row["chunks"] for i in chunk["role_errors"]] == offsets
         assert row["chunks"][0]["reason"] in {
             "threshold",
             "explicit_target",
             "adaptive",
         }
+        for marker in ("---", "***"):
+            with pytest.raises(ValueError, match="outside source prose"):
+                run_b2c(
+                    **inputs,
+                    role_errors=lambda variant, plans: (
+                        [raw.index(marker)] if variant == row["variant"] else []
+                    ),
+                )
