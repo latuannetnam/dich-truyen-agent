@@ -6,7 +6,7 @@ from dich_truyen_agent.orchestrator.hybrid_prompt import (
     plan_prompt,
 )
 from dich_truyen_agent.orchestrator.hybrid_budget import prompt_tokens
-from tools.hybrid_benchmark.run import b2a_pair
+from tools.hybrid_benchmark.run import b2a_pair, run_b2a_pair
 
 
 @pytest.fixture
@@ -93,7 +93,9 @@ def test_large_required_and_context_reduction(wei_ctx, archaic_style):
 
 def test_b2a_only_reorders(wei_ctx):
     raw = "魏檗笑道。"
-    before, after = b2a_pair(
+    measured, _ = plan_prompt(
+        slot=16384,
+        cjk=4,
         chapter=4,
         continuation=False,
         style=dict(name="do_thi"),
@@ -101,10 +103,15 @@ def test_b2a_only_reorders(wei_ctx):
         raw=raw,
         terms=select_glossary(raw, wei_ctx),
     )
+    before, after = b2a_pair(measured)
+    assert after is measured
     assert before[0] == after[0] and "tiểu cô nương" not in str(after)
     a, b = before[1]["content"], after[1]["content"]
     assert a.index("Ngụy Bách") < a.index(raw) and b.index(raw) < b.index("Ngụy Bách")
-    assert sorted(a.splitlines()) == sorted(b.splitlines())
+    source = f"<source>\n{raw}\n</source>"
+    prefix, rest = b.split(source + "\n\n")
+    table, suffix = rest.split("</glossary>")
+    assert a == prefix + table + "</glossary>\n\n" + source + suffix
 
 
 def test_archived_b1_and_cache_region(wei_ctx):
@@ -133,3 +140,70 @@ def test_nested_lock_is_never_displaced(wei_ctx):
     )
     terms = select_glossary("魏檗剑", wei_ctx, cap=1)
     assert "魏檗剑" in terms.required[0] and "Ngụy Bấn" in terms.required[1]
+
+
+@pytest.mark.parametrize(
+    "cache,details,expected",
+    [
+        (0, {}, None),
+        (0, {"cached_tokens": 0}, 0),
+        (False, {}, None),
+        (None, {}, None),
+        (17, {}, 17),
+    ],
+)
+def test_b2a_records_pruned_pair(wei_ctx, archaic_style, cache, details, expected):
+    from types import SimpleNamespace
+
+    raw = "魏檗"
+    region = dict(
+        chapter=4,
+        continuation=True,
+        style=archaic_style,
+        tail="x",
+        raw=raw,
+        terms=select_glossary(raw, wei_ctx),
+    )
+    small = render_balanced(
+        **{
+            **region,
+            "style": dict(name="tien_hiep"),
+            "terms": select_glossary(raw, wei_ctx, cap=1),
+        }
+    )
+    slot = prompt_tokens(small) + 1024
+    calls = {}
+
+    def runner_for(arm):
+        def translate(**kwargs):
+            calls[arm] = kwargs
+            return SimpleNamespace(
+                prompt_tokens=128,
+                cached_tokens=cache if arm == "before" else 19,
+                raw_usage=dict(prompt_tokens_details=details),
+            )
+
+        return SimpleNamespace(translate_balanced=translate)
+
+    rows = run_b2a_pair(
+        runner_for=runner_for, book="fake", start=8, slot=slot, cjk=2, **region
+    )
+    assert [row["placement"] for row in rows] == ["before", "after"]
+    assert [row["cached_tokens"] for row in rows] == [expected, 19]
+    assert all(
+        row["source_span"] == [8, 10]
+        and row["chapter_id"] == 4
+        and row["book_slug"] == "fake"
+        for row in rows
+    )
+    assert calls["after"].pop("messages") == small
+    assert calls["before"].pop("messages") == b2a_pair(small)[0]
+    assert (
+        calls["before"]
+        == calls["after"]
+        == dict(slot_ctx=slot, cjk=2, chars=2, max_tokens=512)
+    )
+    with pytest.raises(ValueError, match="budget"):
+        run_b2a_pair(
+            runner_for=runner_for, book="fake", start=8, slot=slot - 1, cjk=2, **region
+        )

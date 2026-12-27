@@ -17,7 +17,7 @@ from uuid import uuid4
 
 from dich_truyen_agent.orchestrator import hybrid
 from dich_truyen_agent.orchestrator.hybrid_budget import budget, prompt_tokens
-from dich_truyen_agent.orchestrator.hybrid_prompt import render_balanced
+from dich_truyen_agent.orchestrator.hybrid_prompt import plan_prompt
 from dich_truyen_agent.orchestrator.models import OrchestratorConfig
 from dich_truyen_agent.orchestrator.orchestrator import BookOrchestrator
 from dich_truyen_agent.qa import run_qa_check
@@ -159,9 +159,8 @@ def _spans(raw, chunks):
     return spans
 
 
-def b2a_pair(**region):
+def b2a_pair(after):
     """Offline placement control. Swap only the two delimited data blocks."""
-    after = render_balanced(**region)
     user = after[1]["content"]
     prefix, body = user.split("<source>\n", 1)
     source, rest = body.split("\n\n<glossary>\n", 1)
@@ -170,6 +169,57 @@ def b2a_pair(**region):
         prefix + "<glossary>\n" + table + "</glossary>\n\n<source>\n" + source + suffix
     )
     return [after[0].copy(), dict(role="user", content=moved)], after
+
+
+def run_b2a_pair(
+    *, runner_for: Callable, book: str, start: int, slot: int, cjk: int, **region
+):
+    """Offline fixture adapter. Supply independent, identically primed runners.
+
+    Return paired per-region telemetry only. No CLI, workspace, or server startup.
+    """
+    measured, planned = plan_prompt(slot=slot, cjk=cjk, **region)
+    before, after = b2a_pair(measured)
+    if not planned.fits or prompt_tokens(before) != planned.prompt:
+        raise ValueError("B2a requires a shared fitting budget")
+    chars = len(region["raw"])
+    rows = []
+    for placement, messages in (("before", before), ("after", after)):
+        result = runner_for(placement).translate_balanced(
+            messages=messages,
+            slot_ctx=slot,
+            cjk=cjk,
+            chars=chars,
+            max_tokens=planned.max_tokens,
+        )
+        prompt = getattr(result, "prompt_tokens", None)
+        cached = getattr(result, "cached_tokens", None)
+        # The runner fills absent counters with zero. Only trust a zero
+        # when the raw backend usage explicitly confirms it.
+        raw = getattr(result, "raw_usage", None) or {}
+        details = raw.get("prompt_tokens_details")
+        reported = details.get("cached_tokens") if isinstance(details, dict) else None
+        if type(prompt) is not int or prompt <= 0:
+            prompt = None
+        if (
+            prompt is None
+            or type(cached) is not int
+            or not 0 <= cached <= prompt
+            or (cached == 0 and not (type(reported) is int and reported == 0))
+        ):
+            cached = None
+        rows.append(
+            dict(
+                book_slug=book,
+                chapter_id=region["chapter"],
+                source_span=[start, start + chars],
+                placement=placement,
+                input_tokens=prompt,
+                cached_tokens=cached,
+                cache_hit_ratio=cached / prompt if cached is not None else None,
+            )
+        )
+    return rows
 
 
 def _b1_prompt(state, part, raw, compact):
