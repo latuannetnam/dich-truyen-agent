@@ -106,12 +106,16 @@ def _resume(clone, config, observer, pause):
         raise ValueError("missing resumable checkpoint")
     saved = _load(clone.parent / pause["receipt"])
     ev._same(_digest(saved), pause["receipt_digest"])
+    if saved.get("branch") == "selected":
+        observer.replay_calls.extend(saved["replay_calls"])
     for row in saved["rows"]:
         cid = row["chapter_id"]
         observer.attempts[cid] = pause["attempts"].get(str(cid), 0)
         if row["status"] == "completed":
             if row["local_replayed"] is True:
                 observer.replayed.add(cid)
+                if "replay_proof" in row:
+                    observer.selected_proofs[cid] = row["replay_proof"]
             observer.artifacts[cid] = {
                 k: Path(v).relative_to(clone.name).as_posix()
                 for k, v in row["artifacts"].items()

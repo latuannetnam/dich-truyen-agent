@@ -14,6 +14,7 @@ from uuid import UUID, uuid4
 import yaml
 
 from dich_truyen_agent.orchestrator import hybrid_prompt
+from dich_truyen_agent.orchestrator.hybrid_quality import is_scene_divider_line
 from dich_truyen_agent.orchestrator.models import OrchestratorConfig, RunPolicy
 from dich_truyen_agent.storage import sha256_file
 from tools.hybrid_benchmark import run, workspace as ws
@@ -194,7 +195,8 @@ def _costs(summary, trace, spec, branch, lengths):
             if cid is None:
                 raise ValueError("missing translation key")
             if call["status"] == "completed" or (
-                branch == "A"
+                branch in {"A", "selected"}
+                and backend == "agy"
                 and phase == "chapter_translation"
                 and call["status"] == "promoted"
             ):
@@ -219,7 +221,10 @@ def _costs(summary, trace, spec, branch, lengths):
             tokens[cid if cid is not None else spec.start] += (
                 call["input_tokens"] + call["output_tokens"]
             )
-    if branch == "selected" and local != lengths.keys():
+    replayed = {
+        r["chapter_id"] for r in summary.get("rows", []) if r.get("replay_proof")
+    }
+    if branch == "selected" and local | replayed != lengths.keys():
         raise ValueError("missing local invocation")
     if translated != lengths.keys() or (branch == "A" and not sum(tokens.values())):
         raise ValueError("missing translation trace")
@@ -256,7 +261,9 @@ def _costs(summary, trace, spec, branch, lengths):
     return tokens, (elapsed - wait) / len(lengths)
 
 
-def _artifacts(directory, spec, row, final, trace):
+def _artifacts(
+    directory, spec, row, final, trace, *, raw=None, replay_calls=(), predecessor=None
+):
     cid = row["chapter_id"]
     artifacts = row["artifacts"]
     if (
@@ -279,37 +286,145 @@ def _artifacts(directory, spec, row, final, trace):
     ).read_text(encoding="utf8") != final.read_text(encoding="utf8"):
         raise ValueError("artifact differs from promotion")
     if row["branch"] == "selected":
-        # Only the verified clean balanced route has a complete local artifact.
-        # A replay needs its own proof format before it can qualify.
         local = artifacts["local"]
         proof = _load((directory / local).with_suffix(".json"))
-        attempts = [
-            inv["attempt_id"]
+        native = [
+            inv
             for inv in trace["invocations"]
             if inv.get("chapter_id") == cid
-            and inv.get("backend") == "llama_server"
-            and inv["phase"] == "chapter_translation"
-            and inv.get("subphase") in (None, "translate", "chunk")
-            and inv["status"] == "completed"
+            and inv.get("attempt_id")
+            and inv.get("phase") in ("chapter_translation", "chunk_escalation")
         ]
+        replayed = row.get("local_replayed", False)
         if (
-            not attempts
-            or str(UUID(attempts[-1])) != attempts[-1]
-            or row.get("local_replayed")
-            or hashes["local"] != hashes["final"]
+            not native
+            or type(replayed) is not bool
             or artifacts["final"] != local.removesuffix("local.txt") + "final.txt"
+            or (not replayed and hashes["local"] != hashes["final"])
+            or (replayed and ("normalized" not in hashes or "replay_proof" not in row))
         ):
             raise ValueError("unproven selected local stage")
-        _same(
-            proof,
-            dict(
-                run_id=trace["run_id"],
-                chapter_id=cid,
-                attempt_id=attempts[-1],
-                artifact=local,
-                sha256=hashes["local"],
-            ),
+        attempt = proof["attempt_id"]
+        if str(UUID(attempt)) != attempt or not any(
+            i["attempt_id"] == attempt for i in native
+        ):
+            raise ValueError("unproven selected local stage")
+        expected = dict(
+            run_id=trace["run_id"],
+            chapter_id=cid,
+            attempt_id=attempt,
+            artifact=local,
+            sha256=hashes["local"],
         )
+        calls = [i for i in native if i["attempt_id"] == attempt]
+        if not replayed and (
+            native[-1]["attempt_id"] != attempt
+            or any(i["backend"] != "llama_server" or i.get("agy_tail") for i in calls)
+        ):
+            raise ValueError("unproven selected local stage")
+        if "normalized" in hashes:
+            if (
+                artifacts["normalized"]
+                != local.removesuffix("local.txt") + "normalized.txt"
+            ):
+                raise ValueError("wrong normalized attempt")
+            expected.update(
+                normalized_sha256=hashes["normalized"],
+                policy_digest=_digest(trace["run_policy"]),
+                source_digest=sha256(raw.encode()).hexdigest(),
+                stage_attempt_id=attempt,
+            )
+            for key in ("style_digest", "glossary_digest", "tail_digest"):
+                if not re.fullmatch("[a-f0-9]{64}", proof[key]):
+                    raise ValueError("invalid replay inputs")
+                expected[key] = proof[key]
+            if predecessor is not None:
+                prior = ws._straight(predecessor).read_text(encoding="utf8")
+                _same(
+                    expected["tail_digest"],
+                    _digest(hybrid_prompt.accepted_tail(prior, chapter_boundary=True)),
+                )
+                _same(
+                    expected["style_digest"],
+                    _digest(
+                        ws._read(ws._straight(directory / spec.key / "style.yaml"))
+                    ),
+                )
+            slot = expected["slot"] = proof["slot"]
+            if type(slot) is not int or slot <= 0:
+                raise ValueError("invalid local slot")
+            if replayed:
+                replay = row["replay_proof"]
+                calls = [i for i in replay_calls if i["chapter_id"] == cid]
+                stage = expected["stage_attempt_id"] = replay["stage_attempt_id"]
+                events = replay["decisions"]
+                if (
+                    not any(i["backend"] == "agy" for i in native)
+                    or str(UUID(stage)) != stage
+                    or stage in {i["attempt_id"] for i in native}
+                    or not _number(replay["seconds"])
+                    or not events
+                    or events[-1]["step"] != "assemble"
+                    or events[-1]["decision_after"] not in {"PASS", "REVIEW"}
+                    or any(
+                        e["attempt_id"] != stage
+                        or e["chapter_id"] != cid
+                        or e["route"] not in {"local", "deterministic"}
+                        for e in events
+                    )
+                    or [e["invocation_id"] for e in events if "invocation_id" in e]
+                    != [i["id"] for i in calls]
+                    or any(
+                        i["backend"] != "llama_server"
+                        or i["phase"] != "chapter_translation"
+                        or i["subphase"] not in {"translate", "chunk", "local_repair"}
+                        or i["attempt_id"] != stage
+                        or i["agy_tail"] is not False
+                        for i in calls
+                    )
+                ):
+                    raise ValueError("invalid local replay")
+                _same(
+                    replay,
+                    dict(
+                        {
+                            k: v
+                            for k, v in expected.items()
+                            if k not in ("artifact", "sha256", "normalized_sha256")
+                        },
+                        calls_digest=_digest(calls),
+                        seconds=replay["seconds"],
+                        decisions=events,
+                    ),
+                )
+            if any(i["slot_context"]["effective"] != slot for i in calls):
+                raise ValueError("changed slot context")
+            expected["ranges"] = proof["ranges"]
+            cursor = 0
+            for index, (start, end) in enumerate(proof["ranges"]):
+                if (
+                    not all(map(is_scene_divider_line, raw[cursor:start].splitlines()))
+                    or not cursor <= start < end <= len(raw)
+                    or not any(
+                        i["range"] == [start, end]
+                        and i["chunk_index"] == index
+                        and i["status"] == "completed"
+                        and i["subphase"] in ("chunk", "translate")
+                        for i in calls
+                    )
+                ):
+                    raise ValueError("invalid local ranges")
+                cursor = end
+            if cursor != len(raw):
+                raise ValueError("missing local ranges")
+        if not any(
+            i["backend"] == "llama_server"
+            and i["status"] == "completed"
+            and i.get("subphase") in (None, "translate", "chunk")
+            for i in calls
+        ):
+            raise ValueError("unproven selected local stage")
+        _same(proof, expected)
     return hashes
 
 
@@ -548,6 +663,27 @@ def validate_receipt(root, name, pending, data, candidate, *, archive_only=False
         records,
         Path(data["sources"][spec.book]),
     )
+    if branch == "selected":
+        proofs = {
+            r["chapter_id"]: r["replay_proof"]
+            for r in summary["rows"]
+            if "replay_proof" in r
+        }
+        replay_calls = summary.get("replay_calls", [])
+        native_ids = {i["id"] for i in trace["invocations"]}
+        if (
+            any(
+                i["chapter_id"] not in proofs or i["id"] in native_ids
+                for i in replay_calls
+            )
+            or len({i["id"] for i in replay_calls}) != len(replay_calls)
+            or any(
+                bool(r.get("local_replayed")) != ("replay_proof" in r)
+                for r in summary["rows"]
+            )
+            or sum(p["seconds"] for p in proofs.values()) != summary["replay_seconds"]
+        ):
+            raise ValueError("unproven selected local stage")
     qa = run._qa_counts(clone, spec)
     rows = []
     lengths = {}
@@ -568,7 +704,16 @@ def validate_receipt(root, name, pending, data, candidate, *, archive_only=False
         ):
             raise ValueError("incomplete chapter")
         hashes = _artifacts(
-            directory, spec, row, clone / record["translation"]["canonical_path"], trace
+            directory,
+            spec,
+            row,
+            clone / record["translation"]["canonical_path"],
+            trace,
+            raw=raw,
+            replay_calls=summary.get("replay_calls", []),
+            predecessor=(clone / records[cid - 2]["translation"]["canonical_path"])
+            if cid > 1 and branch == "selected" and "normalized" in row["artifacts"]
+            else None,
         )
         rows.append(
             dict(

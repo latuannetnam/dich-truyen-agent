@@ -232,6 +232,7 @@ class BalancedChapter:
     escalated: int = 0
     repaired: int = 0
     complete: bool = False
+    normalized: list[str] = field(default_factory=list)
 
     @property
     def tone(self):
@@ -245,6 +246,7 @@ class ChunkOutcome:
     decision: QualityDecision | None = None
     stop: dict | None = None
     children: tuple[ChunkPlan, ChunkPlan] | None = None
+    normalized: str = ""
 
 
 def _initial_ranges(state: BalancedChapter, chunks: list[str]) -> list[ChunkPlan]:
@@ -1392,7 +1394,7 @@ class HybridTranslationPipeline:
         )
 
     def _run_balanced_chunk(
-        self, part: ChunkPlan, state: BalancedChapter
+        self, part: ChunkPlan, state: BalancedChapter, *, local_only=False
     ) -> ChunkOutcome:
         self._part = part
         raw = state.raw[part.start : part.end]
@@ -1473,7 +1475,7 @@ class HybridTranslationPipeline:
                 clean = canonicalize_glossary_orthography(clean, state.ctx)
             return clean
 
-        for route in ("local", "agy_chunk"):
+        for route in ("local",) if local_only else ("local", "agy_chunk"):
             inv = {}
             cut = False
             if route == "local":
@@ -1533,7 +1535,7 @@ class HybridTranslationPipeline:
                     if inv:
                         self._event(route, "translate", inv=inv)
                     return ChunkOutcome("fallback", stop=stop)
-            text = normalize(candidate, "translate")
+            text = normalized = normalize(candidate, "translate")
             decision = check(text, cut=cut)
             self._event(route, "translate", decision, inv=inv)
             self._collision(decision, text)
@@ -1645,11 +1647,13 @@ class HybridTranslationPipeline:
                 state.escalated += int(route == "agy_chunk")
                 state.repaired += int(repaired)
                 self.hs["local_chunks"]["repaired"] += int(repaired)
-                return ChunkOutcome("accept", text, decision)
+                return ChunkOutcome("accept", text, decision, normalized=normalized)
         return ChunkOutcome("fallback")
 
-    def _balanced_ranges(self, state, chunks):
+    def _balanced_ranges(self, state, chunks, *, local_only=False):
         state.slot = self._slot_context()
+        if self.observer and not local_only and self._benchmark_prompt is None:
+            self.observer("balanced_inputs", self, state=state)
         plans = (
             _initial_ranges(state, chunks)
             if self._benchmark_prompt is not None
@@ -1658,9 +1662,13 @@ class HybridTranslationPipeline:
         pending = deque(plans)
         while pending:
             part = pending.popleft()
-            result = self._run_balanced_chunk(part, state)
+            result = (
+                self._run_balanced_chunk(part, state, local_only=True)
+                if local_only
+                else self._run_balanced_chunk(part, state)
+            )
             if result.stop:
-                if _is_pause_stop(result.stop):
+                if not local_only and _is_pause_stop(result.stop):
                     self._release_attempt(state.cid)
                 return result.stop
             if result.children:
@@ -1673,8 +1681,12 @@ class HybridTranslationPipeline:
                 return None
             state.accepted.append(part)
             text = result.text.strip()
+            suffix = ""
             if marker := part.boundary_after:
-                text += "\n\n" + state.raw[marker.start : marker.end].strip()
+                suffix = "\n\n" + state.raw[marker.start : marker.end].strip()
+                text += suffix
+            if self.observer and not state.escalated:
+                state.normalized.append(result.normalized.strip() + suffix)
             state.texts.append(text)
             state.tail = accepted_tail(text, chapter_boundary=False)
         self._part = None
@@ -2177,14 +2189,6 @@ class HybridTranslationPipeline:
                         v_res.status is OperationStatus.OK
                         and g_res.status is OperationStatus.OK
                     ):
-                        if self.balanced and self.observer:
-                            self.observer(
-                                "balanced_chapter",
-                                self,
-                                chapter=cid,
-                                text=canonical_chapter_text(joined, cid),
-                                source_clean=not ch_escalated_chunks,
-                            )
                         prom = promote_chapter_translation(
                             self.workspace_root,
                             cid,
@@ -2202,6 +2206,14 @@ class HybridTranslationPipeline:
                         ):
                             return _blocked(prom.reason)
                         if prom.status is OperationStatus.OK:
+                            if self.balanced and self.observer:
+                                self.observer(
+                                    "balanced_chapter",
+                                    self,
+                                    chapter=cid,
+                                    text=canonical_chapter_text(joined, cid),
+                                    source_clean=not ch_escalated_chunks,
+                                )
                             self._consecutive_crashes = 0
                             if self.balanced:
                                 self._event(

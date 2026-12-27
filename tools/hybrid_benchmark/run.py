@@ -6,7 +6,9 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 import os
 import stat
-from copy import copy
+from copy import copy, deepcopy
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from dataclasses import asdict
 from hashlib import sha256
 from html import unescape
@@ -30,7 +32,7 @@ from dich_truyen_agent.orchestrator.hybrid_prompt import (
     PromptGlossary,
     _RULES,
 )
-from dich_truyen_agent.orchestrator.models import OrchestratorConfig
+from dich_truyen_agent.orchestrator.models import OrchestratorConfig, RunPolicy
 from dich_truyen_agent.orchestrator.orchestrator import BookOrchestrator
 from dich_truyen_agent.qa import run_qa_check
 from dich_truyen_agent.orchestrator.tracer import (
@@ -362,6 +364,27 @@ def _b1_prompt(state, part, raw, compact):
     )
 
 
+def _balanced_text(parts, cid):
+    joined = hybrid.normalize_cjk_punctuation("\n\n".join(parts))
+    return hybrid.canonical_chapter_text(
+        hybrid.normalize_staged_chapter_header(joined, cid), cid
+    )
+
+
+def _balanced_binding(config, state, attempt_id):
+    return dict(
+        run_id=config.run_id,
+        chapter_id=state.cid,
+        attempt_id=attempt_id,
+        policy_digest=_digest(RunPolicy.from_config(config).model_dump(mode="json")),
+        source_digest=sha256(state.raw.encode()).hexdigest(),
+        glossary_digest=sha256(state.ctx.model_dump_json().encode()).hexdigest(),
+        style_digest=_digest(state.style),
+        tail_digest=_digest(state.tail),
+        slot=state.slot,
+    )
+
+
 class StageCollector:
     def __init__(self, root, book):
         self.root = root
@@ -375,6 +398,8 @@ class StageCollector:
         self.replay_calls = []
         self.replaying = False
         self.replayed = set()
+        self.selected_inputs = {}
+        self.selected_proofs = {}
         self.meta = {}
 
     def tail_review(self, cid):
@@ -406,6 +431,7 @@ class StageCollector:
             cid = self.cid = data["chapter"]
             self.attempts[cid] += 1
             self.artifacts[cid] = {}
+            self.selected_inputs.pop(cid, None)
             self.tails.pop(cid, None)
             self.whole_agy.discard(cid)
             self.spans = (
@@ -417,6 +443,20 @@ class StageCollector:
             self.after = []
             self.inputs = data
             self.meta = {}
+        elif event == "balanced_inputs":
+            state = data["state"]
+            if (
+                state.cid != self.cid
+                or state.accepted
+                or state.texts
+                or state.escalated
+            ):
+                raise ValueError("invalid initial balanced state")
+            self.selected_inputs[self.cid] = (
+                deepcopy(pipe.config),
+                deepcopy(state),
+                pipe._attempt_id,
+            )
         elif event == "whole_agy":
             self.whole_agy.add(data["chapter"])
         elif event == "local_tail":
@@ -427,6 +467,10 @@ class StageCollector:
             if data["chapter"] != self.cid:
                 raise ValueError("unexpected balanced chapter")
             if data["source_clean"] is True:
+                if self.cid in self.selected_inputs:
+                    binding = _balanced_binding(*self.selected_inputs.pop(self.cid))
+                    self._balanced_stages(pipe, data["text"], binding)
+                    return
                 self.artifacts[self.cid]["local"] = self.save(
                     self.cid, "local", data["text"]
                 )
@@ -507,6 +551,101 @@ class StageCollector:
                     joined = hybrid.normalize_staged_chapter_header(joined, self.cid)
                     self.artifacts[self.cid][key] = self.save(self.cid, key, joined)
                 self.pending.pop(self.cid, None)
+
+    def _balanced_stages(self, pipe, text, binding):
+        state = pipe._state
+        cid = state.cid
+        if (
+            not state.complete
+            or state.escalated
+            or not state.accepted
+            or len(state.normalized) != len(state.accepted)
+            or _balanced_text(state.texts, cid) != text
+        ):
+            raise ValueError("incomplete balanced stages")
+        stages = self.artifacts[cid]
+        stages["normalized"] = self.save(
+            cid, "normalized", _balanced_text(state.normalized, cid)
+        )
+        stages["local"] = self.save(cid, "local", text)
+        local = self.root / stages["local"]
+        proof = dict(
+            binding,
+            artifact=local.relative_to(self.root.parent).as_posix(),
+            sha256=sha256_file(local),
+            normalized_sha256=sha256_file(self.root / stages["normalized"]),
+            stage_attempt_id=pipe._attempt_id,
+            ranges=[[part.start, part.end] for part in state.accepted],
+        )
+        _save(local.with_suffix(".json"), proof)
+
+    def replay_selected(self, cid, native_calls):
+        """Replay only a frozen, pre-escalation balanced chapter after native timing."""
+        if cid not in self.selected_inputs:
+            return
+        config, state, attempt = self.selected_inputs.pop(cid)
+        if (
+            not attempt
+            or not any(
+                i.get("chapter_id") == cid and i.get("attempt_id") == attempt
+                for i in native_calls
+            )
+            or not any(
+                i.get("chapter_id") == cid
+                and i["backend"] == "agy"
+                and i["phase"] in {"chapter_translation", "chunk_escalation"}
+                for i in native_calls
+            )
+            or (cid > 1 and not state.tail.strip())
+            or not state.raw.strip()
+            or state.ctx.chapter_id != cid
+        ):
+            return
+        binding = _balanced_binding(config, state, attempt)
+        calls = []
+        decisions = []
+        tracer = SimpleNamespace(
+            summary=SimpleNamespace(hybrid_summary=None),
+            record_invocation=lambda inv: calls.append(_call(inv)),
+            record_quality=decisions.append,
+        )
+        self.cid = cid
+        self.tails.pop(cid, None)
+        started = monotonic()
+        with TemporaryDirectory() as temp:
+            pipe = hybrid.HybridTranslationPipeline(
+                config=config,
+                workspace_root=Path(temp) / "replay",
+                run_dir=Path(temp),
+                tracer=tracer,
+                journal=None,
+                observer=self,
+            )
+            pipe._attempt_id = str(uuid4())
+            pipe._state = state
+            try:
+                if pipe._ensure_llama_started() or pipe._slot_context() != state.slot:
+                    return
+                self.attempts[cid] += 1
+                self.replayed.add(cid)
+                stop = pipe._balanced_ranges(state, [state.raw], local_only=True)
+                if not stop and state.complete:
+                    text = _balanced_text(state.texts, cid)
+                    pipe._prepare_quality_record(cid, state.raw, text)
+                    self._balanced_stages(pipe, text, binding)
+            except (hybrid._Collision, hybrid._Rejected):
+                pass
+            finally:
+                pipe.llama_manager.stop()
+                if cid in self.replayed:
+                    self.replay_calls.extend(calls)
+                    self.selected_proofs[cid] = dict(
+                        binding,
+                        stage_attempt_id=pipe._attempt_id,
+                        seconds=monotonic() - started,
+                        calls_digest=_digest(calls),
+                        decisions=decisions,
+                    )
 
     def record_invocation(self, inv):
         self.replay_calls.append(_call(dict(inv, id=str(uuid4()))))
@@ -961,6 +1100,8 @@ def _receipt(
         artifacts = observer.artifacts[cid]
         promoted = rec["translation"]["status"] == "completed"
         if promoted:
+            if branch == "selected":
+                observer.replay_selected(cid, calls)
             if stopped:
                 raise ValueError("translation gap")
             path = ws._record(
@@ -1009,6 +1150,11 @@ def _receipt(
                 local_score=None,
                 tail_echo_review=observer.tail_review(cid),
                 local_replayed=cid in observer.replayed,
+                **(
+                    {"replay_proof": observer.selected_proofs[cid]}
+                    if cid in observer.selected_proofs
+                    else {}
+                ),
                 artifacts={
                     key: f"{clone.name}/{path}" for key, path in artifacts.items()
                 },
@@ -1049,7 +1195,11 @@ def _receipt(
             wall_seconds=elapsed,
             wait_seconds=wait,
             replay_calls=observer.replay_calls,
-            replay_seconds=replay_time,
+            replay_seconds=sum(
+                (p["seconds"] for p in observer.selected_proofs.values()), 0
+            )
+            if branch == "selected"
+            else replay_time,
         ),
     )
 

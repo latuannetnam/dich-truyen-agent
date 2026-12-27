@@ -572,7 +572,10 @@ def test_balanced_pipeline_preserves_native_call_metadata(tmp_path, monkeypatch)
     assert call["requested_max_tokens"] == 600
     assert call["slot_context"]["effective"] > 0
     assert call["finish_reason"] == "stop"
-    assert set(obs.artifacts[1]) == {"local"}
+    assert set(obs.artifacts[1]) == {"local", "normalized"}
+    assert proof["normalized_sha256"] == run.sha256_file(
+        ws / obs.artifacts[1]["normalized"]
+    )
     assert (
         run._decisions(tracer.run_dir, replace(default_slices()[0], start=1, end=1))[1][
             "step.translate"
@@ -755,6 +758,12 @@ def test_native_selected_paused_receipts(
             self.promote(config, trace, 3)
             if replayed:
                 self.observer.replayed.add(3)
+                if branch == "selected":
+                    # Deliberately incomplete proof must remain sealed but ineligible.
+                    self.observer.selected_proofs[3] = {"seconds": 0.25}
+                    self.observer.replay_calls.append(
+                        dict(id=str(uuid4()), chapter_id=3)
+                    )
             self.observer("chapter", self, chapter=4)
             if group == "kl_eval":
                 self.finish(directory, trace, "running")
@@ -852,6 +861,9 @@ def test_native_selected_paused_receipts(
     assert first.parent == result.parent and len(summary["calls"]) == 2
     assert run._load(first)["rows"][0]["local_replayed"] is replayed
     assert summary["rows"][0] == run._load(first)["rows"][0]
+    if replayed and branch == "selected":
+        assert summary["replay_seconds"] == 0.25
+        assert summary["replay_calls"] == run._load(first)["replay_calls"]
     assert summary["totals"]["local_total"] == 16
     assert summary["rows"][-1]["artifacts"]["local"].endswith("attempt-2-local.txt")
     assert invoke() == result and len(seen) == 2

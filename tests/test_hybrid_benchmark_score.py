@@ -629,7 +629,7 @@ def test_freeze_provenance(tmp_path, monkeypatch):
                 totals=run.summarize_calls(normalized),
                 wall_seconds=117,
                 wait_seconds=10,
-                replay_seconds=20,
+                replay_seconds=0 if branch == "selected" else 20,
             )
             if not archived:
                 summary.update(
