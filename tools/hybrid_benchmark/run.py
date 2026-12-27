@@ -424,6 +424,18 @@ class StageCollector:
                 self.artifacts[self.cid]["local"] = self.save(
                     self.cid, "local", data["text"]
                 )
+                if pipe is not None:
+                    local = self.root / self.artifacts[self.cid]["local"]
+                    _save(
+                        local.with_suffix(".json"),
+                        dict(
+                            run_id=pipe.config.run_id,
+                            chapter_id=self.cid,
+                            attempt_id=pipe._attempt_id,
+                            artifact=local.relative_to(self.root.parent).as_posix(),
+                            sha256=sha256_file(local),
+                        ),
+                    )
         elif event == "chunk":
             self.idx = data["index"]
             self.meta = dict(

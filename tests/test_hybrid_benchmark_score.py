@@ -418,7 +418,10 @@ def test_freeze_provenance(tmp_path, monkeypatch):
     monkeypatch.setattr(run, "_qa_counts", lambda *args: defaultdict(Counter))
     key = "b" * 64
     source = dict(raw={}, files={}, snapshots={}, predecessors={})
+    snapshots = tmp_path / "checkpoints" / "glossary-snapshots"
+    snapshots.mkdir(parents=True)
     data = dict(
+        sources={SLICES[0].book: str(tmp_path)},
         manifest_digest=manifest_digest(SLICES),
         labels=[],
         evidence={SLICES[0].book: source},
@@ -428,7 +431,12 @@ def test_freeze_provenance(tmp_path, monkeypatch):
     prefixes = {}
     monkeypatch.setattr(ws, "_prefix", lambda clone, *args: prefixes[clone])
     for spec in SLICES[:3]:
-        source["snapshots"][spec.snapshot] = {"sha256": key}
+        snapshot = snapshots / (
+            "chapter-0003.yaml" if spec.snapshot == "seed-0003.yaml" else spec.snapshot
+        )
+        snapshot.write_text("schema_version: 1\nterms: {}\n", encoding="utf8")
+        snapshot_hash = run.sha256_file(snapshot)
+        source["snapshots"][spec.snapshot] = {"sha256": snapshot_hash}
         source["predecessors"][spec.key] = key
         for branch in ("A", "L0", "B1", "selected"):
             directory = root / f"{spec.key}-{branch.lower()}"
@@ -450,21 +458,22 @@ def test_freeze_provenance(tmp_path, monkeypatch):
                 for i in range(1, spec.end + 1)
             ]
             inputs = dict(
-                snapshot=key,
+                snapshot=snapshot_hash,
                 predecessor=key,
                 style=style,
-                glossary=key,
+                glossary=snapshot_hash,
                 stop_list=None,
                 raw=[raw] * (spec.end - spec.start + 1),
             )
             run_id = str(uuid4())
-            archived = branch in ("A", "L0")
+            legacy = branch in ("A", "L0")
+            archived = legacy and spec != SLICES[1]
             cfg = run.OrchestratorConfig(
                 workspace_root=clone,
                 engine="agy" if branch == "A" else "hybrid",
                 start_at="translate",
                 stop_after="translate",
-                hybrid_quality_profile="legacy" if archived else "balanced",
+                hybrid_quality_profile="legacy" if legacy else "balanced",
             )
             settings = cfg.model_dump(
                 mode="json",
@@ -493,15 +502,16 @@ def test_freeze_provenance(tmp_path, monkeypatch):
                 template=next(
                     iter(ev._archived_templates(ev.BASELINE if archived else ev.B1))
                 )
-                if branch != "selected"
+                if archived or branch == "B1"
                 else run.sha256_file(
                     run.Path(run.inspect.getfile(run.hybrid.LlamaServerRunner))
                 ),
                 file_hashes=dict.fromkeys(ev.RUNTIME, None if branch == "A" else key),
                 sampling=None if branch == "A" else ev.SAMPLING,
             )
-            if branch == "selected":
+            if not archived and branch != "B1":
                 manifest["variant"] = branch
+            if branch == "selected":
                 candidate = ev.candidate_for(manifest)
                 manifest["prompt_digest"] = candidate["prompt_digest"]
             run._save(directory / "manifest.json", manifest)
@@ -530,10 +540,24 @@ def test_freeze_provenance(tmp_path, monkeypatch):
                 if not archived:
                     row["status"] = "completed"
                 rows.append(row)
+                attempt_id = str(uuid4())
+                if branch == "selected":
+                    local = directory / products["local"]
+                    run._save(
+                        local.with_suffix(".json"),
+                        dict(
+                            run_id=run_id,
+                            chapter_id=i,
+                            attempt_id=attempt_id,
+                            artifact=products["local"],
+                            sha256=run.sha256_file(local),
+                        ),
+                    )
                 calls.append(
                     dict(
                         id=str(uuid4()),
                         phase="chapter_translation",
+                        attempt_id=attempt_id,
                         status="completed",
                         chapter_id=i,
                         backend="agy" if branch == "A" else "llama_server",
@@ -562,12 +586,17 @@ def test_freeze_provenance(tmp_path, monkeypatch):
                 run_policy=ev.RunPolicy.from_config(cfg).model_dump(),
                 invocations=calls,
                 quota_wait_events=[dict(actual_seconds=10)],
+                started_at="2026-01-01T00:00:00+00:00",
+                finished_at="2026-01-01T00:01:50+00:00",
             )
+            if archived and branch == "L0":
+                for field in ev.QUALITY:
+                    trace["run_policy"].pop(field)
             folder = clone / "reports" / "runs" / run_id
             folder.mkdir(parents=True)
             run._save(folder / "run_summary.json", trace)
             normalized = list(map(run._call, calls))
-            if archived:
+            if legacy:
                 for call in normalized:
                     call["source_span"] = [0, 100]
             summary = dict(
@@ -578,7 +607,7 @@ def test_freeze_provenance(tmp_path, monkeypatch):
                 rows=rows,
                 calls=normalized,
                 totals=run.summarize_calls(normalized),
-                wall_seconds=110,
+                wall_seconds=117,
                 wait_seconds=10,
                 replay_seconds=20,
             )
@@ -594,6 +623,11 @@ def test_freeze_provenance(tmp_path, monkeypatch):
     run._save(
         root / "proposal.json",
         dict(candidate=candidate, prepared_digest=run._digest(data), receipts=paths),
+    )
+    with pytest.raises(ValueError, match="legacy parity"):
+        ev.freeze_candidate(root, candidate)
+    monkeypatch.setattr(
+        ev, "verified_legacy_parity", lambda root, manifest, candidate: key
     )
     with pytest.raises(ValueError, match="authenticated"):
         ev.freeze_candidate(root, candidate)
@@ -622,6 +656,7 @@ def test_freeze_provenance(tmp_path, monkeypatch):
         (3, lambda r: r["totals"].update(agy_total=0)),
         (3, lambda r: r["calls"].pop()),
         (3, lambda r: r.update(wait_seconds=0)),
+        (3, lambda r: r.update(wall_seconds=20)),
         (1, lambda r: r["rows"].reverse()),
     ]:
         path = root / paths[index]
@@ -634,7 +669,22 @@ def test_freeze_provenance(tmp_path, monkeypatch):
         path.write_bytes(original)
     selected = (root / paths[3]).parent
     archive = (root / paths[0]).parent
+    binding = next(selected.rglob("attempt-1-local.json"))
     for path, change in [
+        (binding, lambda b: b.update(attempt_id=str(uuid4()))),
+        (binding, lambda b: b.update(run_id=str(uuid4()))),
+        (binding, lambda b: b.update(sha256=key)),
+        (
+            next(archive.rglob("run_summary.json")),
+            lambda t: t["run_policy"].update(
+                hybrid_quality_profile="balanced", hybrid_quality_revision="balanced-v1"
+            ),
+        ),
+        (
+            next(archive.rglob("run_summary.json")),
+            lambda t: t["run_policy"].pop("batch_size"),
+        ),
+        (next(archive.rglob("run_summary.json")), lambda t: t.pop("started_at")),
         (selected / "manifest.json", lambda m: m.update(prompt_digest=key)),
         (selected / "manifest.json", lambda m: m.update(variant="L0")),
         (
@@ -655,6 +705,38 @@ def test_freeze_provenance(tmp_path, monkeypatch):
         with pytest.raises(ValueError):
             ev.freeze_candidate(root, candidate)
         path.write_bytes(original)
+    result, _ = ev.development(root, candidate)
+    assert result["historical"]["throughput_ratio"] is None
+    assert result["timing"]["chapter"] == "allocated_equal_share"
+    assert result["timing"]["slice"] == "native_trace_minus_wait"
+    for changed in (dict(stop_list=key), dict(glossary=key)):
+        manifest = run._load(selected / "manifest.json")
+        clone = selected / SLICES[0].key
+        with pytest.raises(ValueError):
+            ev._inputs(
+                root,
+                clone,
+                SLICES[0],
+                source,
+                dict(manifest["inputs"], **changed),
+                prefixes[clone],
+                tmp_path,
+            )
+    publish = ev._publish
+
+    def fail_marker(path, value):
+        if path.name == "freeze.json":
+            raise OSError("simulated interruption")
+        publish(path, value)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ev, "_publish", fail_marker)
+        with pytest.raises(OSError, match="simulated interruption"):
+            ev.freeze_candidate(root, candidate)
+    assert run._load(root / "candidate.json") == candidate
+    assert not (root / "freeze.json").exists()
+    with pytest.raises(ValueError):
+        ev.freeze_candidate(root, dict(candidate, revision="wrong"))
     digest = ev.freeze_candidate(root, candidate)
     assert ev.check_freeze(root) == digest == run._digest(candidate)
     with pytest.raises(ValueError):

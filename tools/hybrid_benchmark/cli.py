@@ -46,7 +46,7 @@ def _execute(args):
                 raise ValueError("independent evidence unavailable")
             result, _ = development(root, candidate)
             _save(root / f"evaluation-{uuid4().hex}.json", result)
-            print(f"coverage={result['coverage']} passed=1")
+            print(f"group=kl_dev coverage={result['coverage']} passed=1")
         return 0
     slices, sources, data = read_manifest(root)
     branches = args.branches.split(",")

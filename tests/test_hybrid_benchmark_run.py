@@ -536,6 +536,12 @@ def test_balanced_pipeline_preserves_native_call_metadata(tmp_path, monkeypatch)
         pipe, tracer, _ = _make_pipeline(ws, config, _FakeManager(), local)
         assert pipe.run_translation_loop()["status"] == "completed"
     (call,) = map(run._call, tracer.summary.invocations)
+    local = ws / obs.artifacts[1]["local"]
+    proof = run._load(local.with_suffix(".json"))
+    assert proof["attempt_id"] == call["attempt_id"]
+    assert proof["run_id"] == config.run_id and proof["sha256"] == run.sha256_file(
+        local
+    )
     assert call["source_span"] == [0, len(raw)]
     assert call["requested_max_tokens"] == 600
     assert call["slot_context"]["effective"] > 0

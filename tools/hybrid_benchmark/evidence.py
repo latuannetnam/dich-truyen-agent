@@ -1,19 +1,23 @@
 """Rebuild development gates from run evidence. Never authorize a raw scores file."""
 
 from dataclasses import asdict
+from datetime import datetime
+import os
 from functools import cache
 from hashlib import sha256
 import inspect
 from pathlib import Path
 import re
 import subprocess
-from uuid import UUID
+from uuid import UUID, uuid4
+
+import yaml
 
 from dich_truyen_agent.orchestrator import hybrid_prompt
 from dich_truyen_agent.orchestrator.models import OrchestratorConfig, RunPolicy
 from dich_truyen_agent.storage import sha256_file
 from tools.hybrid_benchmark import run, workspace as ws
-from tools.hybrid_benchmark.prepare import read_manifest, verify_sources
+from tools.hybrid_benchmark.prepare import read_manifest, verify_sources, SNAPS
 from tools.hybrid_benchmark.run import _digest, _load, _save
 from tools.hybrid_benchmark.score import _number, evaluate
 
@@ -131,7 +135,20 @@ def _runtime(manifest, branch, candidate, trace, archived):
         _same(manifest["prompt_digest"], candidate["prompt_digest"])
         _same(candidate_for(manifest), candidate)
     policy = trace["run_policy"]
-    for key in RunPolicy.model_fields.keys() & settings.keys():
+    required = RunPolicy.model_fields.keys()
+    if archived:
+        if policy.keys() == required:
+            # A migrated run must explicitly preserve the original legacy defaults.
+            defaults = RunPolicy(
+                hybrid_quality_profile="legacy", hybrid_quality_revision="legacy-v2112"
+            ).model_dump()
+            for field in QUALITY:
+                _same(policy[field], defaults[field])
+        else:
+            required = required - set(QUALITY)
+    if policy.keys() != required:
+        raise ValueError("unexpected trace policy schema")
+    for key in required & settings.keys():
         _same(policy[key], settings[key])
 
 
@@ -193,20 +210,28 @@ def _costs(summary, trace, spec, branch, lengths):
     _same(summary["totals"], run.summarize_calls(calls))
     wait = run.wait_seconds(trace)
     _same(summary["wait_seconds"], wait)
+    # Native start/finish encloses translation, before replay and read-only QA.
+    # The outer stopwatch includes setup and teardown, never use it as the rate.
+    start = datetime.fromisoformat(trace.get("started_at") or "")
+    end = datetime.fromisoformat(trace.get("finished_at") or "")
+    elapsed = (end - start).total_seconds()
     wall = summary["wall_seconds"]
     if (
         not _number(wait)
         or not _number(wall)
-        or wall <= wait
+        or start.tzinfo is None
+        or end.tzinfo is None
+        or wall < elapsed
+        or elapsed <= wait
         or not _number(summary["replay_seconds"])
     ):
         raise ValueError("missing operational time")
     # No chapter timer in historical records. Equal shares preserve exact slice
     # and group costs. Replay was measured separately after the wall interval.
-    return tokens, (wall - wait) / len(lengths)
+    return tokens, (elapsed - wait) / len(lengths)
 
 
-def _artifacts(directory, spec, row, final):
+def _artifacts(directory, spec, row, final, trace):
     cid = row["chapter_id"]
     artifacts = row["artifacts"]
     if (
@@ -228,13 +253,47 @@ def _artifacts(directory, spec, row, final):
         directory / artifacts["final"]
     ).read_text(encoding="utf8") != final.read_text(encoding="utf8"):
         raise ValueError("artifact differs from promotion")
+    if row["branch"] == "selected":
+        # Only the verified clean balanced route has a complete local artifact.
+        # A replay needs its own proof format before it can qualify.
+        local = artifacts["local"]
+        proof = _load((directory / local).with_suffix(".json"))
+        attempts = [
+            inv["attempt_id"]
+            for inv in trace["invocations"]
+            if inv.get("chapter_id") == cid
+            and inv.get("backend") == "llama_server"
+            and inv["phase"] == "chapter_translation"
+            and inv.get("subphase") in (None, "translate", "chunk")
+            and inv["status"] == "completed"
+        ]
+        if (
+            not attempts
+            or str(UUID(attempts[-1])) != attempts[-1]
+            or row.get("local_replayed")
+            or hashes["local"] != hashes["final"]
+            or artifacts["final"] != local.removesuffix("local.txt") + "final.txt"
+        ):
+            raise ValueError("unproven selected local stage")
+        _same(
+            proof,
+            dict(
+                run_id=trace["run_id"],
+                chapter_id=cid,
+                attempt_id=attempts[-1],
+                artifact=local,
+                sha256=hashes["local"],
+            ),
+        )
     return hashes
 
 
-def _inputs(root, clone, spec, source, inputs, records):
+def _inputs(root, clone, spec, source, inputs, records, source_dir):
     snap = source["snapshots"][spec.snapshot]
     predecessor = source["predecessors"][spec.key]
-    if snap.get("reconstruct") is True:
+    reconstructed = snap.get("reconstruct") is True
+    stop_hash = None
+    if reconstructed:
         path = ws._straight(root / _load(root / "seed.json")["snapshot"])
         if not path.is_relative_to(root) or path.name != spec.snapshot:
             raise ValueError("wrong seed")
@@ -247,8 +306,26 @@ def _inputs(root, clone, spec, source, inputs, records):
             or seed["raw"] != [row["raw"]["sha256"] for row in records[:3]]
         ):
             raise ValueError("stale reconstructed seed")
+        stop = ws._straight(path.parent / ws.STOP_LIST)
+        stop_hash = sha256_file(stop) if stop.is_file() else None
+        _same(seed["stop_list"], stop_hash)
         predecessor = seed["translations"][-1]
         snap = {"sha256": seed["glossary"]}
+    else:
+        name = (
+            "chapter-0003.yaml" if spec.snapshot == "seed-0003.yaml" else spec.snapshot
+        )
+        path = ws._straight(source_dir / SNAPS / name)
+    _same(sha256_file(path), snap["sha256"])
+    # Mirror prepare_slice: normal clones dump the filtered snapshot in insertion
+    # order with no stop-list. Reconstructed seed clones sort and copy seed stops.
+    filtered = ws._filter_glossary_for_start_chapter(ws._read(path), spec.start)
+    initial = yaml.safe_dump(filtered, allow_unicode=True, sort_keys=reconstructed)
+    _same(
+        inputs["glossary"],
+        sha256(initial.replace("\n", os.linesep).encode()).hexdigest(),
+    )
+    _same(inputs["stop_list"], stop_hash)
     if (
         inputs["snapshot"] != snap["sha256"]
         or inputs["style"] != source["files"]["style.yaml"]
@@ -258,13 +335,13 @@ def _inputs(root, clone, spec, source, inputs, records):
         or inputs["raw"]
         != [source["raw"][str(i)] for i in range(spec.start, spec.end + 1)]
         or inputs["raw"] != [row["raw"]["sha256"] for row in records[spec.start - 1 :]]
-        or not re.fullmatch("[0-9a-f]{64}", inputs["glossary"])
-        or (
-            inputs["stop_list"] is not None
-            and not re.fullmatch("[0-9a-f]{64}", inputs["stop_list"])
-        )
     ):
         raise ValueError("wrong initial state")
+
+
+def verified_legacy_parity(root, manifest, candidate):
+    """Task 17b must bind fresh legacy reruns to a verified parity fixture."""
+    raise ValueError("legacy parity evidence unavailable")
 
 
 def validate_receipt(root, name, pending, data, candidate):
@@ -290,7 +367,6 @@ def validate_receipt(root, name, pending, data, candidate):
         or str(UUID(run_id)) != run_id
         or summary["book_slug"] != spec.book
         or summary["group"] != spec.group
-        or (branch == "L0" and spec.group == "kl_dev" and not archived)
         or manifest["revision"] != revision
         or manifest["branch"] != branch
         or manifest["run_id"] != run_id
@@ -320,8 +396,21 @@ def validate_receipt(root, name, pending, data, candidate):
     ):
         raise ValueError("invalid trace")
     _runtime(manifest, branch, candidate, trace, archived)
+    parity = None
+    if branch == "L0" and not archived:
+        parity = verified_legacy_parity(root, manifest, candidate)
+        if not re.fullmatch("[a-f0-9]{64}", parity):
+            raise ValueError("invalid legacy parity")
     records = ws._prefix(clone, spec.end, spec.end + 1)
-    _inputs(root, clone, spec, data["evidence"][spec.book], manifest["inputs"], records)
+    _inputs(
+        root,
+        clone,
+        spec,
+        data["evidence"][spec.book],
+        manifest["inputs"],
+        records,
+        Path(data["sources"][spec.book]),
+    )
     qa = run._qa_counts(clone, spec)
     rows = []
     lengths = {}
@@ -342,7 +431,7 @@ def validate_receipt(root, name, pending, data, candidate):
         ):
             raise ValueError("incomplete chapter")
         hashes = _artifacts(
-            directory, spec, row, clone / record["translation"]["canonical_path"]
+            directory, spec, row, clone / record["translation"]["canonical_path"], trace
         )
         rows.append(
             dict(
@@ -362,7 +451,7 @@ def validate_receipt(root, name, pending, data, candidate):
     tokens, seconds = _costs(summary, trace, spec, branch, lengths)
     for row in rows:
         row.update(agy_tokens=tokens[row["chapter_id"]], active_seconds=seconds)
-    return rows, _digest([manifest, summary, trace, rows])
+    return rows, _digest([manifest, summary, trace, rows, parity])
 
 
 def verified_reviews(root, rows, receipts):
@@ -435,6 +524,18 @@ def development(root, candidate):
             raise ValueError("unpaired review")
         row.update(products, operational_ok=True, regressions_ok=True)
     result = evaluate(rows, slices)
+    result["timing"] = dict(
+        slice="native_trace_minus_wait",
+        chapter="allocated_equal_share",
+        historical="unavailable",
+    )
+    for metric in (
+        "cjk_per_second",
+        "baseline_cjk_per_second",
+        "throughput_ratio",
+        "cost_ratio",
+    ):
+        result["historical"][metric] = None
     if (
         reviews
         or not result["groups"]["kl_dev"]["passed"]
@@ -454,15 +555,33 @@ def development(root, candidate):
     return result, freeze
 
 
+def _publish(path, value):
+    # Exclusive atomic creation. A crash can leave only an ignored temporary
+    # file, never a half-written public candidate or commit marker.
+    staged = _save(path.with_name(f".{path.name}-{uuid4().hex}.tmp"), value)
+    try:
+        if os.name == "nt":
+            staged.rename(path)  # Windows refuses to replace an existing destination
+        else:
+            path.hardlink_to(staged)
+    finally:
+        staged.unlink(missing_ok=True)
+
+
 def freeze_candidate(root: Path, candidate: dict) -> str:
     root = ws._straight(root)
-    for filename in ("candidate.json", "freeze.json"):
-        ws.check_target(ws.PROJECT_ROOT / "books", root, root / filename)
+    marker = ws.check_target(ws.PROJECT_ROOT / "books", root, root / "freeze.json")
+    target = ws._straight(root / "candidate.json")
+    retry = target.exists()
+    if retry:
+        _same(_load(target), candidate)
     if any(root.glob("open-*.json")) or (root / "invalidated.json").exists():
         raise ValueError("prior opening")
     _, freeze = development(root, candidate)
-    _save(root / "candidate.json", candidate)
-    _save(root / "freeze.json", freeze)
+    if not retry:
+        _publish(target, candidate)
+    _same(_load(target), candidate)
+    _publish(marker, freeze)
     return freeze["config_digest"]
 
 
