@@ -53,6 +53,7 @@ def _revision():
         "--porcelain",
         "--",
         "src",
+        "tests",
         "tools/hybrid_benchmark",
         "tools/clone_book_benchmark.py",
         "uv.lock",
@@ -480,6 +481,17 @@ def validate_receipt(root, name, pending, data, candidate):
                 manifest_digest=manifest["manifest_digest"],
                 run_id=run_id,
                 artifacts=hashes,
+                labels_digest=_digest(data["labels"]),
+                receipt=name,
+                paths={
+                    stage: (directory / path).relative_to(root).as_posix()
+                    for stage, path in row["artifacts"].items()
+                },
+                raw_path=(clone / record["raw"]["canonical_path"])
+                .relative_to(root)
+                .as_posix(),
+                raw_hash=record["raw"]["sha256"],
+                warnings=qa[cid].get("warning", 0),
                 errors=qa[cid].get("error", 0),
                 label=next(
                     (
@@ -493,20 +505,34 @@ def validate_receipt(root, name, pending, data, candidate):
         )
     tokens, seconds = _costs(summary, trace, spec, branch, lengths)
     for row in rows:
-        row.update(agy_tokens=tokens[row["chapter_id"]], active_seconds=seconds)
+        row.update(
+            agy_tokens=tokens[row["chapter_id"]],
+            active_seconds=seconds,
+            operational_ok=trace["status"] == "completed"
+            and row["chapter_id"] in tokens
+            and seconds > 0,
+            counts=dict(
+                summary["totals"],
+                wait_seconds=summary["wait_seconds"],
+                replay_seconds=summary["replay_seconds"],
+            )
+            if row["chapter_id"] == spec.start
+            else None,
+        )
     return rows, _digest([manifest, summary, trace, rows, parity])
 
 
-def verified_reviews(root, rows, receipts):
-    """Task 17c must verify reviewer identities, adjudication, opaque bundle order,
-    content hashes and exact run IDs against these receipt and artifact digests.
-    Return {(book,cid,branch): {stage: rating}}, plus review/evidence digest
-    only after validating independent operational/regression checks.
-    """
-    raise ValueError("authenticated review evidence unavailable")
+def verified_reviews(root, rows, receipts, scope="dev"):
+    from tools.hybrid_benchmark import grading
+
+    reviews, digest = grading.verify(root, rows, receipts, scope)
+    tests = grading.regressions(_revision())
+    for row in rows:
+        row["regressions_ok"] = tests["exit_code"] == 0 and tests["passed"] > 0
+    return reviews, _digest([digest, tests])
 
 
-def development(root, candidate):
+def _development_inputs(root, candidate):
     slices, sources, data = read_manifest(root)
     specs = [s for s in slices if s.group == "kl_dev"]
     proposal = _load(root / "proposal.json")
@@ -540,11 +566,16 @@ def development(root, candidate):
         raise ValueError("stale or incomplete candidate")
     verify_sources(specs, sources, data)
     pending = {(s.key, b): s for s in specs for b in ("A", "L0", "B1", "selected")}
+    rows, receipts = _collect(root, pending, proposal["receipts"], data, candidate)
+    return rows, receipts, slices, data, proposal
+
+
+def _collect(root, pending, names, data, candidate):
     receipts = {}
     runs = set()
     inputs = {}
     rows = []
-    for name in proposal["receipts"]:
+    for name in names:
         batch, digest = validate_receipt(root, name, pending, data, candidate)
         receipts[name] = digest
         run_id = batch[0]["run_id"]
@@ -558,14 +589,22 @@ def development(root, candidate):
             if row["branch"] != "B1":
                 rows.append(row)
     if pending:
-        raise ValueError("missing development branch")
-    reviews, review_digest = verified_reviews(root, rows, receipts)
+        raise ValueError("missing benchmark branch")
+    return rows, receipts
+
+
+def _apply_reviews(rows, reviews):
     for row in rows:
         trial = row["branch"] == "selected"
         products = reviews.pop((row["book_slug"], row["chapter_id"], row["branch"]))
         if products.keys() != (row["artifacts"].keys() if trial else {"final"}):
             raise ValueError("unpaired review")
-        row.update(products, operational_ok=True, regressions_ok=True)
+        row.update(products)
+    if reviews:
+        raise ValueError("unexpected review")
+
+
+def _report(rows, slices):
     result = evaluate(rows, slices)
     result["timing"] = dict(
         slice="native_trace_minus_wait",
@@ -579,10 +618,32 @@ def development(root, candidate):
         "cost_ratio",
     ):
         result["historical"][metric] = None
-    if (
-        reviews
-        or not result["groups"]["kl_dev"]["passed"]
-        or not re.fullmatch("[a-f0-9]{64}", review_digest)
+    for field in (
+        "agy_tokens",
+        "reference_agy_tokens",
+        "active_seconds",
+        "baseline_seconds",
+    ):
+        result["historical"][field] = None
+    for spec in slices:
+        report = result["slices"][spec.key]
+        report["counters"] = {
+            r["branch"]: r["counts"]
+            for r in rows
+            if r["book_slug"] == spec.book
+            and r["chapter_id"] == spec.start
+            and r.get("counts")
+        }
+    return result
+
+
+def _scored_dev(root, candidate):
+    rows, receipts, slices, data, proposal = _development_inputs(root, candidate)
+    reviews, review_digest = verified_reviews(root, rows, receipts)
+    _apply_reviews(rows, reviews)
+    result = _report(rows, slices)
+    if not result["groups"]["kl_dev"]["passed"] or not re.fullmatch(
+        "[a-f0-9]{64}", review_digest
     ):
         raise ValueError("development gate failed")
     freeze = dict(
@@ -595,7 +656,63 @@ def development(root, candidate):
         scores_digest=_digest(rows),
         review_digest=review_digest,
     )
+    return result, freeze, rows
+
+
+def development(root, candidate):
+    result, freeze, _ = _scored_dev(root, candidate)
     return result, freeze
+
+
+def _independent_inputs(root, candidate):
+    from tools.hybrid_benchmark import lifecycle
+    from tools.hybrid_benchmark.score import BRANCHES
+
+    _same(check_freeze(root), _digest(candidate))
+    slices, _, data = read_manifest(root)
+    pending = {
+        (spec.key, branch): spec
+        for spec in slices
+        if spec.group != "kl_dev"
+        for branch in BRANCHES
+    }
+    expected = {f"open-{key}-{branch}.json" for key, branch in pending}
+    if {p.name for p in root.glob("open-*.json")} != expected:
+        raise ValueError("missing or unexpected opening")
+    names = []
+    for key, branch in pending:
+        ledger = lifecycle._registry() / lifecycle._owner(root) / f"{key}-{branch}"
+        directory = _load(ledger / "start-0.json")["directory"]
+        names.append(f"{directory}/summary.json")
+    rows, receipts = _collect(root, pending, names, data, candidate)
+    return rows, receipts, slices
+
+
+def prepare_reviews(root, candidate, group):
+    from tools.hybrid_benchmark import grading
+
+    if group == "kl_dev":
+        rows, receipts, *_ = _development_inputs(root, candidate)
+        return grading.prepare(root, rows, receipts)
+    rows, receipts, _ = _independent_inputs(root, candidate)
+    return grading.prepare(root, rows, receipts, "eval")
+
+
+def evaluate_all(root, candidate):
+    rows, receipts, slices = _independent_inputs(root, candidate)
+    _, freeze, dev = _scored_dev(root, candidate)
+    _same(_load(root / "freeze.json"), freeze)
+    if {r["run_id"] for r in dev}.intersection(r["run_id"] for r in rows):
+        raise ValueError("reused development run")
+    reviews, digest = verified_reviews(root, rows, receipts, "eval")
+    if not re.fullmatch("[a-f0-9]{64}", digest):
+        raise ValueError("invalid review binding")
+    _apply_reviews(rows, reviews)
+    _same(check_freeze(root), _digest(candidate))
+    result = _report(dev + rows, slices)
+    if result["coverage"] != 39:
+        raise ValueError("incomplete release evaluation")
+    return result
 
 
 def _publish(path, value):

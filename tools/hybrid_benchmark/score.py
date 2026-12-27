@@ -69,17 +69,23 @@ def _rating(r):
     return chapter_score(r["values"]), r["errors"]
 
 
-def review_score(rating):
-    first, second = rating["reviews"]
+def needs_adjudication(first, second):
     a, x = _rating(first)
     b, y = _rating(second)
     gap = abs(a - b)
-    if (
+    return (
         x != y
         or gap >= 1
         or math.isclose(gap, 1, rel_tol=0, abs_tol=1e-12)
         or first.get("findings") != second.get("findings")
-    ):
+    )
+
+
+def review_score(rating):
+    first, second = rating["reviews"]
+    a, x = _rating(first)
+    b, _ = _rating(second)
+    if needs_adjudication(first, second):
         if not rating.get("adjudication"):
             raise ValueError("adjudication required")
         return _rating(rating["adjudication"])
@@ -156,6 +162,7 @@ def _pair(rows, spec, cid, digest):
     return dict(
         note=note,
         cjk=trial["raw_cjk"],
+        warnings=trial.get("warnings", 0),
         cost=trial["agy_tokens"],
         reference_cost=reference["agy_tokens"],
         seconds=trial["active_seconds"],
@@ -185,6 +192,13 @@ def _metrics(pairs, expected):
         note_count=len(pairs) - len(prose),
         scored=len(prose),
         errors=total("errors"),
+        qa_warnings=total("warnings"),
+        warning_chapter_rate=ratio(sum(p["warnings"] > 0 for p in pairs), len(pairs)),
+        agy_tokens=total("cost"),
+        reference_agy_tokens=total("reference_cost"),
+        active_seconds=total("seconds"),
+        baseline_seconds=total("baseline_seconds"),
+        raw_cjk=total("cjk"),
         errors_per_1000=ratio(1000 * total("errors"), total("cjk")),
         operational_ok=all(p["operational_ok"] for p in pairs),
         cost_ratio=ratio(total("cost"), total("reference_cost")),

@@ -643,6 +643,8 @@ def test_freeze_provenance(tmp_path, monkeypatch):
 
     def reviewed(root, rows, receipts):
         assert len(receipts) == 12 and len(rows) == 51
+        for row in rows:
+            row["regressions_ok"] = True
         assert sum(r["agy_tokens"] for r in rows if r["branch"] == "selected") == 90
         assert (
             sum(r["active_seconds"] for r in rows if r["branch"] == "selected") == 300
@@ -761,3 +763,101 @@ def test_freeze_provenance(tmp_path, monkeypatch):
     (path.parent / row["artifacts"]["local"]).write_text("changed")
     with pytest.raises(ValueError):
         ev.check_freeze(root)
+
+
+def test_evaluate_all_cli_with_sealed_openings(rows, tmp_path, monkeypatch, capsys):
+    from tools.hybrid_benchmark import evidence as ev, lifecycle, grading
+    from uuid import uuid4
+
+    root = tmp_path / ".tmp-bench" / "case"
+    root.mkdir(parents=True)
+    monkeypatch.setattr(ws, "PROJECT_ROOT", tmp_path)
+    candidate = {"revision": "fake"}
+    run._save(root / "proposal.json", {"candidate": candidate})
+    run._save(root / "freeze.json", {"fake": 1})
+    monkeypatch.setattr(ev, "check_freeze", lambda root: run._digest(candidate))
+    monkeypatch.setattr(ev, "read_manifest", lambda root: (SLICES, {}, {}))
+    monkeypatch.setattr(
+        ev, "_scored_dev", lambda root, candidate: ({}, {"fake": 1}, rows[:51])
+    )
+    monkeypatch.setattr(ev, "_revision", lambda: "fake")
+    monkeypatch.setattr(
+        grading, "regressions", lambda revision: dict(exit_code=0, passed=1)
+    )
+    (root / "synthetic").write_text("fake")
+    for row in rows:
+        row.update(
+            run_id=str(uuid4()),
+            labels_digest="1" * 64,
+            raw_path="synthetic",
+            raw_hash=run.sha256_file(root / "synthetic"),
+        )
+    lookup = {}
+    for spec in SLICES:
+        if spec.group == "kl_dev":
+            continue
+        for branch in ("selected", "L0", "A"):
+            key = f"{spec.key}-{branch}"
+            ledger = lifecycle._registry() / lifecycle._owner(root) / key
+            ledger.mkdir(parents=True)
+            run._save(ledger / "start-0.json", dict(directory=key))
+            run._save(root / f"open-{key}.json", {})
+            lookup[key + "/summary.json"] = spec.key, branch
+
+    def validator(root, name, pending, data, candidate):
+        key, branch = lookup[name]
+        spec = pending.pop((key, branch))
+        batch = []
+        for row in rows:
+            if (
+                row["book_slug"] != spec.book
+                or row["branch"] != branch
+                or not spec.start <= row["chapter_id"] <= spec.end
+            ):
+                continue
+            trial = {
+                k: v
+                for k, v in row.items()
+                if k not in ("final", "local", "normalized", "regressions_ok")
+            }
+            stages = ["local", "final"] if branch == "selected" else ["final"]
+            trial.update(
+                paths=dict.fromkeys(stages, "synthetic"),
+                artifacts=dict.fromkeys(stages, row["raw_hash"]),
+                receipt=name,
+            )
+            batch.append(trial)
+        return batch, run._digest(name)
+
+    monkeypatch.setattr(ev, "validate_receipt", validator)
+
+    def execute(action):
+        return cli.main([action, "--root", str(root), "--group", "all"])
+
+    assert execute("bundles") == 0
+    assert execute("evaluate") == 2
+    for bundle in (root / "reviews-eval" / "bundles").glob("*.json"):
+        data = run._load(bundle)
+        rating = (
+            dict.fromkeys(NOTE_CHECKS, True)
+            if data["label"] == "author_note"
+            else dict(review(8), findings=[])
+        )
+        for role in ("first", "second"):
+            grading.register(
+                root,
+                "eval",
+                role,
+                dict(
+                    reviewer=str(uuid4()),
+                    challenge=data["challenge"],
+                    ratings=dict.fromkeys(data["texts"], rating),
+                ),
+            )
+    assert execute("evaluate") == 0
+    assert "coverage=39 passed=1" in capsys.readouterr().out
+    rows[-2]["errors"] = 1
+    assert execute("evaluate") == 2
+    rows[-2]["errors"] = 0
+    next(root.glob("open-*.json")).unlink()
+    assert execute("evaluate") == 2
