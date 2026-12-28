@@ -6,9 +6,23 @@ import re
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from .hybrid_policy import QualityDecision
+    from .hybrid_policy import Finding, QualityDecision
 
 MAX_REPAIR_LINES = 15
+
+
+def format_finding_detail(finding: "Finding") -> str:
+    ev = finding.evidence
+    if finding.code == "modern_pronoun" and ev.get("phrase"):
+        return f"modern_pronoun:{ev['phrase']}"
+    if finding.code == "rejected_alias" and ev.get("rejected_alias"):
+        expected = ev.get("expected_translation") or ev.get("expected")
+        if expected:
+            return f"rejected_alias:{ev['rejected_alias']}=>{expected}"
+        return f"rejected_alias:{ev['rejected_alias']}"
+    if finding.code == "cjk_residue" and ev.get("character"):
+        return f"cjk_residue:{ev['character']}"
+    return finding.code
 
 
 def _unique_object(pairs):
@@ -65,7 +79,7 @@ def repair_targets(decision: "QualityDecision", lines: list[str]) -> list[dict]:
         i = f.target_line
         if type(i) is not int or not 1 <= i <= len(lines):
             return []
-        reasons.setdefault(i, set()).add(f.code)
+        reasons.setdefault(i, set()).add(format_finding_detail(f))
     if len(reasons) > MAX_REPAIR_LINES:
         return []
     return [

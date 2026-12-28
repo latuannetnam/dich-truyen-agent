@@ -3467,3 +3467,90 @@ def test_balanced_mining_timing_and_limits(tmp_path, monkeypatch, mode):
     assert terms["陈平安"].translation == "Trần Bình An"
     assert len({"魏檗", "崔瀺"} & terms.keys()) == int(mode == "local")
     assert not hg.load_rejected_candidates(ws)
+
+
+def test_balanced_whole_chapter_rejection_formats_actionable_details(tmp_path: Path):
+    import re
+    from types import SimpleNamespace
+    from dich_truyen_agent.orchestrator.hybrid import _Rejected
+    from dich_truyen_agent.orchestrator.hybrid_policy import Finding, QualityDecision
+
+    decision = QualityDecision(
+        "FAIL",
+        (
+            Finding(
+                "modern_pronoun",
+                "FAIL",
+                "escalate",
+                297,
+                {"phrase": "cậu ta"},
+            ),
+            Finding(
+                "missing_scene_dividers",
+                "FAIL",
+                "escalate",
+                None,
+                {"expected": 2, "actual": 0},
+            ),
+        ),
+        "escalate",
+        "modern_pronoun",
+        {},
+    )
+    err = str(_Rejected(decision))
+    assert "modern_pronoun:cậu ta (line 297)" in err
+    assert "missing_scene_dividers (expected=2, actual=0)" in err
+
+    # End-to-end balanced fallback retry receives actionable detail in Attempt 3 prompt.
+    ws = _setup_workspace(tmp_path, {1: "陈平安" + "走" * 350}, tone="archaic")
+    cfg = OrchestratorConfig(
+        workspace_root=ws,
+        engine="hybrid",
+        seed_chapters=0,
+        hybrid_quality_profile="balanced",
+        hybrid_glossary_mode="off",
+        max_chapter_attempts=3,
+        stop_after="translate",
+    )
+    prompts: list[str] = []
+    body_bad = (
+        "Trần Bình An bước đi thật chậm. " * 25 + "\n\nĐột nhiên cậu ta dừng lại."
+    )
+    body_good = "Trần Bình An bước đi thật chậm. " * 25 + "\n\nĐột nhiên hắn dừng lại."
+
+    def translate_local(**kw):
+        return LocalCompletionResult(content="", wall_seconds=0.1, finish_reason="stop")
+
+    def send(prompt, **kw):
+        prompts.append(prompt)
+        m = re.search(r"(?:output_txt|staged_txt):\s*(\S+)", prompt)
+        assert m is not None
+        out = Path(m.group(1))
+        if len(prompts) <= 2:
+            # Call 1 (chunk_escalation) and Call 2 (fallback Attempt 2) fail with modern_pronoun
+            out.write_text(f"# Chương 1: Mở\n\n{body_bad}", encoding="utf-8")
+        else:
+            # Call 3 (fallback Attempt 3) fixes it cleanly
+            out.write_text(f"# Chương 1: Mở\n\n{body_good}", encoding="utf-8")
+        return _make_turn_result()
+
+    local = _FakeLocalRunner(
+        translate_local,
+        repair_fn=lambda **kw: (
+            [],
+            LocalCompletionResult(
+                content='{"patches": []}', wall_seconds=0.1, finish_reason="stop"
+            ),
+        ),
+    )
+    local.translate_balanced = translate_local
+    agy = SimpleNamespace(
+        open_translation_session=lambda **kw: SimpleNamespace(
+            send_turn=send, close=lambda: None
+        )
+    )
+    pipe, _, _ = _make_pipeline(ws, cfg, _FakeManager(), local, agy_runner=agy)
+    result = pipe.run_translation_loop()
+    assert result["status"] == "completed"
+    assert len(prompts) == 3
+    assert "modern_pronoun:cậu ta (line 5)" in prompts[2]

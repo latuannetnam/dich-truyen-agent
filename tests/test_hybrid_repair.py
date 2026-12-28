@@ -116,3 +116,33 @@ def test_reject_moved_divider():
     assert not accept_edit(
         evaluate("Một 甲.\n***\nHai."), evaluate("Một.\nHai.\n***"), {"cjk_residue"}
     )
+
+
+def test_repair_targets_include_specific_finding_details():
+    from dich_truyen_agent.orchestrator.hybrid_repair import repair_targets
+    from dich_truyen_agent.orchestrator.hybrid_policy import Finding, QualityDecision
+
+    lines = ["line1", "line2", "line3", "line4"]
+    decision = QualityDecision(
+        "FAIL",
+        (
+            Finding("modern_pronoun", "REVIEW", "repair", 2, {"phrase": "cậu ta"}),
+            Finding(
+                "rejected_alias",
+                "FAIL",
+                "repair",
+                3,
+                {"rejected_alias": "Bình", "expected_translation": "An"},
+            ),
+            Finding("cjk_residue", "FAIL", "repair", 4, {"character": "甲"}),
+        ),
+        "repair",
+        "rejected_alias",
+        {},
+    )
+    targets = repair_targets(decision, lines)
+    assert [t["reason"] for t in targets] == [
+        "modern_pronoun:cậu ta",
+        "rejected_alias:Bình=>An",
+        "cjk_residue:甲",
+    ]

@@ -1065,3 +1065,56 @@ def test_balanced_preserves_bracket_payload():
 
     assert "【" in balanced_craft({})
     assert normalize_cjk_punctuation("【Mưa 12】【Gió 3】") == "[Mưa 12][Gió 3]"
+
+
+def test_balanced_strict_json_sets_response_format_and_legacy_omits_it():
+    captured: list[dict] = []
+
+    def handler(req):
+        body = json.loads(req.content)
+        captured.append(body)
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {"content": '{"patches": []}'},
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {"completion_tokens": 5},
+            },
+        )
+
+    runner = LlamaServerRunner(
+        transport=httpx.MockTransport(handler), enable_cjk_logit_bias=False
+    )
+    runner.repair_lines(
+        chapter_id=1,
+        bad_lines=[{"line": 1, "text": "a"}],
+        glossary_context_text="",
+        style_data={},
+        balanced=True,
+    )
+    runner.extract_glossary_local(
+        chapter_id=1,
+        candidates=[{"term": "甲", "snippet": "甲说"}],
+        existing_glossary_text="",
+        balanced=True,
+    )
+    runner.repair_lines(
+        chapter_id=1,
+        bad_lines=[{"line": 1, "text": "a"}],
+        glossary_context_text="",
+        style_data={},
+        balanced=False,
+    )
+    runner.translate_balanced(
+        [{"role": "user", "content": "甲"}], cjk=1, chars=1, slot_ctx=4096
+    )
+
+    assert len(captured) == 4
+    assert captured[0].get("response_format") == {"type": "json_object"}
+    assert captured[1].get("response_format") == {"type": "json_object"}
+    assert "response_format" not in captured[2]
+    assert "response_format" not in captured[3]

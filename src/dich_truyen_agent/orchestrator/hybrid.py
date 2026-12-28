@@ -18,7 +18,12 @@ from .hybrid_chunks import (
     plan_chapter,
 )
 from .hybrid_policy import QualityDecision, assess
-from .hybrid_repair import accept_edit, repair_targets, validate_patches
+from .hybrid_repair import (
+    accept_edit,
+    format_finding_detail,
+    repair_targets,
+    validate_patches,
+)
 from .hybrid_terms import alias_collisions, review_alias_collisions
 import json
 from pathlib import Path
@@ -315,10 +320,38 @@ class _Collision(Exception):
     pass
 
 
+def _format_rejection_reason(decision: QualityDecision) -> str:
+    parts: list[str] = []
+    seen: set[str] = set()
+    for finding in decision.findings:
+        if finding.severity != "FAIL":
+            continue
+        detail = format_finding_detail(finding)
+        if finding.target_line is not None:
+            item = f"{detail} (line {finding.target_line})"
+        elif (
+            finding.code in ("missing_scene_dividers", "extra_scene_dividers")
+            and "expected" in finding.evidence
+            and "actual" in finding.evidence
+        ):
+            item = (
+                f"{detail} (expected={finding.evidence['expected']}, "
+                f"actual={finding.evidence['actual']})"
+            )
+        else:
+            item = detail
+        if item not in seen:
+            seen.add(item)
+            parts.append(item)
+        if len(parts) >= 15:
+            break
+    return "; ".join(parts) if parts else decision.reason
+
+
 class _Rejected(Exception):
     def __init__(self, decision):
         self.decision = decision
-        super().__init__(decision.reason)
+        super().__init__(_format_rejection_reason(decision))
 
 
 class HybridTranslationPipeline:

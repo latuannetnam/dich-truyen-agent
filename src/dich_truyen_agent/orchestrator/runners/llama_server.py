@@ -656,6 +656,8 @@ class LlamaServerRunner:
             payload["cache_prompt"] = cache_prompt
         if logit_bias:
             payload["logit_bias"] = logit_bias
+        if strict_json:
+            payload["response_format"] = {"type": "json_object"}
         started = time.monotonic()
         try:
             with httpx.Client(
