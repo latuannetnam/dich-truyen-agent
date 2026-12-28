@@ -237,3 +237,306 @@ def record_route_decision(
     if difficulty_summary is not None:
         updates["difficulty_summary"] = difficulty_summary
     return store.update_scope_state(scope, updates)
+
+
+def resolve_translation_route(
+    state: dict[str, Any],
+    config: Any,
+    ctx: dict[str, Any],
+) -> dict[str, Any]:
+    """Resolve effective translation engine, honoring pending confirmations and epoch locks.
+
+    Never starts llama-server for hard/agy routes, and blocks ``auto`` if no verified
+    calibration artifact/loader is available.
+    """
+    store: RoutingStore = ctx["store"]
+    scope = str(ctx.get("scope_digest") or "")
+    loaded = store.load(scope)
+    ws = state.get("workspace_root")
+    ws_lock = (
+        RoutingStore.load_workspace_lock(ws, scope)
+        if ws and scope
+        else {"locked_engine": None, "epoch": 0}
+    )
+
+    epoch = max(int(loaded.get("epoch", 0)), int(ws_lock.get("epoch", 0)))
+    locked_engine = loaded.get("locked_engine") or ws_lock.get("locked_engine")
+    requested = str(
+        getattr(config, "requested_engine", None) or getattr(config, "engine", "agy")
+    )
+    override = ctx.get("resume_override")
+    override_profile = ctx.get("resume_override_profile")
+    active_override = loaded["state"].get("active_override")
+    streak = int(loaded.get("streak", 0))
+    audit_count = int(loaded.get("audit_count", 0))
+
+    # 1. Always finish any pending confirmation boundary BEFORE applying overrides.
+    pending_conf = loaded.get("confirmation_pending")
+    if pending_conf is not None and pending_conf.get("verdict") is None:
+        finish_fn = ctx.get("finish_confirmation_boundary")
+        if callable(finish_fn):
+            fin = finish_fn(pending_conf)
+            if isinstance(fin, dict) and fin.get("status") in (
+                "paused",
+                "quota_wait_5h",
+                "blocked",
+                "error",
+            ):
+                return {
+                    "status": fin["status"],
+                    "error_code": fin.get("error_code"),
+                    "effective_engine": None,
+                    "routing_phase": "confirmation_pending",
+                    "routing_epoch": epoch,
+                    "streak": streak,
+                    "audit_count": audit_count,
+                }
+            if isinstance(fin, dict) and fin.get("should_lock"):
+                locked_engine = "agy"
+            elif isinstance(fin, dict):
+                streak = int(fin.get("new_streak", streak))
+            store.update_scope_state(
+                scope,
+                {
+                    "confirmation_pending": {**pending_conf, "verdict": fin},
+                    "locked_engine": locked_engine,
+                    "streak": streak,
+                },
+            )
+        else:
+            return {
+                "status": "paused",
+                "error_code": "confirmation_pending",
+                "effective_engine": None,
+                "routing_phase": "confirmation_pending",
+                "routing_epoch": epoch,
+            }
+
+    # 2. Apply explicit resume override after boundary recovery (epoch-guarded).
+    if override in ("agy", "hybrid"):
+        same_override = (
+            active_override == override
+            and override_profile is None
+            and loaded.get("effective_engine") == override
+        )
+        if override == "hybrid" and not same_override:
+            # Explicit --engine hybrid exits an agy lock in a NEW epoch with reset counters.
+            epoch += 1
+            locked_engine = None
+            streak = 0
+            audit_count = 0
+            selected_profile = override_profile or loaded["state"].get(
+                "hybrid_quality_profile", "easy"
+            )
+            store.update_scope_state(
+                scope,
+                {
+                    "epoch": epoch,
+                    "locked_engine": None,
+                    "effective_engine": "hybrid",
+                    "streak": 0,
+                    "audit_count": 0,
+                    "active_override": "hybrid",
+                    "hybrid_quality_profile": selected_profile,
+                },
+            )
+            return {
+                "status": "ok",
+                "effective_engine": "hybrid",
+                "hybrid_quality_profile": selected_profile,
+                "routing_phase": "override_hybrid",
+                "routing_epoch": epoch,
+                "streak": streak,
+                "audit_count": audit_count,
+                "start_llama": True,
+            }
+        if override == "agy":
+            store.update_scope_state(
+                scope,
+                {
+                    "effective_engine": "agy",
+                    "active_override": "agy",
+                },
+            )
+            return {
+                "status": "ok",
+                "effective_engine": "agy",
+                "routing_phase": "override_agy",
+                "routing_epoch": epoch,
+                "streak": streak,
+                "audit_count": audit_count,
+                "start_llama": False,
+            }
+
+    # 3. Cross-run agy lock cannot be cleared by plain resume or --engine auto.
+    if locked_engine == "agy":
+        return {
+            "status": "ok",
+            "effective_engine": "agy",
+            "routing_phase": "locked_agy",
+            "routing_epoch": epoch,
+            "streak": streak,
+            "audit_count": audit_count,
+            "start_llama": False,
+        }
+
+    # 4. Non-auto explicit engines preserve existing behavior directly.
+    if requested != "auto":
+        return {
+            "status": "ok",
+            "effective_engine": requested,
+            "routing_phase": f"explicit_{requested}",
+            "routing_epoch": epoch,
+            "streak": streak,
+            "audit_count": audit_count,
+            "start_llama": requested == "hybrid",
+        }
+
+    # 5. Return already-persisted route decision on resume.
+    saved_eff = loaded.get("effective_engine")
+    if saved_eff in ("agy", "hybrid"):
+        return {
+            "status": "ok",
+            "effective_engine": saved_eff,
+            "routing_phase": "resumed_route",
+            "routing_epoch": epoch,
+            "streak": streak,
+            "audit_count": audit_count,
+            "start_llama": saved_eff == "hybrid",
+        }
+
+    # 6. Auto routing requires a verified calibration loader/artifact.
+    loader = ctx.get("load_calibration")
+    anchors: dict[str, Any] | None = None
+    if callable(loader):
+        cal_res = loader()
+        if isinstance(cal_res, dict) and cal_res.get("status") == "missing":
+            cal_res = None
+        anchors = cal_res
+    if not anchors:
+        return {
+            "status": "blocked",
+            "error_code": "missing_calibration",
+            "error_message": "Auto routing requires a verified difficulty calibration artifact",
+            "effective_engine": None,
+            "routing_phase": "calibration_missing",
+            "routing_epoch": epoch,
+            "start_llama": False,
+        }
+
+    # Classify source windows (injected summary or extract+classify callback).
+    summary = ctx.get("difficulty_summary")
+    if summary is None and callable(ctx.get("classify_source")):
+        summary = ctx["classify_source"](anchors)
+    if not isinstance(summary, dict):
+        return {
+            "status": "blocked",
+            "error_code": "missing_difficulty_summary",
+            "effective_engine": None,
+            "routing_phase": "classify",
+            "routing_epoch": epoch,
+            "start_llama": False,
+        }
+
+    source_review = ctx.get("source_review")
+    probe_results = list(ctx.get("probe_results") or [])
+    decision = select_route(summary, source_review, probe_results)
+
+    if decision == "source_review":
+        review_fn = ctx.get("run_source_review")
+        if callable(review_fn):
+            source_review = review_fn(summary)
+            if isinstance(source_review, dict) and source_review.get("status") in (
+                "paused",
+                "quota_wait_5h",
+            ):
+                return {
+                    "status": source_review["status"],
+                    "error_code": source_review.get("error_code"),
+                    "effective_engine": None,
+                    "routing_phase": "source_review",
+                    "routing_epoch": epoch,
+                    "start_llama": False,
+                }
+            decision = select_route(summary, source_review, probe_results)
+
+    if decision == "probe":
+        # Run missing sequential seeds FIRST before cloning for isolated probe.
+        seed_target = int(getattr(config, "seed_chapters", 3))
+        seed_done = list(loaded.get("seed_completed") or [])
+        run_seed_fn = ctx.get("run_seed")
+        if seed_target > 0 and len(seed_done) < seed_target and callable(run_seed_fn):
+            for sid in range(1, seed_target + 1):
+                if sid in seed_done:
+                    continue
+                s_res = run_seed_fn(sid)
+                if isinstance(s_res, dict) and s_res.get("status") in (
+                    "paused",
+                    "quota_wait_5h",
+                    "blocked",
+                    "error",
+                ):
+                    store.update_scope_state(scope, {"seed_completed": seed_done})
+                    return {
+                        "status": s_res["status"],
+                        "error_code": s_res.get("error_code"),
+                        "effective_engine": None,
+                        "routing_phase": "seed",
+                        "routing_epoch": epoch,
+                        "seed_completed": seed_done,
+                        "start_llama": False,
+                    }
+                seed_done.append(sid)
+            store.update_scope_state(scope, {"seed_completed": seed_done})
+
+        probe_fn = ctx.get("run_probe")
+        if callable(probe_fn):
+            next_id = int(ctx.get("next_chapter_id") or (max(seed_done, default=0) + 1))
+            last_id = int(ctx.get("last_chapter_id") or next_id)
+            pids = probe_ids(next_id, last_id, seed_target)
+            probe_results = list(probe_fn(pids))
+            if any(
+                isinstance(p, dict) and p.get("status") in ("paused", "quota_wait_5h")
+                for p in probe_results
+            ):
+                p_st = next(
+                    p["status"]
+                    for p in probe_results
+                    if p.get("status") in ("paused", "quota_wait_5h")
+                )
+                return {
+                    "status": p_st,
+                    "effective_engine": None,
+                    "routing_phase": "probe",
+                    "routing_epoch": epoch,
+                    "seed_completed": seed_done,
+                    "start_llama": False,
+                }
+            decision = select_route(summary, source_review, probe_results)
+
+    if decision not in ("agy", "hybrid"):
+        return {
+            "status": "paused",
+            "error_code": f"awaiting_{decision}",
+            "effective_engine": None,
+            "routing_phase": decision,
+            "routing_epoch": epoch,
+            "start_llama": False,
+        }
+
+    record_route_decision(
+        store,
+        scope,
+        route=decision,
+        reason=f"auto_{summary.get('label', 'unknown')}",
+        difficulty_summary=summary,
+    )
+    return {
+        "status": "ok",
+        "effective_engine": decision,
+        "routing_phase": f"routed_{decision}",
+        "routing_epoch": epoch,
+        "streak": streak,
+        "audit_count": audit_count,
+        "start_llama": decision == "hybrid",
+    }

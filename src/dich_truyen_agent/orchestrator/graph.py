@@ -1451,7 +1451,36 @@ def build_orchestrator_graph(
         run_id = state["run_id"]
         run_dir = Path(state["run_dir"])
 
-        if config is not None and config.engine == "hybrid":
+        if config is not None and config.engine == "auto":
+            from dich_truyen_agent.orchestrator.book_router import (
+                resolve_translation_route,
+            )
+            from dich_truyen_agent.orchestrator.routing_store import RoutingStore
+
+            store = RoutingStore(run_dir)
+            scope_digest = (
+                sha256_file(paths.source_scope) if paths.source_scope.is_file() else ""
+            )
+            route_res = resolve_translation_route(
+                state,
+                config,
+                {"store": store, "scope_digest": scope_digest},
+            )
+            if route_res["status"] != "ok":
+                return {
+                    "status": route_res["status"],
+                    "error_code": route_res.get("error_code"),
+                    "error_message": route_res.get("error_message")
+                    or f"Auto routing stopped in {route_res.get('routing_phase')}",
+                    "effective_engine": None,
+                    "routing_epoch": route_res.get("routing_epoch", 0),
+                    "routing_phase": route_res.get("routing_phase"),
+                }
+            chosen_engine = route_res["effective_engine"]
+        else:
+            chosen_engine = config.engine if config is not None else "agy"
+
+        if config is not None and chosen_engine == "hybrid":
             from dich_truyen_agent.orchestrator.hybrid import HybridTranslationPipeline
 
             active_j = journal or AttemptJournal(run_dir / "attempts.json")
