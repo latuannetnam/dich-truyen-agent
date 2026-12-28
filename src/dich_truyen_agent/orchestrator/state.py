@@ -33,6 +33,9 @@ class BookOrchestratorState(TypedDict):
     quota_pause_reason: str | None
     quota_wait_cycles: int
     run_dir: str
+    effective_engine: str | None
+    routing_epoch: int
+    routing_phase: str | None
 
 
 def create_initial_state(
@@ -59,4 +62,7 @@ def create_initial_state(
         quota_pause_reason=None,
         quota_wait_cycles=0,
         run_dir=str(run_dir.resolve()),
+        effective_engine=config.effective_engine,
+        routing_epoch=0,
+        routing_phase=None,
     )

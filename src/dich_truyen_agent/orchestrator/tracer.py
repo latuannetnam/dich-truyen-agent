@@ -511,6 +511,35 @@ class ActivityTracer:
                 self.summary.report_paths.append(path)
                 self._write_summary_locked()
 
+    def record_routing_event(self, event: dict[str, Any]) -> None:
+        """Append a scrubbed, content-free v2.12 routing event to hybrid_summary."""
+        forbidden = {
+            "raw",
+            "raw_text",
+            "text",
+            "body",
+            "content",
+            "translation",
+            "vi",
+            "prompt",
+            "messages",
+        }
+        for key in event:
+            if str(key) in forbidden:
+                raise ValueError(f"forbidden prose key {key!r} in routing event")
+        sanitized = {
+            k: scrub_sensitive_text(v) if isinstance(v, str) else v
+            for k, v in event.items()
+        }
+        sanitized.setdefault("timestamp", datetime.now(UTC).isoformat())
+        with self._lock:
+            hs = self.summary.hybrid_summary
+            events = hs.setdefault("routing_events", [])
+            events.append(sanitized)
+            if sanitized.get("usage_unknown"):
+                hs["unknown_usage_count"] = int(hs.get("unknown_usage_count", 0)) + 1
+            self._write_summary_locked()
+
     def update_scope(
         self,
         *,
