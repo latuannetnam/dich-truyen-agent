@@ -52,3 +52,39 @@ def test_balanced_brackets_missing_payload_number_and_neighbor_hash():
     sel_ids = [rid for b in sel for rid in b["region_ids"]]
     assert reg_a[1]["id"] in sel_ids
     assert reg_a[0]["id"] not in sel_ids
+
+
+def test_header_ordinal_and_chinese_arabic_numeral_equivalence():
+    # Header ordinals match across Chinese/Arabic numerals
+    r_ok = align("第四章 山门\n第六百七十二章 标题", "# Chương 4: Sơn Môn\nCâu hai.")
+    assert r_ok[0]["kind"] == "header"
+    assert "number_mismatch" not in r_ok[0]["risk"]
+
+    r_ok_big = align("第六百七十二章 标题\n正文。", "# Chương 672: Tiêu Đề\nChính văn.")
+    assert "number_mismatch" not in r_ok_big[0]["risk"]
+
+    r_bad = align("第四章 山门\n正文。", "# Chương 5: Sơn Môn\nChính văn.")
+    assert "number_mismatch" in r_bad[0]["risk"]
+
+    # Body Chinese↔Arabic numerals match, real mismatch still flagged
+    body_ok = align("他取出三百灵石。", "Hắn lấy ra 300 linh thạch.")
+    assert "number_mismatch" not in body_ok[0]["risk"]
+
+    body_bad = align("【获得灵石100块】", "[Nhận được linh thạch 10]")
+    assert "number_mismatch" in body_bad[0]["risk"]
+    assert "bracket_payload_number_mismatch" in body_bad[0]["risk"]
+
+
+def test_clean_split_not_uncertain_while_bad_split_is_uncertain():
+    # Clean 1:2 split with normal ~2.5x ratio and no anchor mismatch -> uncertain=False
+    src = "林青走进山门，目光环顾四周的古老殿宇，心中暗自赞叹不已。"
+    vi_1 = "Lâm Thanh bước vào sơn môn, ánh mắt đảo quanh những cổ điện nguy nga,"
+    vi_2 = "trong lòng thầm cảm thán không dứt."
+    regs_clean = align(src, f"{vi_1}\n{vi_2}")
+    assert len(regs_clean) == 1
+    assert len(regs_clean[0]["target_ids"]) == 2
+    assert regs_clean[0]["uncertain"] is False
+
+    # Badly mismatched 1:2 split (very short ratio or anchor mismatch) -> uncertain=True
+    regs_bad = align(src, "Quá ngắn.\nNgắn.")
+    assert regs_bad[0]["uncertain"] is True

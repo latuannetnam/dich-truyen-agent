@@ -7,6 +7,7 @@ import re
 from typing import Any
 
 from dich_truyen_agent.orchestrator.hybrid_repair import stable_defect_id
+from dich_truyen_agent.text_norm import normalize_cjk_punctuation
 
 
 def accept_revision(
@@ -70,8 +71,9 @@ def _apply_line_patch(
 
 
 def _python_normalize(text: str) -> str:
-    # Deterministic idempotent whitespace cleanup only (never invents content).
-    return "\n".join(re.sub(r"[ \t]+$", "", ln) for ln in (text or "").splitlines())
+    # Deterministic idempotent CJK punctuation & whitespace normalization (never invents content).
+    normalized = normalize_cjk_punctuation(text or "")
+    return "\n".join(re.sub(r"[ \t]+$", "", ln) for ln in normalized.splitlines())
 
 
 def _audit_ids(

@@ -16,6 +16,7 @@ from dich_truyen_agent.orchestrator.routing_store import RoutingStore, make_op_k
 from dich_truyen_agent.orchestrator.semantic_qa import audit_candidate
 from dich_truyen_agent.paths import workspace_paths
 from dich_truyen_agent.storage import sha256_file
+from dich_truyen_agent.text_norm import normalize_cjk_punctuation
 
 
 def _sha256(text: str) -> str:
@@ -261,7 +262,7 @@ def run_easy_chapter(chapter: int, ctx: dict[str, Any]) -> dict[str, Any]:
         pieces: list[str] = []
         for span_plan in plan:
             pieces.append(str(gen_fn(span_plan)))
-        gen_text = "\n".join(pieces)
+        gen_text = normalize_cjk_punctuation("\n".join(pieces))
         d_hash = _sha256(gen_text)
         artifacts["D"] = {"hash": d_hash, "origin": "local"}
 

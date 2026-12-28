@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from hashlib import sha256
 import json
 import re
@@ -13,8 +14,55 @@ from dich_truyen_agent.orchestrator.hybrid_quality import is_scene_divider_line
 _NUM_RE = re.compile(r"\d+(?:[.,]\d+)?")
 _SRC_BRACKET_RE = re.compile(r"【([^】]*)】")
 _TGT_BRACKET_RE = re.compile(r"\[([^\]]*)\]")
-_VI_HEADER_RE = re.compile(r"^#\s*Chương\s+\d+", re.IGNORECASE)
-_ZH_HEADER_RE = re.compile(r"^第[\d一二三四五六七八九十百千万零两]+章")
+_VI_HEADER_RE = re.compile(r"^#\s*Chương\s+(\d+)", re.IGNORECASE)
+_ZH_HEADER_RE = re.compile(r"^第([\d零〇一二两三四五六七八九十百千万亿]+)章")
+_ZH_NUM_RE = re.compile(r"[零〇一二两三四五六七八九十百千万亿]+")
+_ZH_DIGITS = {
+    "零": 0,
+    "〇": 0,
+    "一": 1,
+    "二": 2,
+    "两": 2,
+    "三": 3,
+    "四": 4,
+    "五": 5,
+    "六": 6,
+    "七": 7,
+    "八": 8,
+    "九": 9,
+}
+_ZH_UNITS = {"十": 10, "百": 100, "千": 1000}
+_ZH_BIG_UNITS = {"万": 10_000, "亿": 100_000_000}
+_VI_WORD_DIGITS = {
+    "không": 0,
+    "một": 1,
+    "mốt": 1,
+    "hai": 2,
+    "ba": 3,
+    "bốn": 4,
+    "tư": 4,
+    "năm": 5,
+    "lăm": 5,
+    "nhăm": 5,
+    "sáu": 6,
+    "bảy": 7,
+    "bẩy": 7,
+    "tám": 8,
+    "chín": 9,
+}
+_VI_WORD_SCALE = {
+    "mươi": 10,
+    "chục": 10,
+    "trăm": 100,
+    "nghìn": 1_000,
+    "ngàn": 1_000,
+    "vạn": 10_000,
+    "triệu": 1_000_000,
+    "tỷ": 1_000_000_000,
+    "tỉ": 1_000_000_000,
+}
+_VI_NUM_TOKENS = set(_VI_WORD_DIGITS) | set(_VI_WORD_SCALE) | {"mười", "lẻ", "linh"}
+_VI_WORD_RE = re.compile(r"[a-zA-Zà-ỹÀ-Ỹ]+")
 _SCHEMA_OVERHEAD_TOKENS = 320
 _MIN_OUTPUT_RESERVE_TOKENS = 512
 
@@ -80,6 +128,153 @@ def _numbers(text: str) -> list[str]:
     return sorted(_NUM_RE.findall(text or ""))
 
 
+def _zh_to_int(token: str) -> int | None:
+    s = (token or "").strip()
+    if not s:
+        return None
+    if s.isascii() and s.isdigit():
+        return int(s)
+    total = 0
+    section = 0
+    number = 0
+    seen = False
+    for ch in s:
+        if ch in _ZH_DIGITS:
+            number = _ZH_DIGITS[ch]
+            seen = True
+        elif ch in _ZH_UNITS:
+            unit = _ZH_UNITS[ch]
+            if not seen:
+                number = 1
+            section += number * unit
+            number = 0
+            seen = False
+        elif ch in _ZH_BIG_UNITS:
+            big = _ZH_BIG_UNITS[ch]
+            section += number
+            if section == 0:
+                section = 1
+            total += section * big
+            section = 0
+            number = 0
+            seen = False
+        else:
+            return None
+    return total + section + number
+
+
+def _extract_zh_number_values(text: str) -> Counter[int]:
+    vals: Counter[int] = Counter()
+    for m in _ZH_NUM_RE.finditer(text or ""):
+        v = _zh_to_int(m.group(0))
+        if v is not None:
+            vals[v] += 1
+    return vals
+
+
+def _parse_vi_num_tokens(tokens: list[str]) -> int | None:
+    total = 0
+    section = 0
+    current = 0
+    saw_value = False
+    for tok in tokens:
+        if tok in _VI_WORD_DIGITS:
+            val = _VI_WORD_DIGITS[tok]
+            if (
+                saw_value
+                and current > 0
+                and tok
+                in ("một", "hai", "ba", "bốn", "năm", "sáu", "bảy", "tám", "chín")
+            ):
+                # Consecutive standalone digits without scale stop cleanly via caller
+                section += current
+                current = val
+            else:
+                current = val
+            saw_value = True
+        elif tok == "mười":
+            section += 10
+            current = 0
+            saw_value = True
+        elif tok in ("lẻ", "linh"):
+            continue
+        elif tok in _VI_WORD_SCALE:
+            scale = _VI_WORD_SCALE[tok]
+            if scale >= 1_000:
+                section += current
+                if section == 0:
+                    section = 1
+                total += section * scale
+                section = 0
+                current = 0
+            else:
+                base = current if current > 0 else 1
+                section += base * scale
+                current = 0
+            saw_value = True
+    return (total + section + current) if saw_value else None
+
+
+def _extract_vi_word_number_values(text: str) -> Counter[int]:
+    vals: Counter[int] = Counter()
+    words = [w.lower() for w in _VI_WORD_RE.findall(text or "")]
+    run: list[str] = []
+    for w in words:
+        if w in _VI_NUM_TOKENS:
+            run.append(w)
+        else:
+            if run:
+                v = _parse_vi_num_tokens(run)
+                if v is not None:
+                    vals[v] += 1
+                run = []
+    if run:
+        v = _parse_vi_num_tokens(run)
+        if v is not None:
+            vals[v] += 1
+    return vals
+
+
+def _header_ordinal(text: str, *, is_source: bool) -> int | None:
+    stripped = (text or "").strip()
+    if is_source:
+        m = _ZH_HEADER_RE.match(stripped)
+        return _zh_to_int(m.group(1)) if m else None
+    m = _VI_HEADER_RE.match(stripped)
+    return int(m.group(1)) if m else None
+
+
+def _number_mismatch(src_text: str, tgt_text: str) -> bool:
+    src_nums = Counter(_NUM_RE.findall(src_text or ""))
+    tgt_nums = Counter(_NUM_RE.findall(tgt_text or ""))
+    if src_nums == tgt_nums:
+        return False
+    only_src = src_nums - tgt_nums
+    only_tgt = tgt_nums - src_nums
+
+    if only_tgt:
+        zh_vals = _extract_zh_number_values(src_text)
+        for num_str, count in only_tgt.items():
+            if not (num_str.isascii() and num_str.isdigit()):
+                return True
+            val = int(num_str)
+            if zh_vals[val] < count:
+                return True
+            zh_vals[val] -= count
+
+    if only_src:
+        vi_vals = _extract_vi_word_number_values(tgt_text)
+        for num_str, count in only_src.items():
+            if not (num_str.isascii() and num_str.isdigit()):
+                return True
+            val = int(num_str)
+            if vi_vals[val] < count:
+                return True
+            vi_vals[val] -= count
+
+    return False
+
+
 def _brackets(text: str, pattern: re.Pattern[str]) -> list[str]:
     return pattern.findall(text or "")
 
@@ -114,7 +309,15 @@ def _risk_flags(
         if src_br_nums != tgt_br_nums:
             risks.append("bracket_payload_number_mismatch")
 
-    if _numbers(src_text) != _numbers(tgt_text):
+    if kind == "header":
+        s_ord = _header_ordinal(src_text, is_source=True)
+        t_ord = _header_ordinal(tgt_text, is_source=False)
+        if s_ord is not None and t_ord is not None:
+            if s_ord != t_ord:
+                risks.append("number_mismatch")
+        elif _number_mismatch(src_text, tgt_text):
+            risks.append("number_mismatch")
+    elif _number_mismatch(src_text, tgt_text):
         risks.append("number_mismatch")
 
     src_len = max(1, len(src_text))
@@ -127,11 +330,11 @@ def _risk_flags(
 
 def _pair_cost(src: str, tgt: str) -> float:
     src_len = max(1.0, float(len(src)))
-    # Expected Vietnamese length roughly 2.2x-3.0x Chinese char count
-    expected = src_len * 2.5
+    # Expected Vietnamese length roughly 3.4x-3.7x Chinese char count (measured median 3.55x)
+    expected = src_len * 3.5
     len_cost = abs(len(tgt) - expected) / expected
     anchor_penalty = 0.0
-    if _numbers(src) != _numbers(tgt):
+    if _number_mismatch(src, tgt):
         anchor_penalty += 1.2
     src_br = len(_SRC_BRACKET_RE.findall(src))
     tgt_br = len(_TGT_BRACKET_RE.findall(tgt))
@@ -297,7 +500,9 @@ def align(raw: str, vi: str) -> list[dict[str, Any]]:
             "uncertain_alignment" in risk
             or "unmatched_source" in risk
             or "unmatched_target" in risk
-            or (len(s_ids) > 1 or len(t_ids) > 1)
+            or (
+                (len(s_ids) > 1 or len(t_ids) > 1) and _pair_cost(s_text, t_text) > 0.65
+            )
         )
         if not matched and kind == "body":
             kind = "unmatched"

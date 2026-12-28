@@ -108,3 +108,57 @@ def test_out_of_batch_ephemeral_reject_failed_overlay_and_canonical_guard():
     locked = {"旧名": {"translation": "Cũ", "rejected_aliases": ["Cấm"]}}
     delta = verified_delta(ok_overlay, "Hắn bước vào Thanh Vân Tông. Mới.", locked)
     assert list(delta) == ["青云宗"]
+
+
+def test_prepare_terms_supports_llama_server_runner_kwonly_signature():
+    from types import SimpleNamespace
+
+    from dich_truyen_agent.models import GlossaryTerm
+
+    seen: list[dict] = []
+
+    class LlamaStyleLocal:
+        def extract_glossary_local(
+            self,
+            *,
+            chapter_id: int,
+            candidates: list[dict],
+            existing_glossary_text: str,
+            max_tokens: int = 2048,
+            balanced: bool = False,
+        ):
+            seen.append(
+                {
+                    "chapter_id": chapter_id,
+                    "candidates": candidates,
+                    "existing_glossary_text": existing_glossary_text,
+                    "balanced": balanced,
+                }
+            )
+            first = candidates[0]["term"]
+            terms = {
+                first: GlossaryTerm(
+                    translation="Thanh Vân Tông",
+                    category="sect",
+                    source=f"chapter_{chapter_id}_proposal",
+                )
+            }
+            rejected = [c["term"] for c in candidates[1:2]]
+            return terms, rejected, SimpleNamespace(content="{}")
+
+    res = prepare_terms(
+        4,
+        "青云宗山门大开，紫霄峰弟子齐聚。",
+        [],
+        {"林青": {"translation": "Lâm Thanh", "category": "character"}},
+        local=LlamaStyleLocal(),
+        review=None,
+    )
+    assert res["status"] == "ok"
+    assert res["calls_local"] == 1
+    assert seen and seen[0]["balanced"] is True
+    assert "林青" in seen[0]["existing_glossary_text"]
+    assert res["proposed"]
+    first_src = seen[0]["candidates"][0]["term"]
+    assert res["proposed"][first_src]["translation"] == "Thanh Vân Tông"
+    assert res["proposed"][first_src]["origin"] == "local_provisional"

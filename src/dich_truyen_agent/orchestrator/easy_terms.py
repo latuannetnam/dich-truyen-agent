@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from hashlib import sha256
+import inspect
 from typing import Any
 
 from dich_truyen_agent.orchestrator.hybrid_glossary import (
@@ -88,6 +89,62 @@ def _validate_local_decisions(
     return proposed, unresolved, ephemeral_rejected
 
 
+def _format_existing_glossary(locked: dict[str, Any]) -> str:
+    lines: list[str] = []
+    for src, entry in (locked or {}).items():
+        s = str(src).strip()
+        if not s:
+            continue
+        if isinstance(entry, dict):
+            trans = str(entry.get("translation") or "").strip()
+            cat = str(entry.get("category") or "other")
+            if trans:
+                lines.append(f"- {s} => {trans} ({cat})")
+        elif isinstance(entry, str) and entry.strip():
+            lines.append(f"- {s} => {entry.strip()}")
+    return "\n".join(lines)
+
+
+def _uses_llama_glossary_kwonly(fn: Any) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    params = sig.parameters
+    return (
+        "chapter_id" in params
+        and "candidates" in params
+        and params["chapter_id"].kind is inspect.Parameter.KEYWORD_ONLY
+    )
+
+
+def _adapt_llama_glossary_result(raw_local: Any) -> dict[str, Any]:
+    if not isinstance(raw_local, tuple) or len(raw_local) < 2:
+        raise ValueError("unexpected llama extract_glossary_local return shape")
+    terms_dict, rejected_list = raw_local[0], raw_local[1]
+    accepted: list[dict[str, Any]] = []
+    if isinstance(terms_dict, dict):
+        for src, term in terms_dict.items():
+            if isinstance(term, dict):
+                trans = str(term.get("translation") or "").strip()
+                cat = str(term.get("category") or "term").strip()
+            else:
+                trans = str(getattr(term, "translation", "") or "").strip()
+                cat = str(getattr(term, "category", "term") or "term").strip()
+            accepted.append(
+                {
+                    "source": str(src).strip(),
+                    "translation": trans,
+                    "category": cat,
+                }
+            )
+    return {
+        "accepted": accepted,
+        "unresolved": [],
+        "rejected": [str(x).strip() for x in (rejected_list or []) if str(x).strip()],
+    }
+
+
 def prepare_terms(
     chapter: int,
     raw: str,
@@ -147,7 +204,17 @@ def prepare_terms(
     if local is not None and hasattr(local, "extract_glossary_local"):
         calls_local = 1
         try:
-            raw_local = local.extract_glossary_local(local_payload)
+            fn = local.extract_glossary_local
+            if _uses_llama_glossary_kwonly(fn):
+                raw_tuple = fn(
+                    chapter_id=int(chapter),
+                    candidates=[c.to_dict() for c in candidates],
+                    existing_glossary_text=_format_existing_glossary(locked),
+                    balanced=True,
+                )
+                raw_local = _adapt_llama_glossary_result(raw_tuple)
+            else:
+                raw_local = fn(local_payload)
             proposed, unresolved, rejected = _validate_local_decisions(
                 raw_local, allowed_terms, rejected_aliases
             )

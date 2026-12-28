@@ -262,3 +262,369 @@ def test_grade_single_blind_deduplicates_identical_hashes():
     # Only 2 unique texts sent (text-0, text-1), NOT 4 duplicates!
     assert "text-2" not in seen_prompts[0]
     assert out["L0"]["score"] == out["sel_L"]["score"] == out["sel_H"]["score"] == 8.0
+
+
+def test_easy_tail_chains_and_normalizes_draft_d(tmp_path: Path):
+    books = _make_dev_books(tmp_path / "books")
+    bench_root = PROJECT_ROOT / ".tmp-bench" / "v2120" / f"_pytest-tail-{tmp_path.name}"
+    bench_root.mkdir(parents=True, exist_ok=True)
+    (bench_root / "calibration.json").write_text(
+        json.dumps(
+            {
+                "separates_anchors": True,
+                "digest": "cal-d",
+                "model_fingerprint": {"model": "mock"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    seen_prompts: list[str] = []
+
+    class TailSpyLocal(FakeLocalRunner):
+        def __init__(self) -> None:
+            self.n = 0
+
+        def _chat_complete(self, messages, **_kwargs):
+            self.n += 1
+            seen_prompts.append(json.dumps(messages, ensure_ascii=False))
+            return SimpleNamespace(
+                content=f"# Chương {self.n}: T\n\n【Linh thạch 100】 Đuôi_D_{self.n}."
+            )
+
+    def fake_agy(prompt: str, *, model: str, phase: str):
+        usage = {"input_tokens": 100, "cache_read_tokens": 0, "output_tokens": 50}
+        if phase.startswith("label_ch"):
+            cid = int(phase.split("ch")[1])
+            return (
+                json.dumps(
+                    {
+                        "chapter_id": cid,
+                        "label": "author_note" if cid == 1453 else "prose",
+                    }
+                ),
+                usage,
+                0.05,
+            )
+        if phase.startswith("gold_d_ch"):
+            return json.dumps({"defects": []}), usage, 0.05
+        if phase.startswith("blind_"):
+            if "thông báo/lời tác giả" in prompt:
+                note_ok = {k: True for k in NOTE_CHECKS}
+                return (
+                    json.dumps({"ratings": {f"text-{i}": note_ok for i in range(6)}}),
+                    usage,
+                    0.05,
+                )
+            rating = {
+                "values": [8.5, 8.5, 8.5, 8.5, 8.5],
+                "errors": 0,
+                "findings": [],
+                "brackets_ok": True,
+            }
+            return (
+                json.dumps({"ratings": {f"text-{i}": rating for i in range(6)}}),
+                usage,
+                0.05,
+            )
+        return "# Chương 1: T\n\nLâm Thanh bước vào.", usage, 0.1
+
+    try:
+        run_dev_15(
+            bench_root,
+            books,
+            llama_manager=FakeLlamaManager(),
+            llama_runner=TailSpyLocal(),
+            agy_call_override=fake_agy,
+            quota_guard=SimpleNamespace(
+                check=lambda _m: SimpleNamespace(action="proceed", reason="ok")
+            ),
+        )
+        # Mechanical normalization converted 【…】 -> […] before saving D
+        d4 = (bench_root / "dev" / "private" / "D" / "ch-0004.txt").read_text(
+            encoding="utf-8"
+        )
+        assert "【" not in d4 and "[Linh thạch 100]" in d4
+        # Chapter 5 prompt must contain normalized tail from D of ch 4 (not only init_tail)
+        assert len(seen_prompts) >= 2
+        assert "Đuôi_D_1." in seen_prompts[1]
+        # Author note ch 1453 (index 13 in 15 chapters) must NOT overwrite easy_tail for ch 1454 (index 14)
+        assert "Đuôi_D_13." in seen_prompts[14]
+        assert "Đuôi_D_14." not in seen_prompts[14]
+    finally:
+        if bench_root.exists():
+            shutil.rmtree(bench_root, ignore_errors=True)
+
+
+def test_default_agy_call_timeout_and_retry():
+    from tools.hybrid_benchmark.v2120.live_runner import (
+        _phase_timeout_seconds,
+        _run_agy_with_retry,
+    )
+
+    assert _phase_timeout_seconds("blind_rev1-4_ch4", "short") == 600
+    assert _phase_timeout_seconds("blind_judge-672_ch672", "x" * 25000) == 600
+    assert _phase_timeout_seconds("A_ch672", "x" * 25000) == 420
+    assert _phase_timeout_seconds("label_ch4", "short") == 300
+
+    attempts: list[int] = []
+
+    def flaky(timeout_seconds: int):
+        attempts.append(timeout_seconds)
+        if len(attempts) == 1:
+            raise RuntimeError(
+                "agy phase blind_judge-672_ch672 failed (exit=1): stream turn timed out after 300s"
+            )
+        return "ok", {"input_tokens": 10}, 1.0
+
+    txt, usage, _e = _run_agy_with_retry(
+        flaky, phase="blind_judge-672_ch672", prompt="short"
+    )
+    assert txt == "ok"
+    assert usage == {"input_tokens": 10}
+    assert attempts == [600, 600]
+
+
+def test_verify_patches_avoid_second_cloud_repair_call(tmp_path: Path):
+    books = _make_dev_books(tmp_path / "books")
+    bench_root = (
+        PROJECT_ROOT / ".tmp-bench" / "v2120" / f"_pytest-vpatch-{tmp_path.name}"
+    )
+    bench_root.mkdir(parents=True, exist_ok=True)
+    (bench_root / "calibration.json").write_text(
+        json.dumps(
+            {
+                "separates_anchors": True,
+                "digest": "cal-d",
+                "model_fingerprint": {"model": "mock"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    repair_calls: list[str] = []
+
+    class ErrorOnceLocal(FakeLocalRunner):
+        def _chat_complete(self, _messages, **_kwargs):
+            return SimpleNamespace(content="# Chương 4: T\n\nHắn đã đồng ý.")
+
+        def audit_bilingual(self, payload: dict, *, max_tokens: int):
+            regs = payload.get("regions") or []
+            bad = any("đã đồng ý" in (r.get("target_text") or "") for r in regs)
+            findings = []
+            if bad:
+                r_bad = next(
+                    r for r in regs if "đã đồng ý" in (r.get("target_text") or "")
+                )
+                findings.append(
+                    {
+                        "code": "negation_flip",
+                        "severity": "error",
+                        "source_ids": r_bad["source_ids"],
+                        "target_ids": r_bad["target_ids"],
+                        "reason_code": "negation_flip",
+                    }
+                )
+            return SimpleNamespace(
+                content=json.dumps(
+                    {
+                        "chapter_id": payload["chapter_id"],
+                        "candidate_hash": payload["candidate_hash"],
+                        "checked_ids": payload["checked_ids"],
+                        "findings": findings,
+                    }
+                ),
+                finish_reason="stop",
+                usage={"input_tokens": 20, "output_tokens": 10},
+            )
+
+    def fake_agy(prompt: str, *, model: str, phase: str):
+        usage = {"input_tokens": 100, "cache_read_tokens": 0, "output_tokens": 50}
+        if phase.startswith("repair_"):
+            repair_calls.append(phase)
+            return json.dumps({"text": ""}), usage, 0.1
+        if phase.startswith("verify_"):
+            # Extract suspicion from prompt JSON
+            return (
+                json.dumps(
+                    {
+                        "confirmed": [
+                            {
+                                "code": "negation_flip",
+                                "reason_code": "negation_flip",
+                                "source_ids": ["s2"],
+                                "target_ids": ["t2"],
+                            }
+                        ],
+                        "rejected": [],
+                        "patches": [{"line": 3, "text": "Hắn không đồng ý."}],
+                    }
+                ),
+                usage,
+                0.1,
+            )
+        if phase.startswith("label_ch"):
+            cid = int(phase.split("ch")[1])
+            return (
+                json.dumps(
+                    {
+                        "chapter_id": cid,
+                        "label": "author_note" if cid == 1453 else "prose",
+                    }
+                ),
+                usage,
+                0.05,
+            )
+        if phase.startswith("gold_d_ch"):
+            return json.dumps({"defects": []}), usage, 0.05
+        if phase.startswith("blind_"):
+            if "thông báo/lời tác giả" in prompt:
+                note_ok = {k: True for k in NOTE_CHECKS}
+                return (
+                    json.dumps({"ratings": {f"text-{i}": note_ok for i in range(6)}}),
+                    usage,
+                    0.05,
+                )
+            rating = {
+                "values": [8.5, 8.5, 8.5, 8.5, 8.5],
+                "errors": 0,
+                "findings": [],
+                "brackets_ok": True,
+            }
+            return (
+                json.dumps({"ratings": {f"text-{i}": rating for i in range(6)}}),
+                usage,
+                0.05,
+            )
+        return "# Chương 1: T\n\nHắn không đồng ý.", usage, 0.1
+
+    try:
+        run_dev_15(
+            bench_root,
+            books,
+            llama_manager=FakeLlamaManager(),
+            llama_runner=ErrorOnceLocal(),
+            agy_call_override=fake_agy,
+            quota_guard=SimpleNamespace(
+                check=lambda _m: SimpleNamespace(action="proceed", reason="ok")
+            ),
+        )
+        assert repair_calls == []
+        # Full mode invokes audit_bilingual -> verify returns confirmed + patch -> patched in place
+        h4_full = (bench_root / "dev" / "private" / "full" / "ch-0004-H.txt").read_text(
+            encoding="utf-8"
+        )
+        assert "Hắn không đồng ý." in h4_full
+        # Selective mode skips clean risk-free header/body regions (0 unnecessary audit calls)
+        h4_sel = (
+            bench_root / "dev" / "private" / "selective" / "ch-0004-H.txt"
+        ).read_text(encoding="utf-8")
+        assert h4_sel == "# Chương 4: T\n\nHắn đã đồng ý."
+    finally:
+        if bench_root.exists():
+            shutil.rmtree(bench_root, ignore_errors=True)
+
+
+def test_per_chapter_checkpoint_resumes_mid_slice(tmp_path: Path):
+    books = _make_dev_books(tmp_path / "books")
+    bench_root = PROJECT_ROOT / ".tmp-bench" / "v2120" / f"_pytest-ckpt-{tmp_path.name}"
+    bench_root.mkdir(parents=True, exist_ok=True)
+    (bench_root / "calibration.json").write_text(
+        json.dumps(
+            {
+                "separates_anchors": True,
+                "digest": "cal-d",
+                "model_fingerprint": {"model": "mock"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    a_calls_run1: list[str] = []
+    a_calls_run2: list[str] = []
+    crash_on = {"active": True}
+
+    def make_agy(a_log: list[str]):
+        def _fn(prompt: str, *, model: str, phase: str):
+            usage = {"input_tokens": 100, "cache_read_tokens": 0, "output_tokens": 50}
+            if phase.startswith("A_ch"):
+                a_log.append(phase)
+            if crash_on["active"] and phase == "A_ch6":
+                raise RuntimeError("simulated mid-slice crash")
+            if phase.startswith("label_ch"):
+                cid = int(phase.split("ch")[1])
+                return (
+                    json.dumps(
+                        {
+                            "chapter_id": cid,
+                            "label": "author_note" if cid == 1453 else "prose",
+                        }
+                    ),
+                    usage,
+                    0.05,
+                )
+            if phase.startswith("gold_d_ch"):
+                return json.dumps({"defects": []}), usage, 0.05
+            if phase.startswith("blind_"):
+                if "thông báo/lời tác giả" in prompt:
+                    note_ok = {k: True for k in NOTE_CHECKS}
+                    return (
+                        json.dumps(
+                            {"ratings": {f"text-{i}": note_ok for i in range(6)}}
+                        ),
+                        usage,
+                        0.05,
+                    )
+                rating = {
+                    "values": [8.5, 8.5, 8.5, 8.5, 8.5],
+                    "errors": 0,
+                    "findings": [],
+                    "brackets_ok": True,
+                }
+                return (
+                    json.dumps({"ratings": {f"text-{i}": rating for i in range(6)}}),
+                    usage,
+                    0.05,
+                )
+            return "# Chương 1: T\n\nLâm Thanh bước vào.", usage, 0.1
+
+        return _fn
+
+    try:
+        try:
+            run_dev_15(
+                bench_root,
+                books,
+                llama_manager=FakeLlamaManager(),
+                llama_runner=FakeLocalRunner(),
+                agy_call_override=make_agy(a_calls_run1),
+                quota_guard=SimpleNamespace(
+                    check=lambda _m: SimpleNamespace(action="proceed", reason="ok")
+                ),
+            )
+            raise AssertionError("expected simulated crash")
+        except RuntimeError as exc:
+            assert "simulated mid-slice crash" in str(exc)
+
+        ckpt = json.loads(
+            (bench_root / "dev" / "dev_checkpoint.json").read_text(encoding="utf-8")
+        )
+        assert "chapters" in ckpt
+        assert "4" in ckpt["chapters"] and "5" in ckpt["chapters"]
+
+        crash_on["active"] = False
+        res = run_dev_15(
+            bench_root,
+            books,
+            llama_manager=FakeLlamaManager(),
+            llama_runner=FakeLocalRunner(),
+            agy_call_override=make_agy(a_calls_run2),
+            quota_guard=SimpleNamespace(
+                check=lambda _m: SimpleNamespace(action="proceed", reason="ok")
+            ),
+        )
+        assert res["selective"]["complete"] is True
+        # Chapters 4 and 5 in branch A were reused from checkpoint & hash-verified!
+        assert "A_ch4" not in a_calls_run2
+        assert "A_ch5" not in a_calls_run2
+        assert "A_ch6" in a_calls_run2
+    finally:
+        if bench_root.exists():
+            shutil.rmtree(bench_root, ignore_errors=True)

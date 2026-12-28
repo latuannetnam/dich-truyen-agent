@@ -234,6 +234,74 @@ def _run_batch_with_split(
     return parsed["checked_ids"], parsed["findings"], [], not usage_ok
 
 
+def _target_allowed_lines(vi: str, region: dict[str, Any] | None) -> list[int]:
+    if not region:
+        return []
+    offsets = region.get("offsets") or {}
+    t_off = offsets.get("target")
+    if not isinstance(t_off, (list, tuple)) or len(t_off) != 2:
+        return []
+    start, end = int(t_off[0]), int(t_off[1])
+    if end <= start:
+        return []
+    # Map char span [start, end) to 1-indexed line numbers in vi.
+    start_line = (vi[:start]).count("\n") + 1
+    end_trimmed = max(start, end - 1)
+    # Exclude trailing newline belonging to the last line itself.
+    if end > start and end <= len(vi) and vi[end - 1] == "\n":
+        end_trimmed = max(start, end - 2)
+    end_line = (vi[:end_trimmed]).count("\n") + 1
+    return list(range(start_line, end_line + 1))
+
+
+def _match_region(
+    finding: dict[str, Any], regions: list[dict[str, Any]]
+) -> dict[str, Any] | None:
+    rid = finding.get("region_id")
+    if rid:
+        hit = next((r for r in regions if r.get("id") == rid), None)
+        if hit is not None:
+            return hit
+    f_src_set = set(finding.get("source_ids") or [])
+    if f_src_set:
+        hit = next(
+            (r for r in regions if f_src_set & set(r.get("source_ids") or [])),
+            None,
+        )
+        if hit is not None:
+            return hit
+    f_tgt_set = set(finding.get("target_ids") or [])
+    if f_tgt_set:
+        return next(
+            (r for r in regions if f_tgt_set & set(r.get("target_ids") or [])),
+            None,
+        )
+    return None
+
+
+def _sanitize_review_patches(raw_patches: Any) -> list[dict[str, Any]]:
+    if not isinstance(raw_patches, list):
+        return []
+    clean: list[dict[str, Any]] = []
+    seen_lines: set[int] = set()
+    for item in raw_patches:
+        if not isinstance(item, dict):
+            continue
+        ln = item.get("line")
+        txt = item.get("text")
+        if (
+            isinstance(ln, int)
+            and not isinstance(ln, bool)
+            and ln >= 1
+            and ln not in seen_lines
+            and isinstance(txt, str)
+            and txt.strip()
+        ):
+            seen_lines.add(ln)
+            clean.append({"line": ln, "text": txt.strip()})
+    return clean
+
+
 def audit_candidate(
     raw: str,
     vi: str,
@@ -278,11 +346,25 @@ def audit_candidate(
         if u_unk:
             usage_unknown = True
 
-    # Identify semantic suspicions that require independent agy verification
+    # Attach 1-indexed target allowed_lines to every finding matching an aligned region.
+    enriched_findings: list[dict[str, Any]] = []
+    for f in local_findings:
+        matched_reg = _match_region(f, regions)
+        allowed = _target_allowed_lines(vi, matched_reg)
+        item = {**f}
+        if matched_reg is not None and not item.get("region_id"):
+            item["region_id"] = matched_reg["id"]
+        if allowed:
+            item["allowed_lines"] = allowed
+        enriched_findings.append(item)
+    local_findings = enriched_findings
+
+    # Only error/critical semantic findings escalate to independent agy verification;
+    # warnings remain local unverified warnings without spending cloud tokens.
     needs_verify = [
         f
         for f in local_findings
-        if f["severity"] in ("warning", "error", "critical")
+        if f["severity"] in ("error", "critical")
         and f["code"] not in _DETERMINISTIC_CODES
     ]
     verified_findings: list[dict[str, Any]] = []
@@ -291,10 +373,20 @@ def audit_candidate(
             verified_findings.append(
                 {**f, "confirmed": True, "origin": "deterministic"}
             )
+        elif f["severity"] == "warning" and f["code"] not in _DETERMINISTIC_CODES:
+            verified_findings.append(
+                {
+                    **f,
+                    "severity": "warning",
+                    "confirmed": False,
+                    "origin": "local_warning",
+                }
+            )
         elif f["severity"] == "info":
             verified_findings.append({**f, "confirmed": False, "origin": "local_info"})
 
     status = "ok"
+    review_patches: list[dict[str, Any]] = []
     if (needs_verify or unresolved_regions) and review is not None:
 
         def _finding_sig(
@@ -310,15 +402,7 @@ def audit_candidate(
         # Attach full aligned bilingual evidence + read-only neighbor context for agy verifier.
         suspicion_evidence: list[dict[str, Any]] = []
         for f in needs_verify:
-            f_src_set = set(f.get("source_ids") or [])
-            matched_reg = next(
-                (
-                    r
-                    for r in regions
-                    if f_src_set and f_src_set & set(r.get("source_ids") or [])
-                ),
-                None,
-            )
+            matched_reg = _match_region(f, regions)
             ev: dict[str, Any] = {**f}
             if matched_reg is not None:
                 ev.update(
@@ -343,6 +427,7 @@ def audit_candidate(
                 "target_text": r["target_text"],
                 "prev_source": r.get("prev_source", ""),
                 "next_source": r.get("next_source", ""),
+                "allowed_lines": _target_allowed_lines(vi, r),
             }
             for r in unresolved_regions
         ]
@@ -373,6 +458,7 @@ def audit_candidate(
                 )
         elif isinstance(rev_resp, dict) and rev_resp.get("status") == "ok":
             rev_body = rev_resp.get("result") or {}
+            review_patches = _sanitize_review_patches(rev_body.get("patches"))
             confirmed_keys = {
                 _finding_sig(c)
                 for c in (rev_body.get("confirmed") or [])
@@ -457,6 +543,7 @@ def audit_candidate(
         "findings": verified_findings,
         "raw_findings": local_findings,
         "public_findings": to_public_qa_findings(verified_findings),
+        "review_patches": review_patches,
         "unresolved": [r["id"] for r in unresolved_regions],
         "usage": usage,
         "usage_unknown": usage_unknown,

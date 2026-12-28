@@ -164,3 +164,16 @@ def test_combined_regression_rejected_and_counters_do_not_reset():
     r2 = repair_candidate(cand, findings, ctx)
     assert r2["status"] == "blocked"
     assert calls == 0
+
+
+def test_python_normalize_converts_cjk_brackets_and_is_idempotent():
+    from dich_truyen_agent.orchestrator.easy_repair import _python_normalize
+
+    raw_out = "# Chương 4: Sơn Môn  \n\n【Linh thạch 100】，“Xin chào”！  "
+    once = _python_normalize(raw_out)
+    twice = _python_normalize(once)
+    assert "【" not in once and "】" not in once
+    assert "[Linh thạch 100]" in once
+    assert "“Xin chào”!" in once
+    assert once == twice
+    assert all(not ln.endswith((" ", "\t")) for ln in once.splitlines())
