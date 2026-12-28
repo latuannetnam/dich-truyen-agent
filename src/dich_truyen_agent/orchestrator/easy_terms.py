@@ -1,0 +1,256 @@
+"""Pre-prompt provisional glossary mining and verified delta overlay for easy-v1."""
+
+from __future__ import annotations
+
+from hashlib import sha256
+from typing import Any
+
+from dich_truyen_agent.orchestrator.hybrid_glossary import (
+    extract_current_chapter_candidates,
+)
+
+MAX_LOOKAHEAD_CHAPTERS = 10
+MAX_BATCH_CANDIDATES = 150
+
+
+def _canonical_terms(locked: dict[str, Any]) -> tuple[set[str], set[str]]:
+    sources: set[str] = set()
+    rejected_aliases: set[str] = set()
+    for src, entry in (locked or {}).items():
+        s = str(src).strip()
+        if s:
+            sources.add(s)
+        if isinstance(entry, dict):
+            for key in ("rejected_aliases", "forbidden_aliases"):
+                vals = entry.get(key) or []
+                for v in vals:
+                    vs = str(v).strip()
+                    if vs:
+                        rejected_aliases.add(vs)
+    return sources, rejected_aliases
+
+
+def _validate_local_decisions(
+    raw_resp: Any, allowed_terms: set[str], rejected_aliases: set[str]
+) -> tuple[dict[str, dict[str, Any]], list[str], list[str]]:
+    """Validate local JSON strictly: drop out-of-batch keys, duplicates, and conflicts."""
+    if not isinstance(raw_resp, dict):
+        raise ValueError("local glossary response must be a dict")
+    accepted_raw = raw_resp.get("accepted")
+    if accepted_raw is None:
+        accepted_raw = []
+    if not isinstance(accepted_raw, list):
+        raise ValueError("accepted must be a list")
+
+    proposed: dict[str, dict[str, Any]] = {}
+    unresolved: list[str] = []
+    ephemeral_rejected: list[str] = []
+    seen_sources: set[str] = set()
+
+    for item in accepted_raw:
+        if not isinstance(item, dict):
+            continue
+        src = str(item.get("source") or "").strip()
+        trans = str(item.get("translation") or "").strip()
+        if not src or src not in allowed_terms or src in seen_sources:
+            continue
+        seen_sources.add(src)
+        if not trans:
+            unresolved.append(src)
+            continue
+        if trans in rejected_aliases:
+            unresolved.append(src)
+            continue
+        proposed[src] = {
+            "source": src,
+            "translation": trans,
+            "category": str(item.get("category") or "term").strip(),
+            "origin": "local_provisional",
+        }
+
+    for item in raw_resp.get("unresolved") or []:
+        src = str(item).strip()
+        if src in allowed_terms and src not in seen_sources and src not in unresolved:
+            unresolved.append(src)
+            seen_sources.add(src)
+
+    # Local rejections are intentionally ephemeral (never persisted to permanent stop-list).
+    for item in raw_resp.get("rejected") or []:
+        src = str(item).strip()
+        if (
+            src in allowed_terms
+            and src not in seen_sources
+            and src not in ephemeral_rejected
+        ):
+            ephemeral_rejected.append(src)
+            seen_sources.add(src)
+
+    return proposed, unresolved, ephemeral_rejected
+
+
+def prepare_terms(
+    chapter: int,
+    raw: str,
+    ahead: list[str],
+    locked: dict[str, Any],
+    *,
+    local: object,
+    review: object,
+    rejected_confirmed: set[str] | None = None,
+    lookahead_cap: int = MAX_LOOKAHEAD_CHAPTERS,
+    batch_cap: int = MAX_BATCH_CANDIDATES,
+) -> dict[str, Any]:
+    """Mine provisional glossary terms strictly BEFORE building the chapter prompt.
+
+    Lookahead chapters are inspected ONLY on CPU for occurrence frequency. Future
+    prose and future-only terms are never passed to ``local`` or ``review``.
+    """
+    base_hash = sha256((raw or "").encode("utf-8")).hexdigest()
+    existing_terms, rejected_aliases = _canonical_terms(locked)
+    confirmed_stop = set(rejected_confirmed or ())
+
+    bounded_lookahead = min(MAX_LOOKAHEAD_CHAPTERS, max(0, int(lookahead_cap)))
+    bounded_batch = min(MAX_BATCH_CANDIDATES, max(0, int(batch_cap)))
+
+    candidates = extract_current_chapter_candidates(
+        raw or "",
+        ahead,
+        existing_terms=existing_terms,
+        rejected_terms=confirmed_stop,
+        lookahead_cap=bounded_lookahead,
+        batch_cap=bounded_batch,
+    )
+    if not candidates:
+        return {
+            "chapter_id": int(chapter),
+            "base_hash": base_hash,
+            "proposed": {},
+            "unresolved": [],
+            "rejected": [],
+            "status": "ok",
+            "calls_local": 0,
+            "calls_review": 0,
+        }
+
+    allowed_terms = {c.term for c in candidates}
+    local_payload = {
+        "chapter_id": int(chapter),
+        "candidates": [c.to_dict() for c in candidates],
+    }
+
+    calls_local = 0
+    calls_review = 0
+    proposed: dict[str, dict[str, Any]] = {}
+    unresolved: list[str] = []
+    rejected: list[str] = []
+
+    if local is not None and hasattr(local, "extract_glossary_local"):
+        calls_local = 1
+        try:
+            raw_local = local.extract_glossary_local(local_payload)
+            proposed, unresolved, rejected = _validate_local_decisions(
+                raw_local, allowed_terms, rejected_aliases
+            )
+        except Exception:
+            # Discard failed overlay cleanly; do not invent permanent rejections.
+            return {
+                "chapter_id": int(chapter),
+                "base_hash": base_hash,
+                "proposed": {},
+                "unresolved": sorted(allowed_terms),
+                "rejected": [],
+                "status": "failed",
+                "calls_local": calls_local,
+                "calls_review": 0,
+            }
+    else:
+        unresolved = sorted(allowed_terms)
+
+    # Group important unresolved items into at most ONE agy arbitration turn.
+    if unresolved and review is not None:
+        calls_review = 1
+        review_payload = {
+            "chapter_id": int(chapter),
+            "candidate_hash": base_hash,
+            "candidates": [
+                c.to_dict() for c in candidates if c.term in set(unresolved)
+            ],
+        }
+        try:
+            rev_resp = (
+                review(review_payload)
+                if callable(review)
+                else review.request(review_payload)
+            )
+        except Exception:
+            rev_resp = {"status": "error"}
+        if isinstance(rev_resp, dict) and rev_resp.get("status") == "ok":
+            rev_body = rev_resp.get("result") or {}
+            still_unresolved: list[str] = []
+            resolved_by_review: set[str] = set()
+            for item in rev_body.get("accepted") or []:
+                if not isinstance(item, dict):
+                    continue
+                src = str(item.get("source") or "").strip()
+                trans = str(item.get("translation") or "").strip()
+                if (
+                    src in set(unresolved)
+                    and src not in existing_terms
+                    and trans
+                    and trans not in rejected_aliases
+                ):
+                    proposed[src] = {
+                        "source": src,
+                        "translation": trans,
+                        "category": str(item.get("category") or "term").strip(),
+                        "origin": "agy_adjudicated",
+                    }
+                    resolved_by_review.add(src)
+            for item in rev_body.get("rejected") or []:
+                src = str(item).strip()
+                if src in set(unresolved) and src not in resolved_by_review:
+                    rejected.append(src)
+                    resolved_by_review.add(src)
+            for src in unresolved:
+                if src not in resolved_by_review:
+                    still_unresolved.append(src)
+            unresolved = still_unresolved
+
+    return {
+        "chapter_id": int(chapter),
+        "base_hash": base_hash,
+        "proposed": proposed,
+        "unresolved": unresolved,
+        "rejected": rejected,
+        "status": "ok",
+        "calls_local": calls_local,
+        "calls_review": calls_review,
+    }
+
+
+def verified_delta(
+    overlay: dict[str, Any],
+    final: str,
+    locked: dict[str, Any],
+) -> dict[str, dict[str, Any]]:
+    """Keep only overlay terms proven in final text and safe against locked canonicals."""
+    if not isinstance(overlay, dict) or overlay.get("status") != "ok":
+        return {}
+    if not final:
+        return {}
+    existing_terms, rejected_aliases = _canonical_terms(locked)
+    proposed = overlay.get("proposed") or {}
+    verified: dict[str, dict[str, Any]] = {}
+    for src, entry in proposed.items():
+        s = str(src).strip()
+        if not s or s in existing_terms:
+            continue
+        if not isinstance(entry, dict):
+            continue
+        trans = str(entry.get("translation") or "").strip()
+        if not trans or trans in rejected_aliases:
+            continue
+        if trans not in final:
+            continue
+        verified[s] = dict(entry)
+    return verified

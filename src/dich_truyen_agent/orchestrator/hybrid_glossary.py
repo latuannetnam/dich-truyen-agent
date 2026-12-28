@@ -341,6 +341,48 @@ def extract_window_glossary_candidates(
     return candidates
 
 
+def extract_current_chapter_candidates(
+    current_text: str,
+    ahead_texts: list[str],
+    *,
+    existing_terms: set[str],
+    rejected_terms: set[str],
+    lookahead_cap: int = 10,
+    batch_cap: int = 150,
+    snippet_radius: int = 40,
+    max_snippets: int = 3,
+) -> list[GlossaryCandidate]:
+    """Count candidates across current + <=lookahead_cap chapters, returning ONLY current hits.
+
+    Snippets are collected strictly from ``current_text`` so future prose never leaves CPU.
+    """
+    if not current_text or not current_text.strip():
+        return []
+    bounded_ahead = list(ahead_texts[: max(0, int(lookahead_cap))])
+    current_cands = extract_window_glossary_candidates(
+        [current_text],
+        existing_terms=existing_terms,
+        rejected_terms=rejected_terms,
+        snippet_radius=snippet_radius,
+        max_snippets=max_snippets,
+    )
+    rare_current = rare_name_candidates(
+        [current_text], excluded=existing_terms | rejected_terms, limit=20
+    )
+    by_term: dict[str, GlossaryCandidate] = {c.term: c for c in current_cands}
+    for rc in rare_current:
+        by_term.setdefault(rc.term, rc)
+    if not by_term:
+        return []
+    for term, cand in by_term.items():
+        if term not in current_text:
+            continue
+        cand.frequency += sum(txt.count(term) for txt in bounded_ahead)
+    filtered = [c for c in by_term.values() if c.term in current_text]
+    filtered.sort(key=lambda c: (-c.frequency, not c.matched_suffix, c.term))
+    return filtered[: max(0, int(batch_cap))]
+
+
 def load_mined_windows(run_dir: Path) -> list[dict[str, Any]]:
     path = Path(run_dir) / MINED_WINDOWS_FILENAME
     if not path.is_file():
