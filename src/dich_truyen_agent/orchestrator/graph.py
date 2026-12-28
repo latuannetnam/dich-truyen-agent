@@ -2443,6 +2443,47 @@ def build_orchestrator_graph(
         if tracer:
             tracer.add_report_path("reports/qa-report.yaml")
 
+        # Optional v2.12 bounded final QA repair (only for easy/auto or explicit manifest)
+        qa_repair_mode = getattr(config, "qa_repair", None) if config else None
+        qa_manifest = getattr(config, "qa_repair_manifest", None) if config else None
+        if qa_repair_mode == "auto" or qa_manifest:
+            from dich_truyen_agent.orchestrator.final_qa import run_final_qa
+            from dich_truyen_agent.orchestrator.routing_store import RoutingStore
+
+            run_dir = Path(state["run_dir"])
+            store = RoutingStore(run_dir)
+            scope_digest = (
+                sha256_file(paths.source_scope) if paths.source_scope.is_file() else ""
+            )
+            fqa_res = run_final_qa(
+                workspace_root,
+                {
+                    "store": store,
+                    "scope_digest": scope_digest,
+                    "epoch": int(state.get("routing_epoch", 0)),
+                    "scan_findings": lambda r: [
+                        {
+                            "chapter_id": f.chapter_id,
+                            "severity": f.severity,
+                            "reason_code": str(
+                                f.details.get("reason_code") or f.finding_type.value
+                            ),
+                        }
+                        for f in run_qa_check(r).findings
+                    ],
+                },
+                mode=qa_repair_mode or "report",
+                manifest=Path(qa_manifest) if qa_manifest else None,
+            )
+            if fqa_res["status"] in ("paused", "quota_wait_5h", "blocked"):
+                return {
+                    "status": fqa_res["status"],
+                    "error_code": fqa_res.get("error_code") or "needs_repair",
+                    "error_message": f"Final QA repair ended with {fqa_res['status']} ({fqa_res.get('error_code')})",
+                }
+            report = run_qa_check(workspace_root)
+            atomic_write_yaml(qa_rep_path, report)
+
         error_count = report.summary.get("error_count", 0)
         if error_count > 0:
             return {
