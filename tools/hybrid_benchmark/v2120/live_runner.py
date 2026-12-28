@@ -176,14 +176,23 @@ def _default_agy_call(
         },
         separators=(",", ":"),
     )
-    res = agy_runner.run_phase(
-        phase=phase,
+    # Use stdin NDJSON streaming so large blind-grading bundles never hit Windows 32KB argv limit.
+    log_dir = scratch_ws / "reports" / "harness"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    session = agy_runner.open_translation_session(
         workspace=scratch_ws,
-        prompt=prompt,
         model=model,
-        timeout_seconds=timeout_seconds,
         settings_json=settings,
+        timeout_seconds=timeout_seconds,
+        log_dir=log_dir,
     )
+    try:
+        res = session.send_turn(prompt, timeout_seconds=timeout_seconds)
+    finally:
+        try:
+            session.close()
+        except Exception:
+            pass
     if res.exit_code != 0:
         raise RuntimeError(
             f"agy phase {phase} failed (exit={res.exit_code}): {res.failure_detail or 'unknown'}"
@@ -299,11 +308,20 @@ def _grade_single_blind(
     judge_model: str,
     seed: int,
 ) -> dict[str, dict[str, Any]]:
-    names = sorted(outputs)
+    # Deduplicate identical candidate text hashes per §7 so each unique text is graded once.
+    hash_to_names: dict[str, list[str]] = {}
+    hash_to_text: dict[str, str] = {}
+    for name in sorted(outputs):
+        txt = outputs[name]
+        h = _sha256_text(txt)
+        hash_to_names.setdefault(h, []).append(name)
+        hash_to_text[h] = txt
+
+    unique_hashes = sorted(hash_to_text)
     rng = random.Random(seed)
-    rng.shuffle(names)
-    opaque_map = {f"text-{i}": name for i, name in enumerate(names)}
-    bundle_texts = {k: outputs[v] for k, v in opaque_map.items()}
+    rng.shuffle(unique_hashes)
+    opaque_map = {f"text-{i}": h for i, h in enumerate(unique_hashes)}
+    bundle_texts = {k: hash_to_text[h] for k, h in opaque_map.items()}
     bundle_json = json.dumps(bundle_texts, ensure_ascii=False)
 
     if label == "author_note":
@@ -359,31 +377,37 @@ def _grade_single_blind(
     judge_cache: dict[str, dict[str, Any]] | None = None
 
     results: dict[str, dict[str, Any]] = {}
-    for ok_id, real_name in opaque_map.items():
+    for ok_id, h in opaque_map.items():
         if ok_id not in r1 or ok_id not in r2:
-            results[real_name] = {
+            resolved = {
                 "status": "incomplete",
                 "score": None,
                 "errors": 1,
                 "brackets_ok": False,
             }
-            continue
-        adj = None
-        if needs_judge(r1[ok_id], r2[ok_id], is_note=(label == "author_note")):
-            if judge_cache is None:
-                judge_cache = _ask(f"judge-{cid}", judge_model)
-            adj = judge_cache.get(ok_id)
-            if adj is None:
-                results[real_name] = {
-                    "status": "incomplete",
-                    "score": None,
-                    "errors": 1,
-                    "brackets_ok": False,
-                }
-                continue
-        results[real_name] = rate(
-            {"reviews": [r1[ok_id], r2[ok_id]], "adjudication": adj}, label
-        )
+        else:
+            adj = None
+            if needs_judge(r1[ok_id], r2[ok_id], is_note=(label == "author_note")):
+                if judge_cache is None:
+                    judge_cache = _ask(f"judge-{cid}", judge_model)
+                adj = judge_cache.get(ok_id)
+                if adj is None:
+                    resolved = {
+                        "status": "incomplete",
+                        "score": None,
+                        "errors": 1,
+                        "brackets_ok": False,
+                    }
+                else:
+                    resolved = rate(
+                        {"reviews": [r1[ok_id], r2[ok_id]], "adjudication": adj}, label
+                    )
+            else:
+                resolved = rate(
+                    {"reviews": [r1[ok_id], r2[ok_id]], "adjudication": None}, label
+                )
+        for real_name in hash_to_names[h]:
+            results[real_name] = dict(resolved)
     return results
 
 
@@ -510,14 +534,36 @@ def run_dev_15(
     totals_sec: dict[str, float] = {"L0": 0.0, "A": 0.0, "selective": 0.0, "full": 0.0}
     totals_tok: dict[str, int] = {"L0": 0, "A": 0, "selective": 0, "full": 0}
     unknown_tok: dict[str, int] = {"L0": 0, "A": 0, "selective": 0, "full": 0}
+    completed_slices: set[str] = set()
+    ckpt_path = dev_dir / "dev_checkpoint.json"
+    if ckpt_path.is_file():
+        ckpt = json.loads(ckpt_path.read_text(encoding="utf-8"))
+        completed_slices = set(ckpt.get("completed_slices") or [])
+        labels.update({int(k): v for k, v in (ckpt.get("labels") or {}).items()})
+        gold_defects.extend(ckpt.get("gold_defects") or [])
+        sel_detected.extend(ckpt.get("sel_detected") or [])
+        full_detected.extend(ckpt.get("full_detected") or [])
+        for d_target, key in (
+            (totals_cjk, "totals_cjk"),
+            (totals_sec, "totals_sec"),
+            (totals_tok, "totals_tok"),
+            (unknown_tok, "unknown_tok"),
+        ):
+            for k, v in (ckpt.get(key) or {}).items():
+                d_target[k] = v
+        for b_name, ch_map in (ckpt.get("grades") or {}).items():
+            for cid_s, g_obj in ch_map.items():
+                branch_records[b_name][int(cid_s)] = dict(g_obj)
 
     try:
         # Start llama-server only if not already healthy; record ownership for cleanup.
-        if not mgr.is_healthy():
+        if len(completed_slices) < len(dev_specs) and not mgr.is_healthy():
             mgr.start()
             started_by_run = bool(getattr(mgr, "owned_process", True))
 
         for spec in dev_specs:
+            if spec["key"] in completed_slices:
+                continue
             # Fresh isolated clone per slice (strictly dev, never reads sealed 40).
             clone_base = clones_dir / spec["key"]
             if clone_base.exists():
@@ -834,6 +880,39 @@ def run_dev_15(
                         branch_records["full"][cid]["grade_L"] = g_res
                     elif b_name == "full_H":
                         branch_records["full"][cid]["grade_H"] = g_res
+
+            # Save content-free per-slice checkpoint (no raw prose!) so crashes/pauses resume cleanly.
+            completed_slices.add(spec["key"])
+            grades_snapshot: dict[str, dict[str, dict[str, Any]]] = {
+                b_name: {
+                    str(c_id): {
+                        gk: gv
+                        for gk, gv in rec.items()
+                        if gk in ("grade", "grade_L", "grade_H", "brackets_ok")
+                    }
+                    for c_id, rec in ch_map.items()
+                }
+                for b_name, ch_map in branch_records.items()
+            }
+            ckpt_path.write_text(
+                json.dumps(
+                    {
+                        "completed_slices": sorted(completed_slices),
+                        "labels": {str(k): v for k, v in sorted(labels.items())},
+                        "gold_defects": gold_defects,
+                        "sel_detected": sel_detected,
+                        "full_detected": full_detected,
+                        "totals_cjk": totals_cjk,
+                        "totals_sec": totals_sec,
+                        "totals_tok": totals_tok,
+                        "unknown_tok": unknown_tok,
+                        "grades": grades_snapshot,
+                    },
+                    indent=2,
+                    sort_keys=True,
+                ),
+                encoding="utf-8",
+            )
 
         # Aggregate metrics per mode
         def _summarize_mode(mode_name: str) -> dict[str, Any]:

@@ -225,3 +225,40 @@ def test_run_dev_15_mocked_and_stops_owned_server(tmp_path: Path):
     finally:
         if bench_root.exists():
             shutil.rmtree(bench_root, ignore_errors=True)
+
+
+def test_grade_single_blind_deduplicates_identical_hashes():
+    from tools.hybrid_benchmark.v2120.live_runner import _grade_single_blind
+
+    seen_prompts: list[str] = []
+
+    def fake_agy(prompt: str, *, model: str, phase: str):
+        seen_prompts.append(prompt)
+        rating = {
+            "values": [8, 8, 8, 8, 8],
+            "errors": 0,
+            "findings": [],
+            "brackets_ok": True,
+        }
+        return json.dumps({"ratings": {"text-0": rating, "text-1": rating}}), None, 0.1
+
+    out = _grade_single_blind(
+        4,
+        "林青。",
+        "prose",
+        {
+            "L0": "Giống nhau",
+            "A": "Khác biệt",
+            "sel_L": "Giống nhau",
+            "sel_H": "Giống nhau",
+        },
+        agy_call=fake_agy,
+        first_model="m1",
+        second_model="m2",
+        judge_model="m2",
+        seed=42,
+    )
+    assert len(seen_prompts) == 2  # no judge needed
+    # Only 2 unique texts sent (text-0, text-1), NOT 4 duplicates!
+    assert "text-2" not in seen_prompts[0]
+    assert out["L0"]["score"] == out["sel_L"]["score"] == out["sel_H"]["score"] == 8.0
