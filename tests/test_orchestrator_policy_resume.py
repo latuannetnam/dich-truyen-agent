@@ -211,3 +211,122 @@ def test_legacy_run_summary_without_run_policy_resumes_cleanly(tmp_path: Path) -
     # Resume must still work using legacy fallback
     resumed = orchestrator.resume(wf.root, decision="approve")
     assert resumed.status == "completed"
+
+
+def test_auto_pins_easy() -> None:
+    from dich_truyen_agent.orchestrator.models import resolve_easy_policy
+
+    p = resolve_easy_policy({}, {"engine": "auto"}, resume=False)
+    assert (p["hybrid_quality_revision"], p["qa_mode"]) == ("easy-v1", "selective")
+    assert (
+        resolve_easy_policy(p, {}, resume=True)["policy_digest"] == p["policy_digest"]
+    )
+
+
+def test_resolve_easy_policy_matrix(monkeypatch) -> None:
+    import pytest
+    from dich_truyen_agent.orchestrator.models import resolve_easy_policy
+
+    monkeypatch.delenv("DICH_TRUYEN_HYBRID_QUALITY_PROFILE", raising=False)
+
+    # 1. Default agy keeps legacy profile and report-only QA
+    agy = resolve_easy_policy({}, {}, resume=False)
+    assert agy["requested_engine"] == "agy"
+    assert agy["effective_engine"] == "agy"
+    assert agy["hybrid_quality_profile"] == "legacy"
+    assert agy["hybrid_quality_revision"] == "legacy-v2112"
+    assert agy["qa_mode"] is None
+    assert agy["qa_repair"] == "report"
+
+    # 2. auto separates requested_engine from undecided effective_engine
+    auto_new = resolve_easy_policy({}, {"engine": "auto"}, resume=False)
+    assert auto_new["requested_engine"] == "auto"
+    assert auto_new["effective_engine"] is None
+    assert auto_new["hybrid_quality_profile"] == "easy"
+    assert auto_new["qa_repair"] == "auto"
+
+    # 3. Conflicting env profile rejected on new auto run, ignored on resume
+    monkeypatch.setenv("DICH_TRUYEN_HYBRID_QUALITY_PROFILE", "balanced")
+    with pytest.raises(ValueError, match="Conflicting"):
+        resolve_easy_policy({}, {"engine": "auto"}, resume=False)
+    resumed_auto = resolve_easy_policy(auto_new, {}, resume=True)
+    assert resumed_auto["policy_digest"] == auto_new["policy_digest"]
+    monkeypatch.delenv("DICH_TRUYEN_HYBRID_QUALITY_PROFILE", raising=False)
+
+    # 4. Explicit legacy glossary mode rejected with auto or easy
+    with pytest.raises(ValueError, match="hybrid-glossary-mode"):
+        resolve_easy_policy(
+            {}, {"engine": "auto", "hybrid_glossary_mode": "local"}, resume=False
+        )
+    with pytest.raises(ValueError, match="hybrid-glossary-mode"):
+        resolve_easy_policy(
+            {},
+            {
+                "engine": "hybrid",
+                "hybrid_quality_profile": "easy",
+                "hybrid_glossary_mode": "agy",
+            },
+            resume=False,
+        )
+
+    # 5. Legacy hybrid balanced / legacy resume preserves exact fields
+    bal = resolve_easy_policy(
+        {"engine": "hybrid", "hybrid_quality_profile": "balanced"},
+        {},
+        resume=True,
+    )
+    assert bal["hybrid_quality_revision"] == "balanced-v1"
+    assert bal["effective_engine"] == "hybrid"
+    assert bal["qa_repair"] == "report"
+
+    # 6. QA-only new run defaults to report
+    qa_only = resolve_easy_policy(
+        {}, {"start_at": "qa", "stop_after": "qa"}, resume=False
+    )
+    assert qa_only["qa_repair"] == "report"
+
+    # 7. Unknown revision blocked unless profile explicitly overridden
+    with pytest.raises(ValueError, match="Unsupported hybrid quality revision"):
+        resolve_easy_policy(
+            {"hybrid_quality_profile": "easy", "hybrid_quality_revision": "easy-v99"},
+            {},
+            resume=True,
+        )
+    fixed = resolve_easy_policy(
+        {"hybrid_quality_profile": "easy", "hybrid_quality_revision": "easy-v99"},
+        {"hybrid_quality_profile": "easy"},
+        resume=True,
+    )
+    assert fixed["hybrid_quality_revision"] == "easy-v1"
+
+    # 8. Provenance preserved for MTP/LoRA and chunk overrides
+    prov = resolve_easy_policy(
+        {
+            "engine": "hybrid",
+            "hybrid_quality_profile": "easy",
+            "llama_mtp_disabled": True,
+            "llama_lora": "adapters/test.gguf",
+            "hybrid_chunk_threshold_cjk": 7000,
+            "hybrid_chunk_threshold_explicit": True,
+        },
+        {},
+        resume=True,
+    )
+    assert prov["llama_mtp_disabled"] is True
+    assert prov["llama_lora"] == "adapters/test.gguf"
+    assert prov["hybrid_chunk_threshold_cjk"] == 7000
+    assert prov["hybrid_chunk_threshold_explicit"] is True
+
+    # 9. Invalid qa_mode / qa_repair on non-easy rejected
+    with pytest.raises(ValueError, match="hybrid-qa-mode"):
+        resolve_easy_policy({}, {"engine": "agy", "qa_mode": "full"}, resume=False)
+    with pytest.raises(ValueError, match="qa-repair auto"):
+        resolve_easy_policy(
+            {},
+            {
+                "engine": "hybrid",
+                "hybrid_quality_profile": "legacy",
+                "qa_repair": "auto",
+            },
+            resume=False,
+        )

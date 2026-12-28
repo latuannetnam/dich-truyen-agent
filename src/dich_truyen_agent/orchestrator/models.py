@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from hashlib import sha256
+import json
 import os
 from pathlib import Path
 from typing import Any, Literal
@@ -36,8 +38,16 @@ def _read_env_value(key: str, env_file: Path | None = None) -> str | None:
     return None
 
 
-QUALITY_REVISIONS = {"legacy": "legacy-v2112", "balanced": "balanced-v1"}
+QUALITY_REVISIONS = {
+    "legacy": "legacy-v2112",
+    "balanced": "balanced-v1",
+    "easy": "easy-v1",
+}
 DEFAULT_QUALITY_PROFILE = "legacy"
+DEFAULT_QA_MODE = "selective"
+VALID_ENGINES = ("agy", "hybrid", "auto")
+VALID_QA_MODES = ("selective", "full")
+VALID_QA_REPAIRS = ("report", "auto")
 CHUNK_DEFAULTS = {"threshold": 6500, "target": 4000}
 
 
@@ -65,7 +75,7 @@ def resolve_quality_policy(saved: dict, overrides: dict) -> dict:
     profile = overrides.get(key, saved[key])
     if profile not in QUALITY_REVISIONS:
         raise ValueError(
-            f"Invalid hybrid quality profile {profile!r}. Choose --hybrid-quality-profile legacy or balanced"
+            f"Invalid hybrid quality profile {profile!r}. Choose --hybrid-quality-profile legacy, balanced, or easy"
         )
     revision = QUALITY_REVISIONS[profile]
     if (
@@ -73,7 +83,7 @@ def resolve_quality_policy(saved: dict, overrides: dict) -> dict:
         and saved.get("hybrid_quality_revision", revision) != revision
     ):
         raise ValueError(
-            f"Unsupported hybrid quality revision {saved['hybrid_quality_revision']!r}. Select --hybrid-quality-profile legacy or balanced explicitly"
+            f"Unsupported hybrid quality revision {saved['hybrid_quality_revision']!r}. Select --hybrid-quality-profile legacy, balanced, or easy explicitly"
         )
     result = {key: profile, "hybrid_quality_revision": revision}
     for name in CHUNK_DEFAULTS:
@@ -84,6 +94,276 @@ def resolve_quality_policy(saved: dict, overrides: dict) -> dict:
             if overrides[number] <= 0:
                 raise ValueError(f"{number} must be positive")
             result[number] = overrides[number]
+    return result
+
+
+def _canonical_policy_digest(payload: dict[str, Any]) -> str:
+    canonical = {k: v for k, v in payload.items() if k != "policy_digest"}
+    raw = json.dumps(canonical, sort_keys=True, separators=(",", ":"), default=str)
+    return sha256(raw.encode("utf-8")).hexdigest()
+
+
+def resolve_easy_policy(
+    saved: dict[str, Any],
+    overrides: dict[str, Any],
+    *,
+    resume: bool,
+) -> dict[str, Any]:
+    """Resolve v2.12 routing/easy/QA policy with strict provenance and resume pinning.
+
+    When resume=True, environment variables are never consulted so mid-run env changes
+    cannot drift a pinned run policy. Legacy saved dicts lacking v2.12 fields are
+    decoded cleanly without inventing easy defaults.
+    """
+    saved = dict(saved or {})
+    overrides = dict(overrides or {})
+
+    # Determine requested_engine
+    if "engine" in overrides and overrides["engine"] is not None:
+        requested_engine = str(overrides["engine"]).strip().lower()
+    elif "requested_engine" in overrides and overrides["requested_engine"] is not None:
+        requested_engine = str(overrides["requested_engine"]).strip().lower()
+    elif resume:
+        saved_req = saved.get("requested_engine") or saved.get("engine") or "agy"
+        requested_engine = str(saved_req).strip().lower()
+    else:
+        saved_req = saved.get("requested_engine") or saved.get("engine") or "agy"
+        requested_engine = str(saved_req).strip().lower()
+
+    if requested_engine not in VALID_ENGINES:
+        raise ValueError(
+            f"Invalid engine {requested_engine!r}. Choose one of {VALID_ENGINES}"
+        )
+
+    # Reject conflicting env profile only on new auto/easy runs
+    env_profile_raw: str | None = None
+    if not resume:
+        env_profile_raw = _read_env_value("DICH_TRUYEN_HYBRID_QUALITY_PROFILE")
+        if env_profile_raw is not None:
+            env_profile_raw = env_profile_raw.strip().lower()
+
+    explicit_profile_override = overrides.get("hybrid_quality_profile")
+    if explicit_profile_override is not None:
+        explicit_profile_override = str(explicit_profile_override).strip().lower()
+        if explicit_profile_override not in QUALITY_REVISIONS:
+            raise ValueError(
+                f"Invalid hybrid quality profile {explicit_profile_override!r}. Choose legacy, balanced, or easy"
+            )
+
+    # Validate unknown saved revision if profile not explicitly overridden
+    saved_profile = saved.get("hybrid_quality_profile", DEFAULT_QUALITY_PROFILE)
+    saved_revision = saved.get(
+        "hybrid_quality_revision", QUALITY_REVISIONS.get(saved_profile)
+    )
+    if (
+        explicit_profile_override is None
+        and saved_profile in QUALITY_REVISIONS
+        and saved_revision != QUALITY_REVISIONS[saved_profile]
+    ):
+        raise ValueError(
+            f"Unsupported hybrid quality revision {saved_revision!r}. Select --hybrid-quality-profile legacy, balanced, or easy explicitly"
+        )
+    if explicit_profile_override is None and saved_profile not in QUALITY_REVISIONS:
+        raise ValueError(
+            f"Unsupported hybrid quality profile {saved_profile!r}. Select --hybrid-quality-profile legacy, balanced, or easy explicitly"
+        )
+
+    # Resolve profile and check auto conflicts
+    if requested_engine == "auto":
+        if (
+            explicit_profile_override is not None
+            and explicit_profile_override != "easy"
+        ):
+            raise ValueError(
+                f"Conflicting options: --engine auto requires easy profile, got {explicit_profile_override!r}"
+            )
+        if not resume and env_profile_raw is not None and env_profile_raw != "easy":
+            raise ValueError(
+                f"Conflicting environment DICH_TRUYEN_HYBRID_QUALITY_PROFILE={env_profile_raw!r} with --engine auto"
+            )
+        profile = "easy"
+        profile_explicit = bool(
+            explicit_profile_override == "easy"
+            or saved.get("hybrid_quality_profile_explicit", False)
+        )
+    else:
+        if explicit_profile_override is not None:
+            profile = explicit_profile_override
+            profile_explicit = True
+        elif resume and saved.get("hybrid_quality_profile") is not None:
+            profile = str(saved["hybrid_quality_profile"]).strip().lower()
+            profile_explicit = bool(saved.get("hybrid_quality_profile_explicit", False))
+        elif saved.get("hybrid_quality_profile") is not None:
+            profile = str(saved["hybrid_quality_profile"]).strip().lower()
+            profile_explicit = bool(saved.get("hybrid_quality_profile_explicit", False))
+        elif env_profile_raw is not None:
+            if env_profile_raw not in QUALITY_REVISIONS:
+                raise ValueError(
+                    f"Invalid DICH_TRUYEN_HYBRID_QUALITY_PROFILE={env_profile_raw!r}"
+                )
+            profile = env_profile_raw
+            profile_explicit = True
+        else:
+            profile = DEFAULT_QUALITY_PROFILE
+            profile_explicit = False
+
+    revision = QUALITY_REVISIONS[profile]
+    is_easy_or_auto = requested_engine == "auto" or profile == "easy"
+
+    # Reject explicit legacy hybrid_glossary_mode combined with auto/easy
+    glossary_mode_explicit = bool(
+        overrides.get("hybrid_glossary_mode_explicit")
+        or (
+            "hybrid_glossary_mode" in overrides
+            and overrides["hybrid_glossary_mode"] is not None
+        )
+    )
+    if is_easy_or_auto and glossary_mode_explicit:
+        raise ValueError(
+            "Explicit --hybrid-glossary-mode cannot be combined with --engine auto or --hybrid-quality-profile easy"
+        )
+
+    # Resolve effective_engine (None when auto has not yet decided)
+    if "effective_engine" in overrides:
+        eff_raw = overrides["effective_engine"]
+        if eff_raw is not None and eff_raw not in ("agy", "hybrid"):
+            raise ValueError(
+                f"effective_engine must be 'agy', 'hybrid', or None; got {eff_raw!r}"
+            )
+        effective_engine: str | None = eff_raw
+    elif requested_engine == "auto":
+        saved_eff = saved.get("effective_engine")
+        if saved_eff in ("agy", "hybrid"):
+            effective_engine = saved_eff
+        else:
+            effective_engine = None
+    else:
+        effective_engine = requested_engine
+
+    # Resolve QA mode (selective default before dev acceptance)
+    raw_qa_mode = overrides.get("qa_mode")
+    if raw_qa_mode is None:
+        raw_qa_mode = overrides.get("hybrid_qa_mode")
+    if raw_qa_mode is not None:
+        qa_mode = str(raw_qa_mode).strip().lower()
+        if qa_mode not in VALID_QA_MODES:
+            raise ValueError(
+                f"Invalid qa_mode {qa_mode!r}. Choose one of {VALID_QA_MODES}"
+            )
+        if not is_easy_or_auto:
+            raise ValueError(
+                "--hybrid-qa-mode is only supported with --engine auto or --hybrid-quality-profile easy"
+            )
+        qa_mode_explicit = True
+    elif saved.get("qa_mode") is not None:
+        qa_mode = str(saved["qa_mode"]).strip().lower()
+        if qa_mode not in VALID_QA_MODES:
+            raise ValueError(f"Invalid saved qa_mode {qa_mode!r}")
+        qa_mode_explicit = bool(saved.get("qa_mode_explicit", False))
+    elif is_easy_or_auto:
+        qa_mode = DEFAULT_QA_MODE
+        qa_mode_explicit = False
+    else:
+        qa_mode = None
+        qa_mode_explicit = False
+
+    # Resolve QA repair policy
+    qa_only = bool(
+        overrides.get("qa_only")
+        or (overrides.get("start_at") == "qa" and overrides.get("stop_after") == "qa")
+        or (
+            resume and saved.get("start_at") == "qa" and saved.get("stop_after") == "qa"
+        )
+    )
+    raw_qa_repair = overrides.get("qa_repair")
+    if raw_qa_repair is not None:
+        qa_repair = str(raw_qa_repair).strip().lower()
+        if qa_repair not in VALID_QA_REPAIRS:
+            raise ValueError(
+                f"Invalid qa_repair {qa_repair!r}. Choose one of {VALID_QA_REPAIRS}"
+            )
+        if qa_repair == "auto" and not (is_easy_or_auto or qa_only):
+            raise ValueError(
+                "--qa-repair auto is only supported with --engine auto, --hybrid-quality-profile easy, or QA-only easy repair"
+            )
+        qa_repair_explicit = True
+    elif saved.get("qa_repair") is not None:
+        qa_repair = str(saved["qa_repair"]).strip().lower()
+        if qa_repair not in VALID_QA_REPAIRS:
+            raise ValueError(f"Invalid saved qa_repair {qa_repair!r}")
+        qa_repair_explicit = bool(saved.get("qa_repair_explicit", False))
+    elif qa_only:
+        qa_repair = "report"
+        qa_repair_explicit = False
+    elif is_easy_or_auto:
+        qa_repair = "auto"
+        qa_repair_explicit = False
+    else:
+        qa_repair = "report"
+        qa_repair_explicit = False
+
+    # Preserve chunk & model provenance
+    saved_snap = quality_snapshot(saved)
+    chunk_overrides = {
+        k: v
+        for k, v in overrides.items()
+        if k in ("hybrid_chunk_threshold_cjk", "hybrid_chunk_target_cjk")
+        and v is not None
+    }
+    chunk_resolved = resolve_quality_policy(
+        {
+            **saved_snap,
+            "hybrid_quality_profile": profile,
+            "hybrid_quality_revision": revision,
+        },
+        {"hybrid_quality_profile": profile, **chunk_overrides},
+    )
+
+    result: dict[str, Any] = {
+        "requested_engine": requested_engine,
+        "effective_engine": effective_engine,
+        "hybrid_quality_profile": profile,
+        "hybrid_quality_revision": revision,
+        "hybrid_quality_profile_explicit": profile_explicit,
+        "qa_mode": qa_mode,
+        "qa_mode_explicit": qa_mode_explicit,
+        "qa_repair": qa_repair,
+        "qa_repair_explicit": qa_repair_explicit,
+        "hybrid_chunk_threshold_cjk": chunk_resolved.get(
+            "hybrid_chunk_threshold_cjk", saved_snap["hybrid_chunk_threshold_cjk"]
+        ),
+        "hybrid_chunk_threshold_explicit": chunk_resolved[
+            "hybrid_chunk_threshold_explicit"
+        ],
+        "hybrid_chunk_target_cjk": chunk_resolved.get(
+            "hybrid_chunk_target_cjk", saved_snap["hybrid_chunk_target_cjk"]
+        ),
+        "hybrid_chunk_target_explicit": chunk_resolved["hybrid_chunk_target_explicit"],
+        "llama_mtp_model": overrides.get(
+            "llama_mtp_model", saved.get("llama_mtp_model")
+        ),
+        "llama_mtp_disabled": bool(
+            overrides.get("llama_mtp_disabled", saved.get("llama_mtp_disabled", False))
+        ),
+        "llama_lora": overrides.get("llama_lora", saved.get("llama_lora")),
+        "llama_lora_disabled": bool(
+            overrides.get(
+                "llama_lora_disabled", saved.get("llama_lora_disabled", False)
+            )
+        ),
+    }
+    if overrides.get("difficulty_calibration_path") is not None:
+        result["difficulty_calibration_path"] = overrides["difficulty_calibration_path"]
+    elif saved.get("difficulty_calibration_path") is not None:
+        result["difficulty_calibration_path"] = saved["difficulty_calibration_path"]
+    if overrides.get("difficulty_calibration_digest") is not None:
+        result["difficulty_calibration_digest"] = overrides[
+            "difficulty_calibration_digest"
+        ]
+    elif saved.get("difficulty_calibration_digest") is not None:
+        result["difficulty_calibration_digest"] = saved["difficulty_calibration_digest"]
+
+    result["policy_digest"] = _canonical_policy_digest(result)
     return result
 
 
@@ -122,7 +402,9 @@ class OrchestratorConfig(BaseModel):
     quota_floor_weekly: float = Field(default=0.10, ge=0.0, lt=1.0)
     quota_auto_wait_5h: bool = True
     effective_model: str = "unknown"
-    engine: Literal["agy", "hybrid"] = "agy"
+    engine: Literal["agy", "hybrid", "auto"] = "agy"
+    requested_engine: Literal["agy", "hybrid", "auto"] | None = None
+    effective_engine: Literal["agy", "hybrid"] | None = None
     llama_url: str = "http://127.0.0.1:1235"
     llama_bin: str | None = None
     llama_model: str | None = None
@@ -132,7 +414,7 @@ class OrchestratorConfig(BaseModel):
     llama_lora_disabled: bool = False
     llama_n_cpu_moe: int | None = Field(default=None, ge=0)
     llama_autostart: bool = True
-    hybrid_quality_profile: Literal["legacy", "balanced"] = "legacy"
+    hybrid_quality_profile: Literal["legacy", "balanced", "easy"] = "legacy"
     hybrid_quality_revision: str = "legacy-v2112"
     hybrid_quality_profile_explicit: bool = Field(default=False, exclude=True)
     hybrid_chunk_threshold_explicit: bool = False
@@ -143,6 +425,13 @@ class OrchestratorConfig(BaseModel):
     hybrid_glossary_mode: Literal["agy", "local", "off"] = "agy"
     hybrid_glossary_window_chapters: int = Field(default=10, gt=0)
     hybrid_glossary_batch_candidates: int = Field(default=150, gt=0)
+    qa_mode: Literal["selective", "full"] | None = None
+    qa_mode_explicit: bool = False
+    qa_repair: Literal["report", "auto"] | None = None
+    qa_repair_explicit: bool = False
+    qa_repair_manifest: str | None = None
+    difficulty_calibration_path: str | None = None
+    difficulty_calibration_digest: str | None = None
 
     @model_validator(mode="before")
     @classmethod
@@ -526,7 +815,9 @@ class RunPolicy(BaseModel):
     quota_floor_weekly: float = 0.10
     quota_auto_wait_5h: bool = True
     allow_harness_permission_bypass: bool = False
-    engine: Literal["agy", "hybrid"] = "agy"
+    engine: Literal["agy", "hybrid", "auto"] = "agy"
+    requested_engine: Literal["agy", "hybrid", "auto"] | None = None
+    effective_engine: Literal["agy", "hybrid"] | None = None
     llama_url: str = "http://127.0.0.1:1235"
     llama_bin: str | None = None
     llama_model: str | None = None
@@ -536,7 +827,7 @@ class RunPolicy(BaseModel):
     llama_lora_disabled: bool = False
     llama_n_cpu_moe: int | None = None
     llama_autostart: bool = True
-    hybrid_quality_profile: Literal["legacy", "balanced"] = "legacy"
+    hybrid_quality_profile: Literal["legacy", "balanced", "easy"] = "legacy"
     hybrid_quality_revision: str = "legacy-v2112"
     hybrid_chunk_threshold_explicit: bool = False
     hybrid_chunk_target_explicit: bool = False
@@ -546,6 +837,13 @@ class RunPolicy(BaseModel):
     hybrid_glossary_mode: Literal["agy", "local", "off"] = "agy"
     hybrid_glossary_window_chapters: int = 10
     hybrid_glossary_batch_candidates: int = 150
+    qa_mode: Literal["selective", "full"] | None = None
+    qa_mode_explicit: bool = False
+    qa_repair: Literal["report", "auto"] | None = None
+    qa_repair_explicit: bool = False
+    difficulty_calibration_path: str | None = None
+    difficulty_calibration_digest: str | None = None
+    policy_digest: str | None = None
 
     @model_validator(mode="before")
     @classmethod
@@ -579,6 +877,8 @@ class RunPolicy(BaseModel):
             quota_auto_wait_5h=config.quota_auto_wait_5h,
             allow_harness_permission_bypass=config.allow_harness_permission_bypass,
             engine=config.engine,
+            requested_engine=config.requested_engine,
+            effective_engine=config.effective_engine,
             llama_url=config.llama_url,
             llama_bin=config.llama_bin,
             llama_model=config.llama_model,
@@ -598,6 +898,12 @@ class RunPolicy(BaseModel):
             hybrid_glossary_mode=config.hybrid_glossary_mode,
             hybrid_glossary_window_chapters=config.hybrid_glossary_window_chapters,
             hybrid_glossary_batch_candidates=config.hybrid_glossary_batch_candidates,
+            qa_mode=config.qa_mode,
+            qa_mode_explicit=config.qa_mode_explicit,
+            qa_repair=config.qa_repair,
+            qa_repair_explicit=config.qa_repair_explicit,
+            difficulty_calibration_path=config.difficulty_calibration_path,
+            difficulty_calibration_digest=config.difficulty_calibration_digest,
         )
 
 
