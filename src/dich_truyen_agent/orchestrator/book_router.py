@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from pathlib import Path
 import re
 from typing import Any
 
@@ -413,6 +414,26 @@ def resolve_translation_route(
         if isinstance(cal_res, dict) and cal_res.get("status") == "missing":
             cal_res = None
         anchors = cal_res
+    else:
+        from dich_truyen_agent.orchestrator.calibration import (
+            load_calibration,
+            resolve_calibration_from_env,
+        )
+
+        cal_path, cal_digest = resolve_calibration_from_env(
+            resume=bool(loaded.get("policy_digest")),
+            saved_policy={
+                "difficulty_calibration_path": getattr(
+                    config, "difficulty_calibration_path", None
+                ),
+                "difficulty_calibration_digest": getattr(
+                    config, "difficulty_calibration_digest", None
+                ),
+            },
+        )
+        if cal_path and cal_digest:
+            loaded_cal = load_calibration(Path(cal_path), cal_digest)
+            anchors = loaded_cal.get("anchors")
     if not anchors:
         return {
             "status": "blocked",
