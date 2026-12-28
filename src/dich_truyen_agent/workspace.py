@@ -470,6 +470,14 @@ def promote_chapter_translation(
         workspace_root = Path(workspace_root).resolve()
         paths = workspace_paths(workspace_root.parent, workspace_root.name)
 
+        from dich_truyen_agent.qa_transaction import repair_pending
+
+        if repair_pending(workspace_root):
+            return OperationResult(
+                status=OperationStatus.BLOCKED,
+                reason="promotion blocked: QA repair revision is pending or blocked",
+            )
+
         catalog = load_yaml_model(paths.chapters, ChapterCatalog)
         state = load_yaml_model(paths.state, BookState)
 
@@ -957,6 +965,19 @@ def next_translation_work_item(
     try:
         workspace_root = Path(workspace_root).resolve()
         paths = workspace_paths(workspace_root.parent, workspace_root.name)
+
+        from dich_truyen_agent.qa_transaction import repair_pending
+
+        if repair_pending(workspace_root):
+            return OperationResult(
+                status=OperationStatus.BLOCKED,
+                reason="translation blocked: QA repair revision is pending or blocked",
+                data={
+                    "state": "blocked",
+                    "next_chapter_id": None,
+                    "failure_reason": "QA repair revision is pending or blocked",
+                },
+            )
 
         catalog = load_yaml_model(paths.chapters, ChapterCatalog)
         state = load_yaml_model(paths.state, BookState)

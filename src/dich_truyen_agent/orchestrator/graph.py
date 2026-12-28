@@ -766,6 +766,9 @@ def _compute_qa_evidence_hashes(
                 raise ValueError(
                     "scope_managed workspace missing reports/source-scope.yaml"
                 )
+    from dich_truyen_agent.checkpoints import qa_revision_evidence
+
+    hashes.update(qa_revision_evidence(workspace_root))
     return hashes
 
 

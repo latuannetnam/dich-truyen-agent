@@ -367,6 +367,15 @@ def export_book(workspace_root: Path, formats: list[str]) -> OperationResult:
         paths = workspace_paths(workspace_root.parent, workspace_root.name)
 
         # 1. Enforce QA Checkpoint exists and is current (EXPT-01)
+        from dich_truyen_agent.checkpoints import qa_revision_evidence
+
+        try:
+            qa_revision_evidence(workspace_root)
+        except ValueError as rev_err:
+            return OperationResult(
+                status=OperationStatus.BLOCKED,
+                reason=f"Export blocked: {rev_err}",
+            )
         gate_res = check_gate(workspace_root, CheckpointType.QA_APPROVED)
         if gate_res.status is not OperationStatus.OK:
             return OperationResult(

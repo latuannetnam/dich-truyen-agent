@@ -90,6 +90,7 @@ class ChapterState(PersistedModel):
 class BookState(PersistedModel):
     schema_version: int = 1
     chapters: list[ChapterState] = Field(default_factory=list)
+    easy_revision_managed: bool = False
 
     @model_validator(mode="after")
     def reject_duplicate_chapters(self) -> BookState:

@@ -29,6 +29,61 @@ def _relative(path: Path, workspace_root: Path) -> str:
     return path.relative_to(workspace_root.resolve()).as_posix()
 
 
+def qa_revision_evidence(root: Path) -> dict[str, str]:
+    """Return required revision/ledger evidence hashes for easy-participating workspaces.
+
+    Returns ``{}`` only for genuinely legacy workspaces. Raises ``ValueError`` when a
+    repair transaction is pending/blocked or when required revision artifacts are missing.
+    """
+    from dich_truyen_agent.qa_transaction import repair_pending
+
+    ws = Path(root).resolve()
+    if repair_pending(ws):
+        raise ValueError(
+            "QA repair revision is pending or blocked; complete recovery before proceeding"
+        )
+
+    state_path = ws / "state.yaml"
+    state_marker = False
+    if state_path.is_file():
+        try:
+            raw_state = yaml.safe_load(state_path.read_text(encoding="utf-8"))
+            if isinstance(raw_state, dict) and raw_state.get("easy_revision_managed"):
+                state_marker = True
+        except (OSError, yaml.YAMLError):
+            pass
+
+    rev_dir = ws / "reports" / "qa-revisions"
+    repair_report = ws / "reports" / "qa-repair.yaml"
+    pointer_file = ws / "reports" / "routing-pointer.json"
+    participates = (
+        state_marker
+        or rev_dir.is_dir()
+        or repair_report.is_file()
+        or pointer_file.is_file()
+    )
+    if not participates:
+        return {}
+
+    if not repair_report.is_file():
+        raise ValueError(
+            "easy revision workspace is missing required reports/qa-repair.yaml"
+        )
+
+    evidence: dict[str, str] = {
+        "reports/qa-repair.yaml": sha256_file(repair_report),
+    }
+    for rel in (
+        "reports/routing-pointer.json",
+        "reports/difficulty.yaml",
+        "glossary.yaml",
+    ):
+        cand = ws / rel
+        if cand.is_file():
+            evidence[rel] = sha256_file(cand)
+    return evidence
+
+
 def approve_checkpoint(
     workspace_root: Path,
     checkpoint_type: CheckpointType,
@@ -103,6 +158,15 @@ def check_gate(
             approval_path=relative_approval,
         )
     try:
+        from dich_truyen_agent.qa_transaction import repair_pending
+
+        if repair_pending(workspace_root):
+            return OperationResult(
+                status=OperationStatus.BLOCKED,
+                reason="QA repair revision is pending or blocked; complete recovery before proceeding",
+                approval_path=relative_approval,
+            )
+
         record = load_yaml_model(approval_path, CheckpointRecord)
         if record.checkpoint_type is not checkpoint_type:
             raise ValueError("checkpoint type mismatch")
@@ -111,6 +175,18 @@ def check_gate(
             evidence = validate_workspace_relative_path(workspace_root, relative_path)
             if not evidence.is_file() or sha256_file(evidence) != expected_hash:
                 raise ValueError(f"stale evidence: {relative_path}")
+
+        if checkpoint_type is CheckpointType.QA_APPROVED:
+            rev_evidence = qa_revision_evidence(workspace_root)
+            for rel_path, expected_hash in rev_evidence.items():
+                if rel_path not in record.evidence_hashes:
+                    raise ValueError(
+                        f"QA approval missing required revision evidence: {rel_path}"
+                    )
+                if record.evidence_hashes[rel_path] != expected_hash:
+                    raise ValueError(
+                        f"stale revision evidence in QA approval: {rel_path}"
+                    )
 
         if strict:
             metadata = (
@@ -406,6 +482,17 @@ def approve_current_qa(
         evidence = ["chapters.yaml", "state.yaml", "reports/qa-report.yaml"]
         if metadata and metadata.scope_managed:
             evidence.append("reports/source-scope.yaml")
+        try:
+            rev_evidence = qa_revision_evidence(workspace_root)
+        except ValueError as rev_err:
+            return OperationResult(
+                status=OperationStatus.BLOCKED,
+                reason=f"QA approval blocked: {rev_err}",
+                report_paths=["reports/qa-report.yaml"],
+            )
+        for rel_path in rev_evidence:
+            if rel_path not in evidence:
+                evidence.append(rel_path)
         for entry in catalog.chapters:
             trans_file = paths.translations / entry.translation_filename
             if not trans_file.is_file():

@@ -78,6 +78,15 @@ class WorkspaceOps:
                 reason=f"workspace metadata book.yaml is missing: {paths.book}",
             )
 
+        from dich_truyen_agent.qa_transaction import repair_pending
+
+        if repair_pending(workspace_path):
+            return EntryDecision(
+                status="blocked",
+                phase=None,
+                reason="QA repair revision is pending or blocked; complete recovery before orchestrating",
+            )
+
         # 3. Check phase states from domain evidence
         crawl_gate = check_orchestrator_gate(
             workspace_path, CheckpointType.CRAWL_APPROVED

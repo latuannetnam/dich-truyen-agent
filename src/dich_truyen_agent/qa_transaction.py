@@ -112,6 +112,26 @@ def _load_journal(root: Path, revision: str) -> dict[str, Any]:
 
 
 def _resolve_chapter_rel_path(root: Path, chapter_id: int) -> str:
+    catalog_path = Path(root) / "chapters.yaml"
+    if catalog_path.is_file():
+        try:
+            loaded = yaml.safe_load(catalog_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict) and isinstance(loaded.get("chapters"), list):
+                for entry in loaded["chapters"]:
+                    if isinstance(entry, dict) and int(
+                        entry.get("chapter_id", -1)
+                    ) == int(chapter_id):
+                        fname = str(entry.get("translation_filename") or "").strip()
+                        if fname:
+                            return f"translations/{fname}"
+        except Exception:
+            pass
+    for candidate in (
+        f"translations/chapter-{int(chapter_id):04d}.txt",
+        f"translations/chuong-{int(chapter_id):04d}.txt",
+    ):
+        if (Path(root) / candidate).is_file():
+            return candidate
     return f"translations/chapter-{int(chapter_id):04d}.txt"
 
 
