@@ -237,6 +237,13 @@ def main(argv: list[str] | None = None) -> int:
             return 2
 
         if stage == "freeze":
+            if not (root / "calibration.json").is_file():
+                print(
+                    json.dumps(
+                        {"status": "blocked", "error_code": "missing_calibration"}
+                    )
+                )
+                return 3
             dev_metrics_path = root / "dev_metrics.json"
             if not dev_metrics_path.is_file():
                 print(
@@ -251,10 +258,14 @@ def main(argv: list[str] | None = None) -> int:
                     json.dumps({"status": "blocked", "error_code": "dev_gate_failed"})
                 )
                 return 3
+            cal_data = json.loads(
+                (root / "calibration.json").read_text(encoding="utf-8")
+            )
             f_digest = freeze(
                 root,
                 payload={
                     "manifest_digest": manifest_digest(),
+                    "calibration_digest": cal_data.get("digest"),
                     "qa_mode": dev_m.get("qa_mode", "selective"),
                     "dev_metrics_digest": digest(dev_m),
                 },

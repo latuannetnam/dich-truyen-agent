@@ -399,6 +399,7 @@ def monitor(
         ]
         existing_pending = {
             "boundary_chapter": chapter_id,
+            "boundary_candidate_hash": str(candidate.get("candidate_hash") or ""),
             "first_fail_chapter": first_fail_ch,
             "epoch": epoch,
             "rescued": rescued,
@@ -425,14 +426,12 @@ def monitor(
             "candidate": candidate,
         }
 
-    confirm_key = make_op_key(
-        scope,
-        epoch,
-        chapter_id,
-        "confirm",
-        1,
-        str(candidate.get("candidate_hash") or ""),
+    confirm_hash = str(
+        existing_pending.get("boundary_candidate_hash")
+        or candidate.get("candidate_hash")
+        or ""
     )
+    confirm_key = make_op_key(scope, epoch, chapter_id, "confirm", 1, confirm_hash)
     confirm_resp = confirm_fn(confirm_key, samples_to_confirm)
     if isinstance(confirm_resp, dict) and confirm_resp.get("status") in (
         "paused",
@@ -510,13 +509,10 @@ def monitor(
         cid = int(p["chapter_id"])
         meta = by_ch[cid]
         passed_p = (
-            bool(p.get("passed"))
-            if "passed" in p
-            else (
-                float(p.get("score", 0)) >= PASS_SCORE_THRESHOLD
-                and int(p.get("errors", 0)) == 0
-                and p.get("brackets_ok") is not False
-            )
+            float(p.get("score", 0)) >= PASS_SCORE_THRESHOLD
+            and int(p.get("errors", 0)) == 0
+            and p.get("brackets_ok") is not False
+            and bool(p.get("passed", True))
         )
         if not passed_p:
             failures += 1

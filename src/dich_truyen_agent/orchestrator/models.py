@@ -432,6 +432,7 @@ class OrchestratorConfig(BaseModel):
     qa_repair_manifest: str | None = None
     difficulty_calibration_path: str | None = None
     difficulty_calibration_digest: str | None = None
+    policy_digest: str | None = None
 
     @model_validator(mode="before")
     @classmethod
@@ -844,6 +845,7 @@ class RunPolicy(BaseModel):
     difficulty_calibration_path: str | None = None
     difficulty_calibration_digest: str | None = None
     policy_digest: str | None = None
+    policy_digest: str | None = None
 
     @model_validator(mode="before")
     @classmethod
@@ -904,6 +906,7 @@ class RunPolicy(BaseModel):
             qa_repair_explicit=config.qa_repair_explicit,
             difficulty_calibration_path=config.difficulty_calibration_path,
             difficulty_calibration_digest=config.difficulty_calibration_digest,
+            policy_digest=config.policy_digest,
         )
 
 

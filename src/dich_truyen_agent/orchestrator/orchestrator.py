@@ -477,9 +477,11 @@ class BookOrchestrator:
                 file=sys.stderr,
             )
 
-        # Model validation preflight
-        skip_agy_preflight = config.engine == "hybrid" and (
-            config.hybrid_glossary_mode in ("local", "off")
+        # Model validation preflight (easy always requires agy for audit/monitoring/arbitration)
+        skip_agy_preflight = (
+            config.engine == "hybrid"
+            and config.hybrid_quality_profile != "easy"
+            and config.hybrid_glossary_mode in ("local", "off")
         )
         if (
             not skip_agy_preflight
@@ -831,6 +833,8 @@ class BookOrchestrator:
             prev_engine = str(policy.get("engine") or "agy")
             for field_name in (
                 "engine",
+                "requested_engine",
+                "effective_engine",
                 "llama_url",
                 "llama_bin",
                 "llama_model",
@@ -846,6 +850,13 @@ class BookOrchestrator:
                 "hybrid_glossary_mode",
                 "hybrid_glossary_window_chapters",
                 "hybrid_glossary_batch_candidates",
+                "qa_mode",
+                "qa_mode_explicit",
+                "qa_repair",
+                "qa_repair_explicit",
+                "difficulty_calibration_path",
+                "difficulty_calibration_digest",
+                "policy_digest",
             ):
                 val = policy.get(field_name)
                 if val is not None:
@@ -945,9 +956,43 @@ class BookOrchestrator:
                         config_kwargs[k] = env_hybrid[k]
 
             try:
-                config_kwargs.update(resolve_quality_policy(policy, applied_overrides))
+                if (
+                    policy.get("hybrid_quality_profile") == "easy"
+                    or policy.get("requested_engine") == "auto"
+                    or applied_overrides.get("engine") == "auto"
+                    or applied_overrides.get("hybrid_quality_profile") == "easy"
+                ):
+                    from dich_truyen_agent.orchestrator.models import (
+                        resolve_easy_policy,
+                    )
+
+                    easy_res = resolve_easy_policy(
+                        policy, applied_overrides, resume=True
+                    )
+                    config_kwargs.update(
+                        {
+                            "engine": easy_res["requested_engine"],
+                            "requested_engine": easy_res["requested_engine"],
+                            "effective_engine": easy_res["effective_engine"],
+                            "hybrid_quality_profile": easy_res[
+                                "hybrid_quality_profile"
+                            ],
+                            "hybrid_quality_revision": easy_res[
+                                "hybrid_quality_revision"
+                            ],
+                            "qa_mode": easy_res["qa_mode"],
+                            "qa_mode_explicit": easy_res["qa_mode_explicit"],
+                            "qa_repair": easy_res["qa_repair"],
+                            "qa_repair_explicit": easy_res["qa_repair_explicit"],
+                            "policy_digest": easy_res["policy_digest"],
+                        }
+                    )
+                else:
+                    config_kwargs.update(
+                        resolve_quality_policy(policy, applied_overrides)
+                    )
                 config = OrchestratorConfig(**config_kwargs)
-                if config.engine == "hybrid":
+                if config.engine in ("hybrid", "auto"):
                     validate_loopback_url(config.llama_url)
             except Exception as e:
                 conn.close()

@@ -344,6 +344,7 @@ class RoutingStore:
                     "route_decision",
                     "seed_completed",
                     "audit_count",
+                    "first_fail_chapter",
                     "confirmation_pending",
                 ):
                     if field in evidence:
@@ -639,6 +640,7 @@ class RoutingStore:
         latest_chapter: int | None = None
         best_run_id: str | None = None
         if runs_dir.is_dir():
+            best_updated = ""
             for child in sorted(runs_dir.iterdir()):
                 db = child / "checkpoint.sqlite"
                 if not db.is_file():
@@ -648,15 +650,25 @@ class RoutingStore:
                     data = store.load(scope)
                 except (sqlite3.Error, ValueError):
                     continue
-                if data["locked_engine"] == "agy":
-                    locked_engine = "agy"
-                if data["epoch"] >= latest_epoch and (
+                has_activity = bool(
                     data["operations"]
                     or data["locked_engine"]
+                    or data["effective_engine"]
                     or data["last_committed_chapter"] is not None
+                )
+                if not has_activity:
+                    continue
+                run_updated = str(data["state"].get("updated_at") or "")
+                run_epoch = int(data["epoch"])
+                if (
+                    best_run_id is None
+                    or run_epoch > latest_epoch
+                    or (run_epoch == latest_epoch and run_updated >= best_updated)
                 ):
-                    latest_epoch = data["epoch"]
+                    latest_epoch = run_epoch
+                    best_updated = run_updated
                     best_run_id = child.name
+                    locked_engine = data["locked_engine"]
                     if data["last_committed_chapter"] is not None:
                         latest_chapter = data["last_committed_chapter"]
         return {

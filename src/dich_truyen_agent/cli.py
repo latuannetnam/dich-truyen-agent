@@ -1221,6 +1221,7 @@ def run_orchestrate(args: argparse.Namespace) -> Any:
                 easy_overrides["hybrid_glossary_mode"] = args.hybrid_glossary_mode
             easy_overrides["start_at"] = start_at
             easy_overrides["stop_after"] = stop_after
+            resolved_easy: dict[str, Any] | None = None
             if (
                 easy_overrides.get("engine") == "auto"
                 or easy_overrides.get("hybrid_quality_profile") == "easy"
@@ -1229,7 +1230,7 @@ def run_orchestrate(args: argparse.Namespace) -> Any:
             ):
                 from dich_truyen_agent.orchestrator.models import resolve_easy_policy
 
-                resolve_easy_policy({}, easy_overrides, resume=False)
+                resolved_easy = resolve_easy_policy({}, easy_overrides, resume=False)
 
             hybrid_cfg = OrchestratorConfig.resolve_hybrid_settings(
                 explicit_engine=getattr(args, "engine", None),
@@ -1303,25 +1304,48 @@ def run_orchestrate(args: argparse.Namespace) -> Any:
                 **hybrid_cfg,
                 **(
                     {
-                        "qa_mode": getattr(args, "hybrid_qa_mode", None),
-                        "qa_mode_explicit": getattr(args, "hybrid_qa_mode", None)
-                        is not None,
+                        "engine": resolved_easy["requested_engine"],
+                        "requested_engine": resolved_easy["requested_engine"],
+                        "effective_engine": resolved_easy["effective_engine"],
+                        "hybrid_quality_profile": resolved_easy[
+                            "hybrid_quality_profile"
+                        ],
+                        "hybrid_quality_revision": resolved_easy[
+                            "hybrid_quality_revision"
+                        ],
+                        "qa_mode": resolved_easy["qa_mode"],
+                        "qa_mode_explicit": resolved_easy["qa_mode_explicit"],
+                        "qa_repair": resolved_easy["qa_repair"],
+                        "qa_repair_explicit": resolved_easy["qa_repair_explicit"],
+                        "policy_digest": resolved_easy["policy_digest"],
                     }
-                    if getattr(args, "hybrid_qa_mode", None) is not None
-                    else {}
-                ),
-                **(
-                    {
-                        "qa_repair": getattr(args, "qa_repair", None),
-                        "qa_repair_explicit": getattr(args, "qa_repair", None)
-                        is not None,
+                    if resolved_easy is not None
+                    else {
+                        **(
+                            {
+                                "qa_mode": getattr(args, "hybrid_qa_mode", None),
+                                "qa_mode_explicit": getattr(
+                                    args, "hybrid_qa_mode", None
+                                )
+                                is not None,
+                            }
+                            if getattr(args, "hybrid_qa_mode", None) is not None
+                            else {}
+                        ),
+                        **(
+                            {
+                                "qa_repair": getattr(args, "qa_repair", None),
+                                "qa_repair_explicit": getattr(args, "qa_repair", None)
+                                is not None,
+                            }
+                            if getattr(args, "qa_repair", None) is not None
+                            else {}
+                        ),
                     }
-                    if getattr(args, "qa_repair", None) is not None
-                    else {}
                 ),
                 qa_repair_manifest=getattr(args, "qa_repair_manifest", None),
             )
-            if config.engine == "hybrid":
+            if config.engine in ("hybrid", "auto"):
                 validate_loopback_url(config.llama_url)
         except Exception as e:
             return RunOutcome(

@@ -130,6 +130,10 @@ def test_easy_missing_ledger_stale_approval_warning_and_legacy(tmp_path: Path):
     atomic_write_text(
         easy_ws.root / "reports" / "qa-repair.yaml", "schema_version: 1\nrounds: 0\n"
     )
+    atomic_write_text(
+        easy_ws.root / "reports" / "routing-pointer.json",
+        '{"schema_version": 1, "locked_engine": null}\n',
+    )
     ok_rep = QAReport(
         summary={
             "total_chapters": 1,

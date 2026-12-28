@@ -215,32 +215,32 @@ def run_final_qa(
     scope = str(ctx.get("scope_digest") or "")
     epoch = int(ctx.get("epoch", 0))
 
-    # Recover any pending revision journal before reading or scanning.
-    rec_status = recover_revision(root)
-    if rec_status == "blocked" or repair_pending(root):
-        rep_path, digest = _write_repair_report(
-            root,
-            status="blocked",
-            rounds=0,
-            revisions=[],
-            blocked_groups=["pending_or_blocked_revision"],
-            error_code="revision_blocked",
-        )
-        return {
-            "status": "blocked",
-            "report_path": str(rep_path),
-            "rounds": 0,
-            "error_code": "revision_blocked",
-            "repair_digest": digest,
-        }
-
-    # Load persisted round counter (never resets on retry/resume).
+    # Load persisted round counter first (never erase history on blocked recovery).
     rounds = 0
     revisions: list[str] = []
     if store is not None and scope:
         saved_state = store.load(scope)["state"]
         rounds = int(saved_state.get("final_qa_rounds", 0))
         revisions = list(saved_state.get("final_qa_revisions", []))
+
+    # Recover any pending revision journal before reading or scanning.
+    rec_status = recover_revision(root)
+    if rec_status == "blocked" or repair_pending(root):
+        rep_path, digest = _write_repair_report(
+            root,
+            status="blocked",
+            rounds=rounds,
+            revisions=revisions,
+            blocked_groups=["pending_or_blocked_revision"],
+            error_code="revision_blocked",
+        )
+        return {
+            "status": "blocked",
+            "report_path": str(rep_path),
+            "rounds": rounds,
+            "error_code": "revision_blocked",
+            "repair_digest": digest,
+        }
 
     def _persist_rounds(new_rounds: int, new_revs: list[str]) -> None:
         if store is not None and scope:
@@ -414,8 +414,11 @@ def run_final_qa(
                 for d in dep_ids
                 if chapter_prov.get(d, {}).get("revision") != "easy-v1"
             ]
-            # Never send pure-agy dependent chapters to Gemma; verify via agy only.
-            if agy_deps and callable(verify_agy_dep_fn):
+            # Never send pure-agy dependent chapters to Gemma; fail closed if verifier missing.
+            if agy_deps:
+                if not callable(verify_agy_dep_fn):
+                    blocked_groups.append(gid)
+                    continue
                 dep_res = verify_agy_dep_fn(agy_deps, g_jobs)
                 if isinstance(dep_res, dict) and dep_res.get("status") in (
                     "paused",

@@ -296,11 +296,62 @@ def audit_candidate(
 
     status = "ok"
     if (needs_verify or unresolved_regions) and review is not None:
+
+        def _finding_sig(
+            item: dict[str, Any],
+        ) -> tuple[str, str, tuple[str, ...], tuple[str, ...]]:
+            return (
+                str(item.get("code") or ""),
+                str(item.get("reason_code") or ""),
+                tuple(sorted(str(x) for x in (item.get("source_ids") or []))),
+                tuple(sorted(str(x) for x in (item.get("target_ids") or []))),
+            )
+
+        # Attach full aligned bilingual evidence + read-only neighbor context for agy verifier.
+        suspicion_evidence: list[dict[str, Any]] = []
+        for f in needs_verify:
+            f_src_set = set(f.get("source_ids") or [])
+            matched_reg = next(
+                (
+                    r
+                    for r in regions
+                    if f_src_set and f_src_set & set(r.get("source_ids") or [])
+                ),
+                None,
+            )
+            ev: dict[str, Any] = {**f}
+            if matched_reg is not None:
+                ev.update(
+                    {
+                        "region_id": matched_reg["id"],
+                        "source_text": matched_reg["source_text"],
+                        "target_text": matched_reg["target_text"],
+                        "prev_source": matched_reg.get("prev_source", ""),
+                        "next_source": matched_reg.get("next_source", ""),
+                        "prev_target": matched_reg.get("prev_target", ""),
+                        "next_target": matched_reg.get("next_target", ""),
+                    }
+                )
+            suspicion_evidence.append(ev)
+
+        unresolved_evidence = [
+            {
+                "id": r["id"],
+                "source_ids": r["source_ids"],
+                "target_ids": r["target_ids"],
+                "source_text": r["source_text"],
+                "target_text": r["target_text"],
+                "prev_source": r.get("prev_source", ""),
+                "next_source": r.get("next_source", ""),
+            }
+            for r in unresolved_regions
+        ]
         rev_payload = {
             "chapter_id": chapter_id,
             "candidate_hash": candidate_hash,
-            "suspicions": needs_verify,
+            "suspicions": suspicion_evidence,
             "unresolved_region_ids": [r["id"] for r in unresolved_regions],
+            "unresolved_regions": unresolved_evidence,
         }
         rev_resp = (
             review(rev_payload) if callable(review) else review.request(rev_payload)
@@ -323,17 +374,17 @@ def audit_candidate(
         elif isinstance(rev_resp, dict) and rev_resp.get("status") == "ok":
             rev_body = rev_resp.get("result") or {}
             confirmed_keys = {
-                (str(c.get("code")), str(c.get("reason_code")))
+                _finding_sig(c)
                 for c in (rev_body.get("confirmed") or [])
                 if isinstance(c, dict)
             }
             rejected_keys = {
-                (str(r.get("code")), str(r.get("reason_code")))
+                _finding_sig(r)
                 for r in (rev_body.get("rejected") or [])
                 if isinstance(r, dict)
             }
             for f in needs_verify:
-                key = (f["code"], f["reason_code"])
+                key = _finding_sig(f)
                 if key in confirmed_keys:
                     verified_findings.append(
                         {**f, "confirmed": True, "origin": "agy_verified"}

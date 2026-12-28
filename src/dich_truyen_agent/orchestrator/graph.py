@@ -2511,6 +2511,28 @@ def build_orchestrator_graph(
                     "error_message": f"Final QA repair ended with {fqa_res['status']} ({fqa_res.get('error_code')})",
                 }
             report = run_qa_check(workspace_root)
+            if scope_digest:
+                from dich_truyen_agent.qa import merge_ledger_findings
+
+                ledger_findings = store.list_findings(scope_digest)
+                if ledger_findings:
+                    cat = (
+                        load_yaml_model(paths.chapters, ChapterCatalog)
+                        if paths.chapters.is_file()
+                        else None
+                    )
+                    cur_hashes = (
+                        {
+                            ch.chapter_id: sha256_file(
+                                paths.translations / ch.translation_filename
+                            )
+                            for ch in cat.chapters
+                            if (paths.translations / ch.translation_filename).is_file()
+                        }
+                        if cat
+                        else {}
+                    )
+                    report = merge_ledger_findings(report, ledger_findings, cur_hashes)
             atomic_write_yaml(qa_rep_path, report)
 
         error_count = report.summary.get("error_count", 0)

@@ -253,7 +253,10 @@ def repair_candidate(
                         str(active[d].get("severity") or "").lower() == "critical"
                         for d in eligible
                     )
-                    verified_ok = True
+                    if has_critical and not callable(verifier):
+                        verified_ok = False
+                    else:
+                        verified_ok = True
                     if has_critical and callable(verifier):
                         v_res = verifier(trial_text, eligible)
                         if isinstance(v_res, dict) and v_res.get("status") in (

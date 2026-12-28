@@ -99,6 +99,10 @@ def prepare_slice(
         raise PermissionError(
             f"read denied for {book} ch.{predecessor} (translation) in phase {group}"
         )
+    if not authorize_read(book, snapshot_ch, "snapshot", group, locks):
+        raise PermissionError(
+            f"read denied for {book} snapshot ch.{snapshot_ch} in phase {group}"
+        )
 
     book_src = _straight(Path(source))
     if not book_src.is_dir():

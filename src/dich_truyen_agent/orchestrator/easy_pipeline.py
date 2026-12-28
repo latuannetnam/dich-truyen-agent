@@ -6,6 +6,8 @@ from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
+import yaml
+
 from dich_truyen_agent.orchestrator.easy_monitor import monitor
 from dich_truyen_agent.orchestrator.easy_prompt import plan_easy
 from dich_truyen_agent.orchestrator.easy_repair import repair_candidate
@@ -23,12 +25,47 @@ def _sha256(text: str) -> str:
 def _disk_translation_hash(workspace: Path, chapter_id: int) -> str | None:
     try:
         paths = workspace_paths(workspace.parent, workspace.name)
-        candidate = paths.translations_dir / f"chapter-{chapter_id:04d}.txt"
+        fname = f"chapter-{chapter_id:04d}.txt"
+        if paths.chapters.is_file():
+            loaded = yaml.safe_load(paths.chapters.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict) and isinstance(loaded.get("chapters"), list):
+                for entry in loaded["chapters"]:
+                    if isinstance(entry, dict) and int(
+                        entry.get("chapter_id", -1)
+                    ) == int(chapter_id):
+                        cand_name = str(entry.get("translation_filename") or "").strip()
+                        if cand_name:
+                            fname = cand_name
+                            break
+        candidate = paths.translations / fname
         if candidate.is_file():
             return sha256_file(candidate)
     except Exception:
         return None
     return None
+
+
+def _state_translation_matches(workspace: Path, chapter_id: int, expected: str) -> bool:
+    """Verify state.yaml records chapter_id completed with exact expected SHA-256."""
+    paths = workspace_paths(workspace.parent, workspace.name)
+    if not paths.state.is_file():
+        return True
+    try:
+        loaded = yaml.safe_load(paths.state.read_text(encoding="utf-8"))
+        if not isinstance(loaded, dict) or not isinstance(loaded.get("chapters"), list):
+            return False
+        for row in loaded["chapters"]:
+            if isinstance(row, dict) and int(row.get("chapter_id", -1)) == int(
+                chapter_id
+            ):
+                trans = row.get("translation") or {}
+                return (
+                    trans.get("status") == "completed"
+                    and trans.get("sha256") == expected
+                )
+    except Exception:
+        return False
+    return False
 
 
 def recover_easy_boundary(
@@ -41,15 +78,10 @@ def recover_easy_boundary(
 
     Must be called under the caller's existing workspace lock (never acquires a nested lock).
     """
+    from dich_truyen_agent.models import OperationStatus
+    from dich_truyen_agent.workspace import recover_chapter_promotion
+
     ws = Path(workspace)
-    # Reconcile workspace-level promotion journal if present.
-    try:
-        from dich_truyen_agent.workspace import _reconcile_pending_promotion_journal
-
-        _reconcile_pending_promotion_journal(ws)
-    except Exception:
-        pass
-
     scopes_to_check: list[str] = [scope] if scope else []
     if not scopes_to_check:
         with store._connect() as conn:  # noqa: SLF001
@@ -69,8 +101,15 @@ def recover_easy_boundary(
             cand_hash = res.get("promotion_hash")
             if cid is None or not cand_hash:
                 continue
+            rec = recover_chapter_promotion(ws, int(cid))
+            if rec.status is OperationStatus.BLOCKED:
+                continue
             disk_hash = _disk_translation_hash(ws, int(cid))
-            if disk_hash and disk_hash == cand_hash:
+            if (
+                disk_hash
+                and disk_hash == cand_hash
+                and _state_translation_matches(ws, int(cid), cand_hash)
+            ):
                 store.commit_chapter(
                     op["op_key"],
                     {
@@ -269,8 +308,24 @@ def run_easy_chapter(chapter: int, ctx: dict[str, Any]) -> dict[str, Any]:
             agy_replaced = True
         return resp
 
+    def _reaudit_adapter(text: str, _cand_obj: dict[str, Any]) -> dict[str, Any]:
+        if callable(auditor):
+            return auditor(raw, text, ctx)
+        return audit_candidate(
+            raw,
+            text,
+            {
+                "chapter_id": int(chapter),
+                "qa_mode": str(ctx.get("qa_mode") or "selective"),
+                "slot": int(ctx.get("slot") or 16384),
+            },
+            local=ctx.get("local"),
+            review=ctx.get("review"),
+        )
+
     repair_ctx = {
         **ctx,
+        "audit": _reaudit_adapter,
         "agy_rescue": _wrapped_rescue if ctx.get("agy_rescue") else None,
     }
     candidate_obj = {

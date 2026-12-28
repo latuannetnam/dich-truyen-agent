@@ -86,7 +86,12 @@ def test_full_mode_checks_negation_and_requires_agy_verification():
             "status": "ok",
             "result": {
                 "confirmed": [
-                    {"code": "negation_flip", "reason_code": "negation_flip"}
+                    {
+                        "code": "negation_flip",
+                        "reason_code": "negation_flip",
+                        "source_ids": ["s1"],
+                        "target_ids": ["t1"],
+                    }
                 ],
                 "rejected": [],
             },

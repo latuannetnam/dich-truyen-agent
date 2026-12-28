@@ -69,6 +69,11 @@ def qa_revision_evidence(root: Path) -> dict[str, str]:
         raise ValueError(
             "easy revision workspace is missing required reports/qa-repair.yaml"
         )
+    pointer_path = ws / "reports" / "routing-pointer.json"
+    if state_marker and not pointer_path.is_file():
+        raise ValueError(
+            "easy revision workspace is missing required reports/routing-pointer.json"
+        )
 
     evidence: dict[str, str] = {
         "reports/qa-repair.yaml": sha256_file(repair_report),

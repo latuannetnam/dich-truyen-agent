@@ -376,6 +376,7 @@ class HybridTranslationPipeline:
         self._prompt_meta: dict = {}
         self.config = config
         self.balanced = config.hybrid_quality_profile == "balanced"
+        self.easy = config.hybrid_quality_profile == "easy"
         self._state: BalancedChapter | None = None
         self._part: ChunkPlan | None = None
         self._attempt = 1

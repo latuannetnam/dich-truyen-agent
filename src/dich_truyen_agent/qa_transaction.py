@@ -200,14 +200,43 @@ def begin_revision(
     targets: list[dict[str, Any]] = []
     new_hashes: dict[int, str] = {}
 
+    state_file = _safe_target(root, "state.yaml")
+    if not state_file.is_file():
+        raise ValueError("missing state.yaml for QA revision transaction")
+    state_before = state_file.read_bytes()
+    state_loaded = yaml.safe_load(state_before.decode("utf-8"))
+    state_hashes: dict[int, str] = {}
+    if isinstance(state_loaded, dict) and isinstance(
+        state_loaded.get("chapters"), list
+    ):
+        for row in state_loaded["chapters"]:
+            if isinstance(row, dict) and row.get("chapter_id") is not None:
+                trans = row.get("translation") or {}
+                if isinstance(trans, dict) and trans.get("sha256"):
+                    state_hashes[int(row["chapter_id"])] = str(trans["sha256"])
+
+    expected_bases = {
+        int(k): str(v) for k, v in (group.get("base_hashes") or {}).items()
+    }
     for cid in sorted(replacements):
         rel = _resolve_chapter_rel_path(root, int(cid))
         target = _safe_target(root, rel)
         if not target.is_file():
             raise ValueError(f"target translation missing for chapter {cid}: {rel}")
         before_bytes = target.read_bytes()
+        before_hash = sha256_bytes(before_bytes)
+        if int(cid) in expected_bases and before_hash != expected_bases[int(cid)]:
+            raise ValueError(
+                f"external_hash_conflict: chapter {cid} disk hash {before_hash} "
+                f"does not match expected base_hash {expected_bases[int(cid)]}"
+            )
+        if int(cid) in state_hashes and before_hash != state_hashes[int(cid)]:
+            raise ValueError(
+                f"external_hash_conflict: chapter {cid} disk hash {before_hash} "
+                f"does not match state.yaml hash {state_hashes[int(cid)]}"
+            )
         after_bytes = str(replacements[cid]).encode("utf-8")
-        before_hash = _write_backup(root, before_bytes)
+        _write_backup(root, before_bytes)
         after_hash = _write_backup(root, after_bytes)
         new_hashes[int(cid)] = after_hash
         targets.append(
@@ -219,10 +248,6 @@ def begin_revision(
             }
         )
 
-    state_file = _safe_target(root, "state.yaml")
-    if not state_file.is_file():
-        raise ValueError("missing state.yaml for QA revision transaction")
-    state_before = state_file.read_bytes()
     state_after = _updated_state_bytes(state_before, new_hashes)
     state_before_hash = _write_backup(root, state_before)
     state_after_hash = _write_backup(root, state_after)
@@ -314,7 +339,6 @@ def _find_unfinalized_journal(root: Path) -> dict[str, Any] | None:
             if ptr.get("status") != doc["status"]:
                 # Crash happened after journal commit before pointer update.
                 return doc
-            return None
     jdir = _revisions_dir(root) / JOURNAL_DIR_NAME
     if jdir.is_dir():
         for jp in sorted(jdir.glob("*.json")):
@@ -361,7 +385,13 @@ def recover_revision(root: Path) -> str:
             all_in_tx = False
             break
 
-    state_file = _safe_target(root, "state.yaml")
+    try:
+        state_file = _safe_target(root, "state.yaml")
+    except ValueError:
+        doc["status"] = "blocked"
+        doc["blocked_reason"] = "unsafe_or_symlink_state"
+        _save_journal(root, doc, update_pointer=True)
+        return "blocked"
     state_hash = sha256_file(state_file) if state_file.is_file() else ""
     if state_hash not in (doc["state_before_hash"], doc["state_after_hash"]):
         all_in_tx = False

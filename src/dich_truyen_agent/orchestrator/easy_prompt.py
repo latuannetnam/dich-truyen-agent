@@ -401,7 +401,14 @@ def plan_easy(
         seg_tail = (
             boundary_tail
             if not continuation
-            else ("" if is_note else accepted_tail(raw[:s], chapter_boundary=False))
+            else (
+                ""
+                if is_note
+                else accepted_tail(
+                    str(context.get("continuation_tail") or ""),
+                    chapter_boundary=False,
+                )
+            )
         )
         messages, planned, dropped = _fit_span(
             raw_span=seg,
