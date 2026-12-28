@@ -16,9 +16,9 @@ import unicodedata
 
 from dich_truyen_agent.orchestrator.session_budget import count_cjk_chars
 
-FEATURE_VERSION = "v2120-features-v1"
+FEATURE_VERSION = "v2120-features-v2"
 WINDOW_SIZE = 20
-LEXICON_SOURCE = "v2120-public-linguistic-cues-v1"
+LEXICON_SOURCE = "v2120-public-linguistic-cues-v2"
 
 GROUP_ORDER: tuple[str, ...] = (
     "classical",
@@ -40,7 +40,8 @@ GROUP_SIGNALS: dict[str, tuple[str, ...]] = {
     "special_structure": ("special_structure_per_1k",),
 }
 
-# Curated classical function words, literary markers, and four-char idioms.
+# Curated multi-character classical markers and literary idioms (single-character
+# particles shared with modern/comedic webnovels are intentionally excluded).
 CLASSICAL_CUES: tuple[str, ...] = (
     "之所以",
     "何以为",
@@ -103,53 +104,9 @@ CLASSICAL_CUES: tuple[str, ...] = (
     "胸有成竹",
     "水落石出",
     "运筹帷幄",
-    "之",
-    "乎",
-    "者",
-    "也",
-    "焉",
-    "哉",
-    "矣",
-    "兮",
-    "乃",
-    "夫",
-    "盖",
-    "耳",
-    "尔",
-    "汝",
-    "吾",
-    "彼",
-    "此",
-    "斯",
-    "亦",
-    "惟",
-    "唯",
-    "岂",
-    "焉",
-    "孰",
-    "毋",
-    "莫",
-    "勿",
-    "既",
-    "遂",
-    "辄",
-    "尝",
     "未尝",
     "何尝",
     "方才",
-    "抑",
-    "且",
-    "而",
-    "则",
-    "故",
-    "因",
-    "以",
-    "于",
-    "其",
-    "若",
-    "苟",
-    "虽",
-    "纵",
 )
 
 # Remove duplicates while preserving longest-first order for greedy matching.
@@ -447,8 +404,13 @@ def _tokenize_pos(text: str) -> list[tuple[str, str]]:
     return [(w.word, w.flag) for w in pseg.cut(text)]
 
 
-def _extract_clause_subject_omission(clauses: list[str]) -> tuple[int, int]:
-    """Return (omitted_verb_clauses, total_verb_clauses).
+_CLAUSE_PUNCT_DELIM_RE = re.compile(r"[。！？!?…，；,;\n]+")
+
+
+def _extract_clause_subject_omission_from_tokens(
+    tokens: list[tuple[str, str]],
+) -> tuple[int, int]:
+    """Return (omitted_verb_clauses, total_verb_clauses) reusing chapter POS tokens.
 
     A clause counts as omitted-subject only when POS tagging finds a verb and NO
     explicit noun/pronoun subject anywhere BEFORE the first verb in that clause.
@@ -456,27 +418,52 @@ def _extract_clause_subject_omission(clauses: list[str]) -> tuple[int, int]:
     """
     omitted = 0
     total = 0
-    for clause in clauses:
-        if count_cjk_chars(clause) < 2:
-            continue
-        tokens = _tokenize_pos(clause)
+    cur_clause: list[tuple[str, str]] = []
+
+    def _flush(clause_tokens: list[tuple[str, str]]) -> None:
+        nonlocal omitted, total
+        cjk_len = sum(count_cjk_chars(w) for w, _ in clause_tokens)
+        if cjk_len < 2:
+            return
         first_verb_idx: int | None = None
-        for idx, (word, flag) in enumerate(tokens):
+        for idx, (word, flag) in enumerate(clause_tokens):
             if count_cjk_chars(word) == 0:
                 continue
             if flag.startswith(_VERB_POS_PREFIXES):
                 first_verb_idx = idx
                 break
         if first_verb_idx is None:
-            continue
+            return
         total += 1
         has_subject = any(
             count_cjk_chars(word) > 0 and flag.startswith(_SUBJECT_POS_PREFIXES)
-            for word, flag in tokens[:first_verb_idx]
+            for word, flag in clause_tokens[:first_verb_idx]
         )
         if not has_subject:
             omitted += 1
+
+    for word, flag in tokens:
+        if _CLAUSE_PUNCT_DELIM_RE.search(word):
+            if cur_clause:
+                _flush(cur_clause)
+                cur_clause = []
+        else:
+            cur_clause.append((word, flag))
+    if cur_clause:
+        _flush(cur_clause)
     return omitted, total
+
+
+def _count_pos_idioms(
+    tokens: list[tuple[str, str]],
+    matched_cue_words: set[str],
+) -> int:
+    """Count Jieba POS idiom tags (flag == 'i', >= 4 CJK chars) not already in cue spans."""
+    count = 0
+    for word, flag in tokens:
+        if flag == "i" and count_cjk_chars(word) >= 4 and word not in matched_cue_words:
+            count += 1
+    return count
 
 
 def _extract_entities(tokens: list[tuple[str, str]]) -> set[str]:
@@ -550,11 +537,11 @@ def extract_windows(rows: list[tuple[int, str]]) -> list[dict[str, Any]]:
             chapter_cjk.append(float(cjk))
 
             c_spans = _count_classical_spans(norm_text)
+            matched_cue_words = {norm_text[s:e] for s, e in c_spans}
             classical_count += len(c_spans)
             special_count += _detect_special_structure_count(norm_text, c_spans)
 
             sentences = _split_sentences(norm_text)
-            all_clauses: list[str] = []
             for sent in sentences:
                 sent_cjk = count_cjk_chars(sent)
                 sentence_lengths.append(sent_cjk)
@@ -564,7 +551,6 @@ def extract_windows(rows: list[tuple[int, str]]) -> list[dict[str, Any]]:
                     if count_cjk_chars(c) > 0
                 ]
                 clause_counts.append(max(1, len(clauses)))
-                all_clauses.extend(clauses)
 
             quotes = _QUOTE_BLOCK_RE.findall(norm_text)
             speech_hits = len(_SPEECH_CUE_PATTERN.findall(norm_text))
@@ -573,10 +559,10 @@ def extract_windows(rows: list[tuple[int, str]]) -> list[dict[str, Any]]:
                 dialogue_titles += len(_DIALOGUE_TITLE_PATTERN.findall(q))
 
             tokens = _tokenize_pos(norm_text)
+            classical_count += _count_pos_idioms(tokens, matched_cue_words)
             window_entities.update(_extract_entities(tokens))
 
-            # Limit POS subject-omission pass deterministically across all clauses.
-            om, tot = _extract_clause_subject_omission(all_clauses)
+            om, tot = _extract_clause_subject_omission_from_tokens(tokens)
             omitted_clauses += om
             verb_clauses += tot
 
