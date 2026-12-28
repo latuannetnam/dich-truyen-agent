@@ -253,7 +253,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         default=False,
     )
-    orch.add_argument("--engine", choices=["agy", "hybrid"], default=None)
+    orch.add_argument("--engine", choices=["agy", "hybrid", "auto"], default=None)
     orch.add_argument("--llama-url", type=str, default=None)
     orch.add_argument("--llama-bin", type=str, default=None)
     orch.add_argument("--llama-model", type=str, default=None)
@@ -267,8 +267,13 @@ def build_parser() -> argparse.ArgumentParser:
         default=False,
     )
     orch.add_argument(
-        "--hybrid-quality-profile", choices=("legacy", "balanced"), default=None
+        "--hybrid-quality-profile",
+        choices=("legacy", "balanced", "easy"),
+        default=None,
     )
+    orch.add_argument("--hybrid-qa-mode", choices=("selective", "full"), default=None)
+    orch.add_argument("--qa-repair", choices=("report", "auto"), default=None)
+    orch.add_argument("--qa-repair-manifest", type=str, default=None)
     orch.add_argument("--hybrid-chunk-threshold", type=int, default=None)
     orch.add_argument("--hybrid-chunk-target", type=int, default=None)
     orch.add_argument("--hybrid-max-local-cjk", type=int, default=None)
@@ -798,6 +803,12 @@ def run_orchestrate(args: argparse.Namespace) -> Any:
     hybrid_overrides: dict[str, Any] = {}
     if getattr(args, "hybrid_quality_profile", None) is not None:
         hybrid_overrides["hybrid_quality_profile"] = args.hybrid_quality_profile
+    if getattr(args, "hybrid_qa_mode", None) is not None:
+        hybrid_overrides["qa_mode"] = args.hybrid_qa_mode
+    if getattr(args, "qa_repair", None) is not None:
+        hybrid_overrides["qa_repair"] = args.qa_repair
+    if getattr(args, "qa_repair_manifest", None) is not None:
+        hybrid_overrides["qa_repair_manifest"] = args.qa_repair_manifest
     if getattr(args, "llama_url", None) is not None:
         hybrid_overrides["llama_url"] = args.llama_url
     if getattr(args, "llama_bin", None) is not None:
@@ -1192,6 +1203,34 @@ def run_orchestrate(args: argparse.Namespace) -> Any:
                 explicit_auto_wait_5h=explicit_auto_wait,
                 env_file=PROJECT_ROOT / ".env",
             )
+            qa_manifest_arg = getattr(args, "qa_repair_manifest", None)
+            if qa_manifest_arg is not None and (start_at != "qa" or stop_after != "qa"):
+                raise ValueError(
+                    "--qa-repair-manifest is only allowed with --start-at qa --stop-after qa"
+                )
+            easy_overrides: dict[str, Any] = {}
+            if getattr(args, "engine", None) is not None:
+                easy_overrides["engine"] = args.engine
+            if getattr(args, "hybrid_quality_profile", None) is not None:
+                easy_overrides["hybrid_quality_profile"] = args.hybrid_quality_profile
+            if getattr(args, "hybrid_qa_mode", None) is not None:
+                easy_overrides["qa_mode"] = args.hybrid_qa_mode
+            if getattr(args, "qa_repair", None) is not None:
+                easy_overrides["qa_repair"] = args.qa_repair
+            if getattr(args, "hybrid_glossary_mode", None) is not None:
+                easy_overrides["hybrid_glossary_mode"] = args.hybrid_glossary_mode
+            easy_overrides["start_at"] = start_at
+            easy_overrides["stop_after"] = stop_after
+            if (
+                easy_overrides.get("engine") == "auto"
+                or easy_overrides.get("hybrid_quality_profile") == "easy"
+                or easy_overrides.get("qa_mode") is not None
+                or easy_overrides.get("qa_repair") is not None
+            ):
+                from dich_truyen_agent.orchestrator.models import resolve_easy_policy
+
+                resolve_easy_policy({}, easy_overrides, resume=False)
+
             hybrid_cfg = OrchestratorConfig.resolve_hybrid_settings(
                 explicit_engine=getattr(args, "engine", None),
                 explicit_llama_url=getattr(args, "llama_url", None),
@@ -1262,6 +1301,25 @@ def run_orchestrate(args: argparse.Namespace) -> Any:
                 quota_floor_weekly=effective_floor_weekly,
                 quota_auto_wait_5h=effective_auto_wait_5h,
                 **hybrid_cfg,
+                **(
+                    {
+                        "qa_mode": getattr(args, "hybrid_qa_mode", None),
+                        "qa_mode_explicit": getattr(args, "hybrid_qa_mode", None)
+                        is not None,
+                    }
+                    if getattr(args, "hybrid_qa_mode", None) is not None
+                    else {}
+                ),
+                **(
+                    {
+                        "qa_repair": getattr(args, "qa_repair", None),
+                        "qa_repair_explicit": getattr(args, "qa_repair", None)
+                        is not None,
+                    }
+                    if getattr(args, "qa_repair", None) is not None
+                    else {}
+                ),
+                qa_repair_manifest=getattr(args, "qa_repair_manifest", None),
             )
             if config.engine == "hybrid":
                 validate_loopback_url(config.llama_url)

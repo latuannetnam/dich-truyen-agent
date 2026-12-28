@@ -123,6 +123,11 @@ uv run python main.py orchestrate --workspace books/<book-slug> `
 - `--quota-floor-weekly`: Minimum remaining weekly quota fraction before pausing safely (`exit code 2`) (default `0.10`).
 - `--no-quota-wait`: Pause immediately (`exit code 2`) instead of sleeping until the 5-hour quota window resets.
 - `--auto-approve`: Automatically approve crawl/QA gates with zero findings (refuses warnings).
+- `--engine <agy|hybrid|auto>`: Translation engine (default `agy`; `auto` requires a verified difficulty calibration artifact and routes to `agy` or `hybrid easy-v1`).
+- `--hybrid-quality-profile <legacy|balanced|easy>`: Opt-in hybrid quality profile (`legacy` default).
+- `--hybrid-qa-mode <selective|full>`: Bilingual semantic QA scope for `auto`/`easy`.
+- `--qa-repair <report|auto>`: Post-save final QA repair mode (new QA-only runs default to `report`).
+- `--qa-repair-manifest <path>`: Operator-supplied recovery manifest (only allowed with `--start-at qa --stop-after qa` on a content-blocked group).
 - `--allow-harness-permission-bypass`: Explicit opt-in flag to bypass harness interactive prompts.
 
 ## Status and Exit Codes

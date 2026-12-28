@@ -316,10 +316,76 @@ def test_cli_orchestrate_help_exposes_hybrid_quality_profile_opt_in() -> None:
     proc = run_cli("orchestrate", "--help")
     assert proc.returncode == 0
     assert "--hybrid-quality-profile" in proc.stdout
-    assert "{legacy,balanced}" in proc.stdout
+    assert "{legacy,balanced,easy}" in proc.stdout
     assert "--engine" in proc.stdout
-    assert "{agy,hybrid}" in proc.stdout
+    assert "{agy,hybrid,auto}" in proc.stdout
 
     args = build_parser().parse_args(["orchestrate", "--workspace", "ws"])
     assert args.engine is None
     assert args.hybrid_quality_profile is None
+
+
+def test_auto_cli(monkeypatch):
+    import pytest
+    from dich_truyen_agent.cli import build_parser
+    from dich_truyen_agent.orchestrator.models import resolve_easy_policy
+
+    def argv_policy(extra: list[str]) -> dict:
+        parser = build_parser()
+        args = parser.parse_args(["orchestrate", "--workspace", "books/demo", *extra])
+        overrides = {}
+        if args.engine is not None:
+            overrides["engine"] = args.engine
+        if args.hybrid_quality_profile is not None:
+            overrides["hybrid_quality_profile"] = args.hybrid_quality_profile
+        if args.hybrid_qa_mode is not None:
+            overrides["qa_mode"] = args.hybrid_qa_mode
+        if args.qa_repair is not None:
+            overrides["qa_repair"] = args.qa_repair
+        if args.hybrid_glossary_mode is not None:
+            overrides["hybrid_glossary_mode"] = args.hybrid_glossary_mode
+        return resolve_easy_policy({}, overrides, resume=False)
+
+    monkeypatch.delenv("DICH_TRUYEN_HYBRID_QUALITY_PROFILE", raising=False)
+    p = argv_policy(["--engine", "auto", "--hybrid-qa-mode", "full"])
+    assert p["requested_engine"] == "auto" and p["qa_mode"] == "full"
+
+    # Defaults stay None when flags are omitted on parser
+    parser = build_parser()
+    bare = parser.parse_args(["orchestrate", "--workspace", "books/demo"])
+    assert bare.engine is None
+    assert bare.hybrid_qa_mode is None
+    assert bare.qa_repair is None
+    assert bare.qa_repair_manifest is None
+
+    # Invalid combinations rejected
+    with pytest.raises(ValueError, match="hybrid-qa-mode"):
+        argv_policy(["--engine", "agy", "--hybrid-qa-mode", "full"])
+    with pytest.raises(ValueError, match="qa-repair auto"):
+        argv_policy(
+            [
+                "--engine",
+                "hybrid",
+                "--hybrid-quality-profile",
+                "legacy",
+                "--qa-repair",
+                "auto",
+            ]
+        )
+    with pytest.raises(ValueError, match="hybrid-glossary-mode"):
+        argv_policy(["--engine", "auto", "--hybrid-glossary-mode", "local"])
+
+    # --qa-repair-manifest rejected outside QA-only span
+    proc = run_cli(
+        "orchestrate",
+        "--workspace",
+        "books/demo",
+        "--start-at",
+        "translate",
+        "--stop-after",
+        "qa",
+        "--qa-repair-manifest",
+        "staging/fix.json",
+        "--json",
+    )
+    assert proc.returncode == 3
