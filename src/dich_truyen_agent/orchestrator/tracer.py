@@ -540,6 +540,39 @@ class ActivityTracer:
                 hs["unknown_usage_count"] = int(hs.get("unknown_usage_count", 0)) + 1
             self._write_summary_locked()
 
+    def record_review_usage(
+        self,
+        *,
+        invocation_id: str,
+        role: str,
+        model: str,
+        status: str,
+        usage: dict[str, int] | None,
+        usage_unknown: bool,
+        elapsed_seconds: float,
+    ) -> None:
+        """Record isolated reviewer telemetry once, with no chapter prose."""
+        with self._lock:
+            hs = self.summary.hybrid_summary
+            reviews = hs.setdefault("review_invocations", [])
+            if any(r.get("invocation_id") == invocation_id for r in reviews):
+                return
+            reviews.append(
+                {
+                    "invocation_id": invocation_id,
+                    "role": role,
+                    "model": scrub_sensitive_text(model),
+                    "status": status,
+                    "usage": dict(usage) if isinstance(usage, dict) else None,
+                    "usage_unknown": bool(usage_unknown),
+                    "elapsed_seconds": round(max(0.0, float(elapsed_seconds)), 4),
+                    "timestamp": datetime.now(UTC).isoformat(),
+                }
+            )
+            if usage_unknown:
+                hs["unknown_usage_count"] = int(hs.get("unknown_usage_count", 0)) + 1
+            self._write_summary_locked()
+
     def update_scope(
         self,
         *,
