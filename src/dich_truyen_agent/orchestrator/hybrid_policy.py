@@ -434,3 +434,35 @@ def assess(
         {k: r.n_expected for k, r in rows.items() if r.n_expected},
         lines,
     )
+
+
+INTERNAL_SEVERITIES = ("info", "warning", "error", "critical")
+
+
+def to_public_qa_findings(findings: list[dict]) -> list[dict]:
+    """Map internal QA severities to public QAReport findings (omitting info)."""
+    out: list[dict] = []
+    for f in findings:
+        sev = str(f.get("severity") or "").lower()
+        if sev == "info":
+            continue
+        if sev == "critical":
+            public_sev = "error"
+        elif sev in ("warning", "error"):
+            public_sev = sev
+        else:
+            public_sev = "warning"
+        out.append(
+            {
+                "severity": public_sev,
+                "code": str(f.get("code") or "semantic_qa"),
+                "reason_code": str(
+                    f.get("reason_code") or f.get("code") or "semantic_qa"
+                ),
+                "internal_severity": sev,
+                "source_ids": list(f.get("source_ids") or []),
+                "target_ids": list(f.get("target_ids") or []),
+                "confirmed": bool(f.get("confirmed", False)),
+            }
+        )
+    return out
