@@ -172,7 +172,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_cal.add_argument("--books", type=Path, required=True)
 
     sub.add_parser("offline-check")
-    sub.add_parser("dev")
+    p_dev = sub.add_parser("dev")
+    p_dev.add_argument("--books", type=Path, default=None)
+    p_dev.add_argument("--env-file", type=Path, default=None)
+    p_dev.add_argument("--confirm-gpu", action="store_true", default=False)
     sub.add_parser("freeze")
     sub.add_parser("eval")
     sub.add_parser("continuous")
@@ -225,16 +228,39 @@ def main(argv: list[str] | None = None) -> int:
                     )
                 )
                 return 3
+            if not getattr(args, "confirm_gpu", False):
+                print(
+                    json.dumps(
+                        {
+                            "status": "paused",
+                            "error_code": "gpu_confirmation_required",
+                            "stage": "dev",
+                        }
+                    )
+                )
+                return 2
+            if getattr(args, "books", None) is None:
+                print(
+                    json.dumps({"status": "blocked", "error_code": "missing_books_dir"})
+                )
+                return 3
+            from tools.hybrid_benchmark.v2120.live_runner import run_dev_15
+
+            res = run_dev_15(root, args.books, env_file=args.env_file)
             print(
                 json.dumps(
                     {
-                        "status": "paused",
-                        "error_code": "gpu_confirmation_required",
-                        "stage": "dev",
-                    }
+                        "status": "ok" if res.get("passed") else "blocked",
+                        "winning_mode": res.get("winning_mode"),
+                        "passed": res.get("passed"),
+                        "ch_1453_label": res.get("ch_1453_label"),
+                        "ch_1450_brackets_ok": res.get("ch_1450_brackets_ok"),
+                        "server_stopped": res.get("server_stopped"),
+                    },
+                    ensure_ascii=False,
                 )
             )
-            return 2
+            return 0 if res.get("passed") else 3
 
         if stage == "freeze":
             if not (root / "calibration.json").is_file():
@@ -261,6 +287,16 @@ def main(argv: list[str] | None = None) -> int:
             cal_data = json.loads(
                 (root / "calibration.json").read_text(encoding="utf-8")
             )
+            if cal_data.get("separates_anchors") is not True:
+                print(
+                    json.dumps(
+                        {
+                            "status": "blocked",
+                            "error_code": "calibration_does_not_separate_anchors",
+                        }
+                    )
+                )
+                return 3
             f_digest = freeze(
                 root,
                 payload={

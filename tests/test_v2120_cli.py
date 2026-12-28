@@ -56,7 +56,9 @@ def test_cli_matrix_and_books_overlap_guard(tmp_path: Path):
     # dev without calibration -> blocked (3)
     assert main(["--root", str(root), "dev"]) == 3
     # dev with calibration -> paused awaiting GPU confirmation (2)
-    (root / "calibration.json").write_text("{}", encoding="utf-8")
+    (root / "calibration.json").write_text(
+        json.dumps({"separates_anchors": True, "digest": "cal-d"}), encoding="utf-8"
+    )
     assert main(["--root", str(root), "dev"]) == 2
     # freeze without dev_metrics -> blocked (3)
     assert main(["--root", str(root), "freeze"]) == 3
