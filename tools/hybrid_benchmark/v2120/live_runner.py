@@ -160,12 +160,18 @@ def _default_agy_call(
     settings = json.dumps(
         {
             "useG1Credits": False,
-            "agentMode": "ask",
+            "agentMode": "accept-edits",
             "toolPermission": "request-review",
             "allowNonWorkspaceAccess": False,
             "permissions": {
                 "allow": [],
-                "deny": ["command(*)", "mcp(*)", "read_url(*)", "execute_url(*)"],
+                "deny": [
+                    "command(*)",
+                    "mcp(*)",
+                    "read_url(*)",
+                    "execute_url(*)",
+                    "write_file(*)",
+                ],
             },
         },
         separators=(",", ":"),
