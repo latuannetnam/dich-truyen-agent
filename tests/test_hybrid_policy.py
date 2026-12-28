@@ -217,3 +217,47 @@ def test_narrative_opening_does_not_hide_loss_or_terms(scope):
 def test_explicit_or_delimited_heading_is_excluded(heading):
     q = check(heading + "\n" + "甲" * 200, HEADER + "a" * 360, scope="chapter")
     assert q.status == "PASS" and q.observations["char_ratio"] == 1.8
+
+
+def test_trailing_dividers_before_parenthesized_paratext_are_optional():
+    raw = "甲。\n\n————\n\n————\n\n（站点推荐信息）"
+    assert check(raw, "Một.", scope="continuation").status == "PASS"
+    assert check(raw, HEADER + "Một.", scope="chapter").status == "PASS"
+    assert (
+        check(raw, "Một.\n\n————\n\n————\n\n(Ghi chú)", scope="continuation").status
+        == "PASS"
+    )
+    extra = check(
+        raw, "Một.\n\n————\n\n————\n\n————\n\n(Ghi chú)", scope="continuation"
+    )
+    assert extra.status == "FAIL" and "extra_scene_dividers" in extra.codes
+
+    mixed = "甲。\n————\n乙。\n————\n（推荐）"
+    dropped_all = check(mixed, "Một.\nHai.", scope="continuation")
+    assert dropped_all.status == "FAIL"
+    assert "missing_scene_dividers" in dropped_all.codes
+    assert (
+        next(
+            f for f in dropped_all.findings if f.code == "missing_scene_dividers"
+        ).evidence["expected"]
+        == 1
+    )
+    assert check(mixed, "Một.\n————\nHai.", scope="continuation").status == "PASS"
+
+
+def test_trailing_paratext_guard_does_not_bypass_prose_or_brackets():
+    for raw, vi in [
+        ("甲\n————\n————\n乙", "Một.\nHai."),
+        ("甲\n————\n（注）正文（注）", "Một.\nHai."),
+        ("甲\n————\n【系统提示】", "Một."),
+        ("甲\n————\n（“走吧！”）", "Một."),
+    ]:
+        q = check(raw, vi, scope="continuation")
+        assert q.status == "FAIL" and "missing_scene_dividers" in q.codes
+
+
+def test_chapter_orphan_trailing_divider_matches_canonicalizer():
+    raw = "甲。\n\n————\n"
+    assert check(raw, HEADER + "Một.\n\n————\n", scope="chapter").status == "PASS"
+    dropped = check("甲\n乙\n————", "Một.\nHai.", scope="continuation")
+    assert dropped.status == "FAIL" and "missing_scene_dividers" in dropped.codes

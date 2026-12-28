@@ -237,6 +237,54 @@ _SOURCE_HEADER = re.compile(
 )
 
 
+def _is_parenthesized_paratext(line: str) -> bool:
+    stripped = line.strip()
+    if not stripped or len(stripped) > 120:
+        return False
+    for open_ch, close_ch in (("（", "）"), ("(", ")")):
+        if stripped.startswith(open_ch) and stripped.endswith(close_ch):
+            depth = 0
+            for idx, ch in enumerate(stripped):
+                if ch == open_ch:
+                    depth += 1
+                elif ch == close_ch:
+                    depth -= 1
+                    if depth == 0 and idx != len(stripped) - 1:
+                        return False
+            if depth == 0 and not any(q in stripped for q in '“”「」『』"'):
+                return True
+    return False
+
+
+def _count_required_scene_dividers(raw: str, *, chapter_end: bool) -> int:
+    lines = raw.splitlines()
+    end = len(lines)
+    while end > 0 and not lines[end - 1].strip():
+        end -= 1
+    if end == 0:
+        return 0
+    idx = end - 1
+    has_paratext = _is_parenthesized_paratext(lines[idx])
+    if has_paratext:
+        idx -= 1
+        while idx >= 0 and not lines[idx].strip():
+            idx -= 1
+    if has_paratext or chapter_end:
+        probe = idx
+        stripped_dividers = 0
+        while probe >= 0:
+            if is_scene_divider_line(lines[probe]):
+                stripped_dividers += 1
+                probe -= 1
+            elif not lines[probe].strip():
+                probe -= 1
+            else:
+                break
+        if stripped_dividers > 0 and probe >= 0:
+            end = probe + 1
+    return sum(1 for line in lines[:end] if is_scene_divider_line(line))
+
+
 def assess(
     raw: str,
     vi: str,
@@ -321,16 +369,27 @@ def assess(
                     )
                 )
 
-    expected = _count_scene_dividers(raw)
+    max_dividers = _count_scene_dividers(raw)
+    required_dividers = _count_required_scene_dividers(
+        raw, chapter_end=(scope == "chapter")
+    )
     actual = _count_scene_dividers(body)
-    if actual != expected:
-        code = "missing_scene_dividers" if actual < expected else "extra_scene_dividers"
+    if actual < required_dividers:
         findings.append(
             Finding(
-                code,
+                "missing_scene_dividers",
                 "FAIL",
                 "escalate",
-                evidence={"expected": expected, "actual": actual},
+                evidence={"expected": required_dividers, "actual": actual},
+            )
+        )
+    elif actual > max_dividers:
+        findings.append(
+            Finding(
+                "extra_scene_dividers",
+                "FAIL",
+                "escalate",
+                evidence={"expected": max_dividers, "actual": actual},
             )
         )
 
