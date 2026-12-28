@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 from pathlib import Path
 import re
 import shutil
@@ -25,6 +26,28 @@ from dich_truyen_agent.paths import find_project_root  # noqa: E402
 from dich_truyen_agent.storage import atomic_write_yaml, sha256_file  # noqa: E402
 
 _PROPOSAL_SOURCE_RE = re.compile(r"^chapter_(\d+)_proposal$")
+_BOOKS_ROOT = Path(__file__).resolve().parents[1] / "books"
+
+
+def _reject_redirected_path(path: Path) -> Path:
+    raw = Path(path).absolute()
+    if raw.is_symlink() or (hasattr(raw, "is_junction") and raw.is_junction()):
+        raise ValueError(f"Refusing symlink/junction target path: {raw}")
+    for candidate in (raw, *raw.parents):
+        if candidate.exists() or candidate.is_symlink():
+            if candidate.is_symlink() or (
+                hasattr(candidate, "is_junction") and candidate.is_junction()
+            ):
+                raise ValueError(f"Refusing redirected ancestor: {candidate}")
+    resolved = raw.resolve()
+    if os.path.normcase(str(resolved)) != os.path.normcase(str(raw)):
+        raise ValueError(f"Refusing redirected path: {raw}")
+    return resolved
+
+
+def _paths_overlap(a: Path, b: Path) -> bool:
+    a_res, b_res = a.resolve(), b.resolve()
+    return a_res == b_res or a_res.is_relative_to(b_res) or b_res.is_relative_to(a_res)
 
 
 def _pending_translation_record() -> dict[str, object]:
@@ -96,7 +119,12 @@ def clone_book_for_benchmark(
         )
 
     source_dir = Path(source_dir).resolve()
-    target_dir = Path(target_dir).absolute()
+    target_dir = _reject_redirected_path(Path(target_dir))
+    books_root = _BOOKS_ROOT.resolve()
+    if _paths_overlap(target_dir, source_dir):
+        raise ValueError("target_dir must not overlap source_dir")
+    if _paths_overlap(target_dir, books_root):
+        raise ValueError("target_dir must not overlap protected books directory")
     is_sliced = start_chapter > 1 or end_chapter is not None
 
     if require_new:

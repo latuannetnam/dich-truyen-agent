@@ -263,3 +263,58 @@ def test_clone_book_range_slice_with_snapshot(tmp_path: Path):
 
     gate = check_orchestrator_gate(target_dir, CheckpointType.CRAWL_APPROVED)
     assert gate.status == OperationStatus.OK
+
+
+def test_clone_book_rejects_overlap_and_redirected_target(tmp_path: Path, monkeypatch):
+    import os
+    import subprocess
+    import pytest
+    import tools.clone_book_benchmark as mod
+
+    source_dir = make_slice_source(tmp_path)
+    sentinel = source_dir / "book.yaml"
+    original_bytes = sentinel.read_bytes()
+
+    # 1-3: target overlaps source_dir (same, child, parent)
+    for bad in (source_dir, source_dir / "nested", source_dir.parent):
+        with pytest.raises(ValueError):
+            clone_book_for_benchmark(source_dir, bad, "bad-overlap")
+        assert sentinel.read_bytes() == original_bytes
+
+    # 4: target overlaps protected books/ directory
+    fake_books = tmp_path / "books"
+    existing_book = fake_books / "existing"
+    existing_book.mkdir(parents=True)
+    book_sentinel = existing_book / "sentinel.txt"
+    book_sentinel.write_text("keep", encoding="utf-8")
+    monkeypatch.setattr(mod, "_BOOKS_ROOT", fake_books)
+    for bad in (fake_books, existing_book, fake_books / "new"):
+        with pytest.raises(ValueError):
+            clone_book_for_benchmark(source_dir, bad, "bad-books")
+        assert book_sentinel.read_text(encoding="utf-8") == "keep"
+
+    # 5: redirected junction/symlink ancestor
+    protected = tmp_path / "protected"
+    protected.mkdir()
+    prot_sentinel = protected / "keep.txt"
+    prot_sentinel.write_text("safe", encoding="utf-8")
+    link_dir = tmp_path / "link_dir"
+    try:
+        if os.name == "nt":
+            subprocess.run(
+                ["cmd", "/c", "mklink", "/J", str(link_dir), str(protected)],
+                check=True,
+                capture_output=True,
+            )
+        else:
+            link_dir.symlink_to(protected, target_is_directory=True)
+        with pytest.raises(ValueError):
+            clone_book_for_benchmark(source_dir, link_dir / "sub", "bad-link")
+        assert prot_sentinel.read_text(encoding="utf-8") == "safe"
+        assert not (protected / "sub").exists()
+    finally:
+        if link_dir.exists() or link_dir.is_symlink():
+            if os.name == "nt":
+                link_dir.rmdir()
+            else:
+                link_dir.unlink()
