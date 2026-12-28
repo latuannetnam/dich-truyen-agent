@@ -130,3 +130,9 @@ def accept_edit(
         and before.divider_lines == after.divider_lines
         and Counter(before.correct_names) <= Counter(after.correct_names)
     )
+
+
+def stable_defect_id(code: str, source_ids: list[str] | tuple[str, ...]) -> str:
+    """Build a stable defect identity independent of target line offset shifts."""
+    ordered = ",".join(sorted({str(s).strip() for s in source_ids if str(s).strip()}))
+    return f"{str(code).strip()}:{ordered or 'global'}"
