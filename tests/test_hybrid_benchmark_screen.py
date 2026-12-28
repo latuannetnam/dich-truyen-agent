@@ -279,3 +279,34 @@ def test_unsent_extras_cannot_qualify():
 
     stats = dict(windows=1, candidates_sent=1, extra_sent=1)
     assert screen._mining_probe("extras", stats, [], 150)["status"] == "incomplete"
+
+
+def test_paired_complete_allows_deterministic_pre_generation_splits():
+    from tools.hybrid_benchmark import screen
+
+    reference = [(None, None, None), (None, None, "leaf1"), (None, None, "leaf2")]
+    regions = [
+        dict(action="split", attempts=[]),
+        dict(
+            pair_digest="leaf1",
+            prompt_digest="render",
+            before="artifact1",
+            attempts=["returned"],
+        ),
+        dict(
+            pair_digest="leaf2",
+            prompt_digest="render",
+            before="artifact2",
+            attempts=["returned"],
+        ),
+    ]
+    assert screen._paired_complete(reference, regions)
+    assert not screen._paired_complete(
+        [(None, None, None)], [dict(action="split", attempts=[])]
+    )
+    assert not screen._paired_complete(
+        [(None, None, "rendered"), *reference[1:]], regions
+    )
+    assert not screen._paired_complete(
+        reference, [dict(action="split", attempts=["failed"]), *regions[1:]]
+    )

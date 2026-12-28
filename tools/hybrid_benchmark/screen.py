@@ -289,19 +289,35 @@ class ScreenCollector(run.StageCollector):
 
 
 def _paired_complete(reference, regions):
-    """A region entered without a paired local return cannot support a comparison."""
-    return (
-        bool(regions)
-        and len(reference) == len(regions)
-        and all(
+    """A region entered without a paired local return cannot support a comparison.
+
+    Deterministic pre-generation split parents (action='split', no attempts,
+    expected pair_digest None) are skipped, provided at least one leaf region
+    returned paired local evidence.
+    """
+    if not regions or len(reference) != len(regions):
+        return False
+    paired_leaves = 0
+    for expected, row in zip(reference, regions, strict=True):
+        if (
+            row.get("action") == "split"
+            and expected[2] is None
+            and row.get("attempts") == []
+            and not row.get("before")
+            and not row.get("prompt_digest")
+            and not row.get("pair_digest")
+        ):
+            continue
+        if not (
             row.get("prompt_digest")
             and row.get("pair_digest")
             and row["pair_digest"] == expected[2]
             and row.get("before")
             and row.get("attempts", [])[-1:] == ["returned"]
-            for expected, row in zip(reference, regions, strict=True)
-        )
-    )
+        ):
+            return False
+        paired_leaves += 1
+    return paired_leaves > 0
 
 
 def _mining_probe(arm, stats, calls, batch_size):
