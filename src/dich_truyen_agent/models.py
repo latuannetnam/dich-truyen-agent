@@ -563,6 +563,7 @@ class QAFindingType(str, Enum):
     LENGTH = "length"
     GLOSSARY = "glossary"
     STYLE = "style"
+    SEMANTIC = "semantic"
 
 
 class QAFinding(PersistedModel):

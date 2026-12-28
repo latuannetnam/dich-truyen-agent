@@ -654,3 +654,72 @@ def run_qa_check(workspace_root: Path) -> QAReport:
         summary=summary,
         findings=findings,
     )
+
+
+def merge_ledger_findings(
+    report: QAReport,
+    ledger_findings: list[dict],
+    current_hashes: dict[int, str],
+) -> QAReport:
+    """Merge hash-matched v2.12 ledger findings into QAReport, preserving internal metadata."""
+    merged = list(report.findings)
+    seen: set[tuple[int, str, str]] = set()
+    for item in ledger_findings:
+        internal_sev = str(item.get("severity") or "warning").lower()
+        if internal_sev == "info":
+            continue
+        cid = int(item["chapter_id"])
+        reason_code = str(item.get("reason_code") or "semantic_qa")
+        expected_hash = current_hashes.get(cid)
+        item_hash = str(item.get("content_hash") or "")
+        if expected_hash and item_hash and item_hash != expected_hash:
+            merged.append(
+                QAFinding(
+                    chapter_id=cid,
+                    finding_type=QAFindingType.SEMANTIC,
+                    severity="error",
+                    message=f"Stale QA ledger finding hash mismatch for chapter {cid} ({reason_code}).",
+                    details={
+                        "reason_code": "stale_hash",
+                        "original_reason_code": reason_code,
+                        "internal_severity": "error",
+                        "expected_hash": expected_hash,
+                        "finding_hash": item_hash,
+                    },
+                )
+            )
+            continue
+        dedup = (cid, reason_code, item_hash)
+        if dedup in seen:
+            continue
+        seen.add(dedup)
+        public_sev = "error" if internal_sev in ("error", "critical") else "warning"
+        merged.append(
+            QAFinding(
+                chapter_id=cid,
+                finding_type=QAFindingType.SEMANTIC,
+                severity=public_sev,
+                message=f"Verified QA finding ({reason_code}) on chapter {cid}.",
+                details={
+                    **(item.get("payload") or {}),
+                    "reason_code": reason_code,
+                    "internal_severity": internal_sev,
+                    "content_hash": item_hash,
+                },
+            )
+        )
+    error_count = sum(1 for f in merged if f.severity == "error")
+    warning_count = sum(1 for f in merged if f.severity == "warning")
+    summary = {
+        **report.summary,
+        "findings_count": len(merged),
+        "error_count": error_count,
+        "warning_count": warning_count,
+        "passed": error_count == 0,
+    }
+    return QAReport(
+        schema_version=report.schema_version,
+        generated_at=report.generated_at,
+        summary=summary,
+        findings=merged,
+    )
