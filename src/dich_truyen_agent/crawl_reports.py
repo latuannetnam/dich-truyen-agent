@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import re
 
 from dich_truyen_agent.crawler import validate_discovered_catalog
 from dich_truyen_agent.models import (
@@ -16,6 +17,10 @@ from dich_truyen_agent.models import (
 from dich_truyen_agent.paths import validate_workspace_relative_path, workspace_paths
 from dich_truyen_agent.scope import load_source_scope, validate_scope_catalog
 from dich_truyen_agent.storage import load_yaml_model
+
+_HTML_TAG_RESIDUE_RE = re.compile(
+    r"<\s*(?:!DOCTYPE|!--|/?[A-Za-z][A-Za-z0-9:-]*(?:\s[^<>]{0,200})?/?)\s*>"
+)
 
 
 def _is_catalog_ordinal_note(message: str) -> bool:
@@ -200,7 +205,7 @@ def build_crawl_report(
 
             # Check for suspicious residue (HTML tags, script leftovers, cloudflare garbage)
             residue = []
-            if "<" in text and ">" in text:
+            if _HTML_TAG_RESIDUE_RE.search(text):
                 residue.append("html_tags")
             if "javascript" in text.lower() or "console.log" in text.lower():
                 residue.append("script_residue")

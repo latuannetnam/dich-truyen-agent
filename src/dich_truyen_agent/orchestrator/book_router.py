@@ -237,7 +237,13 @@ def record_route_decision(
         updates["seed_completed"] = sorted({int(c) for c in seed_completed})
     if difficulty_summary is not None:
         updates["difficulty_summary"] = difficulty_summary
-    return store.update_scope_state(scope, updates)
+    out = store.update_scope_state(scope, updates)
+    store.append_audit(
+        scope,
+        "route_decision",
+        {"route": route, "reason": reason},
+    )
+    return out
 
 
 def resolve_translation_route(
@@ -341,6 +347,11 @@ def resolve_translation_route(
                     "hybrid_quality_profile": selected_profile,
                 },
             )
+            store.append_audit(
+                scope,
+                "route_override",
+                {"override": override, "epoch": epoch},
+            )
             return {
                 "status": "ok",
                 "effective_engine": "hybrid",
@@ -358,6 +369,11 @@ def resolve_translation_route(
                     "effective_engine": "agy",
                     "active_override": "agy",
                 },
+            )
+            store.append_audit(
+                scope,
+                "route_override",
+                {"override": override, "epoch": epoch},
             )
             return {
                 "status": "ok",

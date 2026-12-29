@@ -91,3 +91,19 @@ def test_rejects_mismatched_digest_and_raw_content(store: RoutingStore, evidence
     store.commit_chapter("k1", evidence)
     with pytest.raises(ValueError, match="evidence mismatch"):
         store.commit_chapter("k1", {**evidence, "translation_hash": "0" * 64})
+
+
+def test_append_audit_populates_routing_jsonl(tmp_path: Path, evidence: dict):
+    import json
+
+    ws = tmp_path / "ws-audit"
+    run_dir = ws / "reports" / "runs" / "run-1"
+    s = RoutingStore(run_dir)
+    scope = evidence["scope_digest"]
+    s.append_audit(scope, "route_decision", {"route": "hybrid", "reason": "auto_easy"})
+    out = s.write_projections(ws, scope)
+    lines = out["routing_jsonl"].read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 1
+    row = json.loads(lines[0])
+    assert row["event"] == "route_decision"
+    assert row["payload"] == {"route": "hybrid", "reason": "auto_easy"}

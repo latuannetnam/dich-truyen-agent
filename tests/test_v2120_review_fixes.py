@@ -540,3 +540,213 @@ def test_i13_freeze_requires_calibration_and_snapshot_auth(tmp_path: Path):
             },
             {},
         )
+
+
+def test_local_window_glossary_mining_subbatches_and_splits_on_overflow(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from dich_truyen_agent.orchestrator.attempts import AttemptJournal
+    from dich_truyen_agent.orchestrator.hybrid import HybridTranslationPipeline
+    from dich_truyen_agent.orchestrator.hybrid_glossary import GlossaryCandidate
+    from dich_truyen_agent.orchestrator.models import OrchestratorConfig, RunSummary
+    from dich_truyen_agent.orchestrator.runners.llama_server import (
+        LlamaContextOverflowError,
+        LocalCompletionResult,
+    )
+    from dich_truyen_agent.orchestrator.tracer import ActivityTracer
+
+    wf = build_crawl_approved_workspace(tmp_path / "gl-sub", chapter_count=10)
+    cat = load_yaml_model(wf.catalog, ChapterCatalog)
+    st = load_yaml_model(wf.state, BookState)
+    run_dir = wf.root / "reports" / "runs" / "r1"
+    run_dir.mkdir(parents=True, exist_ok=True)
+    cfg = OrchestratorConfig(
+        workspace_root=wf.root,
+        engine="hybrid",
+        hybrid_quality_profile="easy",
+        hybrid_glossary_batch_candidates=100,
+        seed_chapters=0,
+        start_at="translate",
+        stop_after="translate",
+    )
+
+    fake_cands = [
+        GlossaryCandidate(
+            term=f"宗门{i}", frequency=2, matched_suffix=True, snippets=[f"ctx {i}"]
+        )
+        for i in range(95)
+    ]
+    monkeypatch.setattr(
+        "dich_truyen_agent.orchestrator.hybrid.extract_window_glossary_candidates",
+        lambda *_a, **_kw: fake_cands,
+    )
+
+    call_sizes: list[int] = []
+
+    class _FakeLlamaRunner:
+        def extract_glossary_local(self, *, chapter_id, candidates, max_tokens, **_kw):
+            call_sizes.append(len(candidates))
+            assert len(candidates) <= 40
+            if len(candidates) == 40 and len(call_sizes) == 1:
+                raise LlamaContextOverflowError("simulated overflow")
+            return (
+                {},
+                [c["term"] for c in candidates[:1]],
+                LocalCompletionResult(content="{}", wall_seconds=0.01),
+            )
+
+    class _FakeMgr:
+        def start(self):
+            return None
+
+        def is_healthy(self):
+            return True
+
+        def stop(self):
+            pass
+
+    pipe = HybridTranslationPipeline(
+        config=cfg,
+        workspace_root=wf.root,
+        run_dir=run_dir,
+        tracer=ActivityTracer(
+            run_dir,
+            RunSummary(
+                run_id="r1",
+                start_at="translate",
+                stop_after="translate",
+                selected_span=("translate", "translate"),
+                current_phase="translate",
+                requested_formats=["epub"],
+            ),
+        ),
+        journal=AttemptJournal(run_dir / "attempts.json"),
+        llama_manager=_FakeMgr(),
+        llama_runner=_FakeLlamaRunner(),
+    )
+    pipe._maybe_mine_local_window(cat, st, 1)
+    # 95 -> [40 -> overflow split (20, 20), 40, 15]
+    assert call_sizes == [40, 20, 20, 40, 15]
+    assert pipe.hs["glossary_windows_mined"]["windows"] == 1
+    assert pipe.hs["glossary_windows_mined"]["candidates_sent"] == 95
+    assert (run_dir / "glossary-windows.json").is_file()
+
+
+def test_hybrid_easy_monitor_fires_at_milestone_20_and_records_routing_jsonl(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from types import SimpleNamespace
+
+    from dich_truyen_agent.orchestrator.attempts import AttemptJournal
+    from dich_truyen_agent.orchestrator.hybrid import HybridTranslationPipeline
+    from dich_truyen_agent.orchestrator.models import OrchestratorConfig, RunSummary
+    from dich_truyen_agent.orchestrator.runners.llama_server import (
+        LocalCompletionResult,
+    )
+    from dich_truyen_agent.orchestrator.tracer import ActivityTracer
+
+    wf = build_crawl_approved_workspace(tmp_path / "mon-20", chapter_count=20)
+    run_dir = wf.root / "reports" / "runs" / "r20"
+    run_dir.mkdir(parents=True, exist_ok=True)
+    cat = load_yaml_model(wf.catalog, ChapterCatalog)
+    st = load_yaml_model(wf.state, BookState)
+    by_id = {c.chapter_id: c for c in st.chapters}
+    raw_body = "林青走进山门。他微微点头，笑着说：“今天天气不错。”\n" * 12
+    for ch in cat.chapters:
+        rf = wf.root / "raw" / ch.raw_filename
+        rf.write_text(f"第{ch.chapter_id}章 山门\n{raw_body}", encoding="utf-8")
+        by_id[ch.chapter_id].raw.sha256 = sha256_file(rf)
+    atomic_write_yaml(wf.state, st)
+    from dich_truyen_agent.checkpoints import approve_full_crawl
+
+    approve_full_crawl(wf.root)
+
+    cfg = OrchestratorConfig(
+        workspace_root=wf.root,
+        engine="hybrid",
+        hybrid_quality_profile="easy",
+        hybrid_glossary_mode="off",
+        seed_chapters=0,
+        start_at="translate",
+        stop_after="translate",
+    )
+
+    class _FakeLlama:
+        ctx_size = 16384
+
+        def observed_slot_context(self):
+            return 16384
+
+        def _ensure_cjk_logit_bias(self):
+            return {}
+
+        def _chat_complete(self, messages, **_kw):
+            # Pull chapter number from prompt so header matches
+            import re
+
+            m = re.search(r"Chương\s+(\d+)", messages[-1]["content"]) or re.search(
+                r"第(\d+)章", messages[-1]["content"]
+            )
+            cid = m.group(1) if m else "1"
+            vi_body = (
+                "Lâm Thanh bước vào sơn môn. Hắn khẽ gật đầu, cười nói: “Hôm nay thời tiết rất đẹp.”\n"
+                * 12
+            )
+            return LocalCompletionResult(
+                content=f"# Chương {cid}: Sơn Môn\n\n{vi_body}",
+                wall_seconds=0.01,
+                prompt_tokens=100,
+                completion_tokens=100,
+            )
+
+    class _FakeMgr:
+        def start(self):
+            return None
+
+        def is_healthy(self):
+            return True
+
+        def stop(self):
+            pass
+
+    monitor_calls: list[int] = []
+
+    def _fake_monitor_runner(
+        role: str, payload: dict, *, model: str, use_g1_credits: bool
+    ):
+        assert role == "monitor"
+        assert use_g1_credits is False
+        monitor_calls.append(int(payload["chapter_id"]))
+        return SimpleNamespace(
+            text='{"role":"monitor","score":8.7,"errors":0,"brackets_ok":true}',
+            usage={"input_tokens": 50, "cache_read_tokens": 0, "output_tokens": 10},
+            elapsed_seconds=0.05,
+        )
+
+    pipe = HybridTranslationPipeline(
+        config=cfg,
+        workspace_root=wf.root,
+        run_dir=run_dir,
+        tracer=ActivityTracer(
+            run_dir,
+            RunSummary(
+                run_id="r20",
+                start_at="translate",
+                stop_after="translate",
+                selected_span=("translate", "translate"),
+                current_phase="translate",
+                requested_formats=["epub"],
+            ),
+        ),
+        journal=AttemptJournal(run_dir / "attempts.json"),
+        llama_manager=_FakeMgr(),
+        llama_runner=_FakeLlama(),
+        easy_monitor_runner=_fake_monitor_runner,
+    )
+    out = pipe.run_translation_loop()
+    assert out["status"] == "completed"
+    assert monitor_calls == [20]
+    diff = yaml.safe_load((wf.root / "reports" / "difficulty.yaml").read_text("utf-8"))
+    assert diff["last_committed_chapter"] == 20
+    rj = (run_dir / "routing.jsonl").read_text(encoding="utf-8")
+    assert "easy_monitor_milestone" in rj

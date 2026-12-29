@@ -2552,10 +2552,21 @@ def build_orchestrator_graph(
                 from dich_truyen_agent.orchestrator.easy_prompt import (
                     is_runtime_author_note,
                 )
+                from dich_truyen_agent.qa import _find_archaic_modern_pronoun_hits
 
                 esc_model = (
                     getattr(config, "escalation_model", None) or "gemini-4-neon-medium"
                 )
+                is_archaic_style = False
+                if paths.style.is_file():
+                    try:
+                        st_y = yaml.safe_load(paths.style.read_text(encoding="utf-8"))
+                        if isinstance(st_y, dict):
+                            is_archaic_style = (
+                                str(st_y.get("tone") or "").strip().lower() == "archaic"
+                            )
+                    except Exception:
+                        is_archaic_style = False
                 cat_for_qa = (
                     load_yaml_model(paths.chapters, ChapterCatalog)
                     if paths.chapters.is_file()
@@ -2576,6 +2587,19 @@ def build_orchestrator_graph(
                     rf = paths.raw / ch.raw_filename
                     tf = paths.translations / ch.translation_filename
                     if not rf.is_file() or not tf.is_file():
+                        continue
+                    has_archaic_pronoun_hit = False
+                    if is_archaic_style:
+                        try:
+                            has_archaic_pronoun_hit = bool(
+                                _find_archaic_modern_pronoun_hits(
+                                    tf.read_text(encoding="utf-8")
+                                )
+                            )
+                        except OSError:
+                            has_archaic_pronoun_hit = False
+                    if has_archaic_pronoun_hit:
+                        easy_cids.append(ch.chapter_id)
                         continue
                     if prov_map:
                         entry = prov_map.get(str(ch.chapter_id))

@@ -654,3 +654,53 @@ def test_graph_qa_node_preserves_batched_qa_repair_report_and_skips_note(
     assert rep["status"] == "ok"
     assert len(rep["revisions"]) == 1
     assert rep["blocked_groups"] == []
+
+
+def test_run_batched_bilingual_qa_injects_archaic_pronoun_sweep(tmp_path: Path):
+    wf = build_crawl_approved_workspace(tmp_path / "pronoun-sweep", chapter_count=1)
+    (wf.root / "style.yaml").write_text(
+        "name: tien_hiep\ntone: archaic\n", encoding="utf-8"
+    )
+    cat = load_yaml_model(wf.catalog, ChapterCatalog)
+    ch = cat.chapters[0]
+    (wf.root / "raw" / ch.raw_filename).write_text(
+        "第一章 测试\n他点点头。\n", encoding="utf-8"
+    )
+    tf = wf.root / "translations" / ch.translation_filename
+    tf.write_text("# Chương 1: Kiểm tra\n\nÔng ta gật đầu.\n", encoding="utf-8")
+
+    store = RoutingStore(wf.root / "reports" / "runs" / "run-1")
+    seen: list[str] = []
+
+    def fake_call(prompt: str, *, model: str, phase: str):
+        seen.append(prompt)
+        return {
+            "status": "ok",
+            "result": {
+                "chapters": {
+                    "1": {
+                        "defects": [],
+                        "patches": [{"line": 3, "text": "Lão gật đầu."}],
+                    }
+                }
+            },
+            "usage": {"input_tokens": 50, "cache_read_tokens": 0, "output_tokens": 20},
+            "duration_seconds": 0.1,
+        }
+
+    from dich_truyen_agent.orchestrator.final_qa import run_batched_bilingual_qa
+
+    out = run_batched_bilingual_qa(
+        wf.root,
+        store=store,
+        scope_digest="p" * 64,
+        epoch=0,
+        chapter_ids=[1],
+        agy_batch_call=fake_call,
+        model="gemini-4-neon-medium",
+    )
+    assert out["status"] == "ok"
+    assert len(seen) == 1
+    assert "<archaic_pronoun_fixes_required>" in seen[0]
+    assert "L3 ('Ông ta')" in seen[0]
+    assert "Lão gật đầu." in tf.read_text(encoding="utf-8")

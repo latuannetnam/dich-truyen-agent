@@ -362,6 +362,10 @@ class _Rejected(Exception):
         super().__init__(_format_rejection_reason(decision))
 
 
+LOCAL_GLOSSARY_SUBBATCH_MAX = 40
+LOCAL_GLOSSARY_MAX_TOKENS = 3072
+
+
 class HybridTranslationPipeline:
     """Orchestrates hybrid translation combining loopback llama-server and agy."""
 
@@ -378,8 +382,10 @@ class HybridTranslationPipeline:
         llama_manager: Any = None,
         llama_runner: Any = None,
         observer: Callable[..., None] | None = None,
+        easy_monitor_runner: Any = None,
     ) -> None:
         self.observer = observer
+        self.easy_monitor_runner = easy_monitor_runner
         self._benchmark_prompt: Callable | None = None
         self._prompt_meta: dict = {}
         self.config = config
@@ -1306,34 +1312,75 @@ class HybridTranslationPipeline:
                 "terms_accepted": 0,
                 "candidates_rejected": 0,
             }
+            ran_any_subbatch = not batch
             if batch:
-                terms, new_rej, res = self.llama_runner.extract_glossary_local(
-                    chapter_id=current_cid,
-                    candidates=[c.to_dict() for c in batch],
-                    existing_glossary_text="",
-                    balanced=True,
+                existing_excerpt = "\n".join(
+                    f"{k} => {v.translation}"
+                    for k, v in list(glossary.terms.items())[-60:]
                 )
-                self._record_local_invocation(
-                    chapter_id=current_cid, subphase="local_glossary", res=res
-                )
+                all_terms: dict[str, Any] = {}
+                all_rej: list[str] = []
+
+                def _mine_subbatch(sub: list[Any], *, allow_split: bool = True) -> None:
+                    nonlocal ran_any_subbatch
+                    try:
+                        sub_terms, sub_rej, res = (
+                            self.llama_runner.extract_glossary_local(
+                                chapter_id=current_cid,
+                                candidates=[c.to_dict() for c in sub],
+                                existing_glossary_text=existing_excerpt,
+                                max_tokens=LOCAL_GLOSSARY_MAX_TOKENS,
+                                balanced=True,
+                            )
+                        )
+                        ran_any_subbatch = True
+                        self._record_local_invocation(
+                            chapter_id=current_cid, subphase="local_glossary", res=res
+                        )
+                        if is_cut(res) and allow_split and len(sub) > 10:
+                            mid = len(sub) // 2
+                            _mine_subbatch(sub[:mid], allow_split=False)
+                            _mine_subbatch(sub[mid:], allow_split=False)
+                            return
+                        all_terms.update(sub_terms)
+                        all_rej.extend(sub_rej)
+                    except LlamaContextOverflowError:
+                        if allow_split and len(sub) > 10:
+                            mid = len(sub) // 2
+                            _mine_subbatch(sub[:mid], allow_split=False)
+                            _mine_subbatch(sub[mid:], allow_split=False)
+                            return
+                        self.hs["glossary_windows_mined"]["warnings"] += 1
+                    except Exception:
+                        self.hs["glossary_windows_mined"]["warnings"] += 1
+
+                for start_i in range(0, len(batch), LOCAL_GLOSSARY_SUBBATCH_MAX):
+                    _mine_subbatch(
+                        batch[start_i : start_i + LOCAL_GLOSSARY_SUBBATCH_MAX]
+                    )
+
                 style_tone = str(self._load_style_data().get("tone") or "")
-                terms = sanitize_archaic_pronoun_fields(terms, tone=style_tone)
-                new_only = {k: v for k, v in terms.items() if k not in glossary.terms}
+                all_terms = sanitize_archaic_pronoun_fields(all_terms, tone=style_tone)
+                new_only = {
+                    k: v for k, v in all_terms.items() if k not in glossary.terms
+                }
                 if new_only:
                     merged, _ = prepare_glossary_merge(
                         self.workspace_root, current_cid, new_only
                     )
                     atomic_write_yaml(self.paths.glossary, merged)
                     clear_glossary_caches()
-                if new_rej:
-                    append_rejected_candidates(self.workspace_root, new_rej)
+                dedup_rej = list(dict.fromkeys(all_rej))
+                if dedup_rej:
+                    append_rejected_candidates(self.workspace_root, dedup_rej)
                 stats["terms_accepted"] = len(new_only)
-                stats["candidates_rejected"] = len(new_rej)
-            record_mined_window(self.run_dir, window_ids[0], window_ids[-1], stats)
-            gm = self.hs["glossary_windows_mined"]
-            gm["windows"] += 1
-            for key, value in stats.items():
-                gm[key] = gm.get(key, 0) + value
+                stats["candidates_rejected"] = len(dedup_rej)
+            if ran_any_subbatch:
+                record_mined_window(self.run_dir, window_ids[0], window_ids[-1], stats)
+                gm = self.hs["glossary_windows_mined"]
+                gm["windows"] += 1
+                for key, value in stats.items():
+                    gm[key] = gm.get(key, 0) + value
         except Exception:
             self.hs["glossary_windows_mined"]["warnings"] += 1
 
@@ -2161,6 +2208,35 @@ class HybridTranslationPipeline:
         style_data = self._load_style_data()
         style_tone = str(style_data.get("tone") or "")
 
+        r_store = None
+        sc_dig = ""
+        easy_official_count = 0
+        easy_streak = 0
+        easy_epoch = 0
+        easy_first_fail: int | None = None
+        easy_conf_pending: dict[str, Any] | None = None
+        easy_locked_to_agy = False
+        if self.easy:
+            from dich_truyen_agent.orchestrator.routing_store import RoutingStore
+
+            r_store = RoutingStore(self.run_dir)
+            sc_dig = (
+                sha256(self.paths.source_scope.read_bytes()).hexdigest()
+                if self.paths.source_scope.is_file()
+                else (
+                    sha256(self.paths.chapters.read_bytes()).hexdigest()
+                    if self.paths.chapters.is_file()
+                    else ""
+                )
+            )
+            loaded_r = r_store.load(sc_dig) if sc_dig else {}
+            easy_official_count = int(loaded_r.get("audit_count", 0))
+            easy_streak = int(loaded_r.get("streak", 0))
+            easy_epoch = int(loaded_r.get("epoch", 0))
+            easy_first_fail = (loaded_r.get("state") or {}).get("first_fail_chapter")
+            easy_conf_pending = loaded_r.get("confirmation_pending")
+            easy_locked_to_agy = loaded_r.get("locked_engine") == "agy"
+
         try:
             while True:
                 catalog = load_yaml_model(self.paths.chapters, ChapterCatalog)
@@ -2236,16 +2312,24 @@ class HybridTranslationPipeline:
                             ),
                             style_data,
                         )
-                if is_seed or is_extreme or paused:
+                if (
+                    is_seed
+                    or is_extreme
+                    or paused
+                    or (self.easy and easy_locked_to_agy)
+                ):
                     key = (
                         "seed"
                         if is_seed
                         else "extreme_length"
                         if is_extreme
+                        else "locked_agy"
+                        if (self.easy and easy_locked_to_agy)
                         else "chapter_escalated"
                     )
                     if not paused:
-                        self.hs["agy_chapters_routed"][key] += 1
+                        stat_key = "chapter_escalated" if key == "locked_agy" else key
+                        self.hs["agy_chapters_routed"][stat_key] += 1
                     ok, stop = self._translate_full_chapter_via_agy(
                         chapter_id=cid,
                         work_data=work_data,
@@ -2558,23 +2642,106 @@ class HybridTranslationPipeline:
                         v_res.status is OperationStatus.OK
                         and g_res.status is OperationStatus.OK
                     ):
-                        prom = promote_chapter_translation(
-                            self.workspace_root,
-                            cid,
-                            run_id=self.config.run_id,
-                            attempt=local_attempt,
-                            staged_txt_path=staged_txt,
-                            staged_yaml_path=staged_yaml,
-                            snapshot_interval=snapshot_interval,
-                            **({"quality_record": record} if record else {}),
+                        mon_rescued_to_agy = False
+                        mon_hash = sha256(
+                            canonical_chapter_text(joined, cid).encode("utf-8")
+                        ).hexdigest()
+                        if self.easy and r_store is not None:
+                            mon_runner = self.easy_monitor_runner or (
+                                self._make_easy_monitor_runner()
+                                if self.agy_runner is not None
+                                and hasattr(self.agy_runner, "open_translation_session")
+                                else None
+                            )
+                            if mon_runner is not None:
+                                mon_res, mon_stop = self._run_easy_milestone_monitor(
+                                    cid=cid,
+                                    raw_text=raw_text,
+                                    joined_vi=joined,
+                                    prom_hash=mon_hash,
+                                    is_note=bool(is_easy_note),
+                                    catalog=catalog,
+                                    r_store=r_store,
+                                    sc_dig=sc_dig,
+                                    epoch=easy_epoch,
+                                    official_count=easy_official_count,
+                                    streak=easy_streak,
+                                    first_fail=easy_first_fail,
+                                    conf_pending=easy_conf_pending,
+                                    monitor_runner=mon_runner,
+                                )
+                                if mon_stop is not None:
+                                    if _is_pause_stop(mon_stop):
+                                        self._release_attempt(cid)
+                                    return mon_stop
+                                easy_official_count = int(
+                                    mon_res.get("official_count", easy_official_count)
+                                )
+                                easy_streak = int(
+                                    mon_res.get("new_streak", easy_streak)
+                                )
+                                easy_conf_pending = mon_res.get("confirmation_pending")
+                                if easy_streak == 1 and easy_first_fail is None:
+                                    easy_first_fail = cid
+                                elif easy_streak == 0:
+                                    easy_first_fail = None
+                                if mon_res.get("audit_triggered"):
+                                    should_lock = bool(mon_res.get("should_lock"))
+                                    orig_passed = bool(mon_res.get("original_passed"))
+                                    r_store.append_audit(
+                                        sc_dig,
+                                        "easy_monitor_milestone",
+                                        {
+                                            "chapter_id": cid,
+                                            "official_count": easy_official_count,
+                                            "original_passed": orig_passed,
+                                            "streak": easy_streak,
+                                            "should_lock": should_lock,
+                                        },
+                                    )
+                                    scope_upd: dict[str, Any] = {
+                                        "audit_count": easy_official_count,
+                                        "streak": easy_streak,
+                                        "first_fail_chapter": easy_first_fail,
+                                        "confirmation_pending": easy_conf_pending,
+                                    }
+                                    if should_lock:
+                                        scope_upd["locked_engine"] = "agy"
+                                        scope_upd["effective_engine"] = "agy"
+                                        easy_locked_to_agy = True
+                                    r_store.update_scope_state(sc_dig, scope_upd)
+                                    r_store.write_projections(
+                                        self.workspace_root, sc_dig
+                                    )
+                                    if should_lock:
+                                        self.llama_manager.stop()
+                                    if (
+                                        not orig_passed
+                                        and mon_res.get("status") == "ok"
+                                    ):
+                                        mon_rescued_to_agy = True
+                        prom = (
+                            None
+                            if mon_rescued_to_agy
+                            else promote_chapter_translation(
+                                self.workspace_root,
+                                cid,
+                                run_id=self.config.run_id,
+                                attempt=local_attempt,
+                                staged_txt_path=staged_txt,
+                                staged_yaml_path=staged_yaml,
+                                snapshot_interval=snapshot_interval,
+                                **({"quality_record": record} if record else {}),
+                            )
                         )
                         if (
-                            self.balanced
+                            prom is not None
+                            and self.balanced
                             and prom.status is not OperationStatus.OK
                             and not _generation_failure(prom)
                         ):
                             return _blocked(prom.reason)
-                        if prom.status is OperationStatus.OK:
+                        if prom is not None and prom.status is OperationStatus.OK:
                             if self.balanced and self.observer:
                                 self.observer(
                                     "balanced_chapter",
@@ -2627,7 +2794,7 @@ class HybridTranslationPipeline:
                                     else len(ch_adherence_warnings),
                                 }
                             )
-                            if self.easy:
+                            if self.easy and not mon_rescued_to_agy:
                                 cur_state = load_yaml_model(self.paths.state, BookState)
                                 if not cur_state.easy_revision_managed:
                                     cur_state = cur_state.model_copy(
@@ -2639,30 +2806,36 @@ class HybridTranslationPipeline:
                                     make_op_key,
                                 )
 
-                                r_store = RoutingStore(self.run_dir)
-                                sc_dig = (
+                                active_store = r_store or RoutingStore(self.run_dir)
+                                active_scope = sc_dig or (
                                     sha256(
                                         self.paths.source_scope.read_bytes()
                                     ).hexdigest()
                                     if self.paths.source_scope.is_file()
-                                    else ""
+                                    else (
+                                        sha256(
+                                            self.paths.chapters.read_bytes()
+                                        ).hexdigest()
+                                        if self.paths.chapters.is_file()
+                                        else ""
+                                    )
                                 )
                                 prom_hash = sha256(
                                     canonical_chapter_text(joined, cid).encode("utf-8")
                                 ).hexdigest()
                                 op_k = make_op_key(
-                                    sc_dig,
-                                    0,
+                                    active_scope,
+                                    easy_epoch,
                                     cid,
                                     "easy_promote",
                                     1,
                                     sha256(raw_text.encode("utf-8")).hexdigest(),
                                 )
-                                r_store.reserve(
+                                active_store.reserve(
                                     op_k,
                                     {
-                                        "scope_digest": sc_dig,
-                                        "epoch": 0,
+                                        "scope_digest": active_scope,
+                                        "epoch": easy_epoch,
                                         "chapter_id": cid,
                                         "phase": "easy_promote",
                                         "attempt": 1,
@@ -2671,24 +2844,34 @@ class HybridTranslationPipeline:
                                         ).hexdigest(),
                                     },
                                 )
-                                r_store.finish(
+                                active_store.finish(
                                     op_k,
                                     {
                                         "promotion_hash": prom_hash,
                                         "revision": "easy-v1",
-                                        "next_engine": "hybrid",
+                                        "next_engine": (
+                                            "agy" if easy_locked_to_agy else "hybrid"
+                                        ),
                                     },
                                 )
-                                r_store.commit_chapter(
+                                active_store.commit_chapter(
                                     op_k,
                                     {
-                                        "scope_digest": sc_dig,
+                                        "scope_digest": active_scope,
                                         "chapter_id": cid,
-                                        "epoch": 0,
+                                        "epoch": easy_epoch,
                                         "promotion_hash": prom_hash,
-                                        "effective_engine": "hybrid",
+                                        "effective_engine": (
+                                            "agy" if easy_locked_to_agy else "hybrid"
+                                        ),
+                                        "audit_count": easy_official_count,
+                                        "streak": easy_streak,
                                     },
                                 )
+                                if active_scope:
+                                    active_store.write_projections(
+                                        self.workspace_root, active_scope
+                                    )
                                 prov_path = self.paths.reports / "easy-provenance.json"
                                 prov_data: dict[str, Any] = {}
                                 if prov_path.is_file():
@@ -2760,6 +2943,314 @@ class HybridTranslationPipeline:
             self._close_aux_sessions()
             self.llama_manager.stop()
             self.tracer.write_summary()
+
+    def _make_easy_monitor_runner(self) -> Any:
+        from types import SimpleNamespace
+
+        from dich_truyen_agent.orchestrator.runners.llama_server import (
+            _extract_json_object,
+        )
+
+        monitor_settings = json.dumps(
+            {
+                "useG1Credits": False,
+                "agentMode": "accept-edits",
+                "toolPermission": "request-review",
+                "allowNonWorkspaceAccess": False,
+                "permissions": {
+                    "allow": [],
+                    "deny": [
+                        "command(*)",
+                        "mcp(*)",
+                        "read_url(*)",
+                        "execute_url(*)",
+                        "write_file(*)",
+                    ],
+                },
+            },
+            separators=(",", ":"),
+        )
+
+        def _invoke(
+            role: str, payload: dict[str, Any], *, model: str, use_g1_credits: bool
+        ) -> Any:
+            if role == "monitor":
+                prompt = (
+                    "Chấm kiểm tra chất lượng định kỳ chương tiểu thuyết Trung-Việt (thang 0..10). "
+                    "Kiểm tra lỗi nghiêm trọng (dịch sai nghĩa, đảo phủ định, nhầm vai, sai tên riêng, "
+                    "sai số/đơn vị, bỏ sót ý) và ngoặc 【…】->[…]. "
+                    'Chỉ trả JSON nghiêm ngặt: {"role":"monitor","chapter_id":'
+                    f'{payload.get("chapter_id")},"score":<float>,"errors":<int>,"brackets_ok":true|false,"note_passed":true|false}}.\n\n'
+                    f"<source>\n{str(payload.get('source') or '')[:8000]}\n</source>\n\n"
+                    f"<candidate>\n{str(payload.get('candidate') or '')[:16000]}\n</candidate>"
+                )
+            else:
+                prompt = (
+                    "Chấm xác nhận độc lập 3 đoạn trích tiểu thuyết Trung-Việt (thang 0..10). "
+                    "Kiểm tra lỗi nghiêm trọng và ngoặc 【…】->[…]. "
+                    'Chỉ trả JSON nghiêm ngặt: {"role":"confirm","passages":['
+                    '{"chapter_id":<int>,"score":<float>,"errors":<int>,"brackets_ok":true|false}]}.\n\n'
+                    + json.dumps(payload.get("samples") or [], ensure_ascii=False)
+                )
+            sess = self.agy_runner.open_translation_session(
+                workspace=self.workspace_root,
+                model=model,
+                run_id=self.config.run_id,
+                settings_json=monitor_settings,
+                timeout_seconds=600,
+                log_dir=self.run_dir / "harness",
+            )
+            try:
+                turn = sess.send_turn(prompt, timeout_seconds=600)
+            finally:
+                try:
+                    sess.close()
+                except Exception:
+                    pass
+            if getattr(turn, "exit_code", 0) != 0:
+                raise RuntimeError(
+                    str(getattr(turn, "failure_detail", None) or "monitor turn failed")
+                )
+            data = turn.data if isinstance(getattr(turn, "data", None), dict) else {}
+            raw_txt = str(
+                data.get("response") or data.get("result") or data.get("text") or ""
+            )
+            extracted = _extract_json_object(raw_txt)
+            dur = (
+                (turn.ended_at - turn.started_at).total_seconds()
+                if getattr(turn, "ended_at", None) and getattr(turn, "started_at", None)
+                else 0.0
+            )
+            if self.tracer is not None and hasattr(self.tracer, "record_invocation"):
+                try:
+                    self.tracer.record_invocation(
+                        {
+                            "phase": "easy_monitor",
+                            "subphase": role,
+                            "chapter_id": payload.get("chapter_id"),
+                            "backend": "agy",
+                            "model": model,
+                            "status": "ok",
+                            "duration_seconds": max(0.0, dur),
+                            "usage": data.get("usage")
+                            if isinstance(data.get("usage"), dict)
+                            else {},
+                        }
+                    )
+                except Exception:
+                    pass
+            json_text = (
+                json.dumps(extracted, ensure_ascii=False)
+                if isinstance(extracted, dict)
+                else raw_txt
+            )
+            return SimpleNamespace(
+                text=json_text,
+                usage=data.get("usage")
+                if isinstance(data.get("usage"), dict)
+                else None,
+                elapsed_seconds=max(0.0, dur),
+            )
+
+        return _invoke
+
+    def _load_easy_monitor_passages(
+        self, catalog: ChapterCatalog, first_fail: int | None, current_cid: int
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        prov_path = self.paths.reports / "easy-provenance.json"
+        if not prov_path.is_file():
+            return [], []
+        try:
+            prov_map = json.loads(prov_path.read_text(encoding="utf-8"))
+        except Exception:
+            return [], []
+        if not isinstance(prov_map, dict):
+            return [], []
+        by_id = {c.chapter_id: c for c in catalog.chapters}
+        between: list[dict[str, Any]] = []
+        prior: list[dict[str, Any]] = []
+        boundary = int(first_fail) if first_fail is not None else 0
+        for cid_str, info in sorted(
+            prov_map.items(),
+            key=lambda kv: int(kv[0]) if str(kv[0]).isdigit() else 0,
+        ):
+            if not str(cid_str).isdigit() or not isinstance(info, dict):
+                continue
+            cid = int(cid_str)
+            if cid >= current_cid or info.get("revision") != "easy-v1":
+                continue
+            if info.get("is_note"):
+                continue
+            ch = by_id.get(cid)
+            if ch is None:
+                continue
+            rf = self.paths.raw / ch.raw_filename
+            tf = self.paths.translations / ch.translation_filename
+            if not rf.is_file() or not tf.is_file():
+                continue
+            try:
+                item = {
+                    "chapter_id": cid,
+                    "is_note": False,
+                    "agy_replaced": False,
+                    "raw": rf.read_text(encoding="utf-8"),
+                    "vi": tf.read_text(encoding="utf-8"),
+                }
+            except OSError:
+                continue
+            if cid > boundary:
+                between.append(item)
+            else:
+                prior.append(item)
+        return between, prior
+
+    def _run_easy_milestone_monitor(
+        self,
+        *,
+        cid: int,
+        raw_text: str,
+        joined_vi: str,
+        prom_hash: str,
+        is_note: bool,
+        catalog: ChapterCatalog,
+        r_store: Any,
+        sc_dig: str,
+        epoch: int,
+        official_count: int,
+        streak: int,
+        first_fail: int | None,
+        conf_pending: dict[str, Any] | None,
+        monitor_runner: Any,
+    ) -> tuple[dict[str, Any], dict[str, Any] | None]:
+        from dich_truyen_agent.orchestrator.easy_monitor import monitor
+        from dich_truyen_agent.orchestrator.quality_agent import (
+            DEFAULT_REVIEW_MODEL,
+            request_review,
+        )
+        from dich_truyen_agent.orchestrator.routing_store import make_op_key
+
+        esc_model = (
+            getattr(self.config, "escalation_model", None) or DEFAULT_REVIEW_MODEL
+        )
+        auto_wait_5h = bool(getattr(self.config, "quota_auto_wait_5h", True))
+        src_hash = sha256(raw_text.encode("utf-8")).hexdigest()
+
+        def _audit_cb(cand: dict[str, Any]) -> dict[str, Any]:
+            op_k = make_op_key(sc_dig, epoch, cid, "monitor", 1, prom_hash)
+            return request_review(
+                r_store,
+                op_k,
+                "monitor",
+                {
+                    "scope_digest": sc_dig,
+                    "epoch": epoch,
+                    "chapter_id": cid,
+                    "source_hash": src_hash,
+                    "candidate_hash": prom_hash,
+                    "is_note": is_note,
+                    "source": raw_text[:8000],
+                    "candidate": joined_vi[:16000],
+                },
+                runner=monitor_runner,
+                guard=self.quota_guard,
+                model=esc_model,
+                auto_wait_5h=auto_wait_5h,
+                tracer=self.tracer,
+            )
+
+        def _rescue_cb(cand: dict[str, Any]) -> dict[str, Any]:
+            return {"status": "ok", "candidate": cand}
+
+        def _confirm_cb(
+            confirm_key: str, samples: list[dict[str, Any]]
+        ) -> dict[str, Any]:
+            enriched_samples: list[dict[str, Any]] = []
+            by_id = {c.chapter_id: c for c in catalog.chapters}
+            for s in samples:
+                scid = int(s["chapter_id"])
+                ch = by_id.get(scid)
+                if ch is None:
+                    return {"status": "ok", "result": {"missing_context": True}}
+                rf = self.paths.raw / ch.raw_filename
+                tf = self.paths.translations / ch.translation_filename
+                if not rf.is_file() or not tf.is_file():
+                    return {"status": "ok", "result": {"missing_context": True}}
+                s_lines = [
+                    ln.strip()
+                    for ln in rf.read_text(encoding="utf-8").splitlines()
+                    if ln.strip()
+                ]
+                t_lines = [
+                    ln.strip()
+                    for ln in tf.read_text(encoding="utf-8").splitlines()
+                    if ln.strip()
+                ]
+                so = s.get("source_offset") or [0, len(s_lines)]
+                to = s.get("target_offset") or [0, len(t_lines)]
+                enriched_samples.append(
+                    {
+                        "chapter_id": scid,
+                        "source": "\n".join(s_lines[int(so[0]) : int(so[1])]),
+                        "candidate": "\n".join(t_lines[int(to[0]) : int(to[1])]),
+                    }
+                )
+            return request_review(
+                r_store,
+                confirm_key,
+                "confirm",
+                {
+                    "scope_digest": sc_dig,
+                    "epoch": epoch,
+                    "chapter_id": cid,
+                    "sample_ids": [int(s["chapter_id"]) for s in samples],
+                    "samples": enriched_samples,
+                },
+                runner=monitor_runner,
+                guard=self.quota_guard,
+                model=esc_model,
+                auto_wait_5h=auto_wait_5h,
+                tracer=self.tracer,
+            )
+
+        between: list[dict[str, Any]] = []
+        prior: list[dict[str, Any]] = []
+        if streak >= 1 and (official_count + 1) % 20 == 0:
+            between, prior = self._load_easy_monitor_passages(catalog, first_fail, cid)
+
+        mon_res = monitor(
+            {
+                "chapter_id": cid,
+                "official": True,
+                "is_note": is_note,
+                "local_failed": False,
+                "already_rescued": False,
+                "candidate_hash": prom_hash,
+            },
+            {
+                "official_count": official_count,
+                "streak": streak,
+                "first_fail_chapter": first_fail,
+                "confirmation_pending": conf_pending,
+            },
+            {
+                "store": r_store,
+                "scope_digest": sc_dig,
+                "epoch": epoch,
+                "monitor_audit": _audit_cb,
+                "monitor_rescue": _rescue_cb,
+                "between_passages": between,
+                "prior_passages": prior,
+                "confirm": _confirm_cb,
+            },
+        )
+        if mon_res.get("status") in ("paused", "quota_wait_5h"):
+            return mon_res, {
+                "status": mon_res["status"],
+                "phase": "translate",
+                "error_code": mon_res.get("error_code"),
+                "error_message": f"easy_monitor stopped at chapter {cid}",
+            }
+        return mon_res, None
 
     def _mine_local_chapter_glossary(self, chapter_id: int, raw_text: str) -> None:
         try:

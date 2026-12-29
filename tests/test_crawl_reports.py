@@ -406,3 +406,37 @@ def test_build_crawl_report_allows_minor_replacement_chars(
     )
 
     assert not approval_blockers(report)
+
+
+def test_build_crawl_report_ignores_cjk_angle_bracket_titles(
+    workspace_with_raw: Path,
+) -> None:
+    paths = workspace_paths(workspace_with_raw.parent, workspace_with_raw.name)
+    raw_file = paths.root / "raw" / "0001-c1.txt"
+    raw_file.write_text(
+        "第十四章 有所悟\n\n他忽然想起前世读过的一本书《天地狂徒》，又写下<天地狂徒>四字。"
+        + ("文字" * 200),
+        encoding="utf-8",
+    )
+    profile = CrawlProfile(
+        domain="www.piaotia.com",
+        index=CrawlIndexProfile(chapter_link_selector=".chapters a"),
+        chapter=CrawlChapterProfile(title_selector="h1", content_selector="#content"),
+        encoding=CrawlEncodingProfile(index="gbk", chapter="gbk"),
+        validation=CrawlValidationProfile(min_chapter_characters=50),
+    )
+    report = build_crawl_report(
+        workspace_with_raw, profile, CrawlSettings(max_chapters=0)
+    )
+    assert "1" not in report.suspicious_residue_findings
+    assert not any("html_tags" in w for w in report.warnings)
+
+    # Real HTML tags must still trigger html_tags
+    raw_file.write_text(
+        '第十四章\n\n<div class="ad">garbage</div>' + ("文字" * 200),
+        encoding="utf-8",
+    )
+    report_html = build_crawl_report(
+        workspace_with_raw, profile, CrawlSettings(max_chapters=0)
+    )
+    assert "html_tags" in report_html.suspicious_residue_findings.get("1", [])

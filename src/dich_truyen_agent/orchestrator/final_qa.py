@@ -821,11 +821,24 @@ def run_batched_bilingual_qa(
         combined_raw = "\n".join(ch["raw"] for ch in batch)
         gloss_excerpt, rejected_aliases = _load_glossary_summary(root, combined_raw)
         ch_blocks: list[str] = []
+        is_archaic = str(tone or "").strip().lower() == "archaic"
         for ch in batch:
             interleaved = format_interleaved_bilingual_chapter(ch["raw"], ch["vi"])
+            pronoun_block = ""
+            if is_archaic:
+                hits = _find_archaic_modern_pronoun_hits(ch["vi"])
+                if hits:
+                    refs = ", ".join(f"L{ln} ('{tok}')" for ln, tok, _ctx in hits)
+                    pronoun_block = (
+                        "<archaic_pronoun_fixes_required>\n"
+                        "Bắt buộc đưa các dòng sau vào patches để thay đại từ hiện đại "
+                        f"sang đại từ cổ trang phù hợp ngữ cảnh (hắn/y/lão/ông ấy/người/nàng/ta...): {refs}\n"
+                        "</archaic_pronoun_fixes_required>\n"
+                    )
             ch_blocks.append(
                 f"=== CHAPTER {ch['chapter_id']} ===\n"
-                f"<aligned_bilingual>\n{interleaved}\n</aligned_bilingual>"
+                + pronoun_block
+                + f"<aligned_bilingual>\n{interleaved}\n</aligned_bilingual>"
             )
         prompt = (
             "Bạn là biên tập viên song ngữ Trung–Việt ĐỘC LẬP cho tiểu thuyết tiên hiệp. "

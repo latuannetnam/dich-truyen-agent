@@ -373,6 +373,27 @@ class RoutingStore:
             conn.commit()
             return True
 
+    def append_audit(
+        self,
+        scope: str,
+        event: str,
+        payload: dict[str, Any],
+        *,
+        op_key: str | None = None,
+    ) -> None:
+        """Append a content-free audit event to ``v2120_audit_log``."""
+        _assert_no_content(payload)
+        now = _utc_now()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO v2120_audit_log (op_key, scope_digest, event, payload_json, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (op_key, scope, str(event), _canonical_json(payload), now),
+            )
+            conn.commit()
+
     def update_scope_state(self, scope: str, updates: dict[str, Any]) -> dict[str, Any]:
         """Merge content-free scope metadata atomically inside SQLite."""
         _assert_no_content(updates)
