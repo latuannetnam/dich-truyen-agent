@@ -189,3 +189,48 @@ def test_5h_wait_no_wait_malformed_twice_and_unknown_usage(tmp_path: Path):
     assert mal["usage_unknown"] is True
     assert mal["usage"] is None
     assert "text" not in json.dumps(events)
+
+
+def test_check_quota_calls_probe_before_evaluate_on_ultra_quota_guard(tmp_path: Path):
+    from dich_truyen_agent.orchestrator.quality_agent import _check_quota
+    from dich_truyen_agent.orchestrator.quota import (
+        QuotaBucketStatus as QuotaBucket,
+        QuotaSnapshot,
+        UltraQuotaGuard,
+    )
+
+    guard = UltraQuotaGuard(floor_5h=0.10, floor_weekly=0.10)
+    seen: list[str] = []
+
+    def fake_probe(timeout_seconds: int = 15) -> QuotaSnapshot:
+        seen.append("probe")
+        return QuotaSnapshot(
+            raw_available=True,
+            five_hour=QuotaBucket(
+                bucket_id="gemini-5h", window="5h", remaining_fraction=0.80
+            ),
+            weekly=QuotaBucket(
+                bucket_id="gemini-weekly", window="weekly", remaining_fraction=0.50
+            ),
+        )
+
+    guard.probe = fake_probe  # type: ignore[method-assign]
+    assert _check_quota(guard, "gemini-4-neon-medium", auto_wait_5h=True) is None
+    assert seen == ["probe"]
+
+    # Low weekly bucket pauses cleanly
+    def low_weekly(timeout_seconds: int = 15) -> QuotaSnapshot:
+        return QuotaSnapshot(
+            raw_available=True,
+            five_hour=QuotaBucket(
+                bucket_id="gemini-5h", window="5h", remaining_fraction=0.80
+            ),
+            weekly=QuotaBucket(
+                bucket_id="gemini-weekly", window="weekly", remaining_fraction=0.05
+            ),
+        )
+
+    guard.probe = low_weekly  # type: ignore[method-assign]
+    res = _check_quota(guard, "gemini-4-neon-medium", auto_wait_5h=True)
+    assert res is not None and res["status"] == "paused"
+    assert res["error_code"] == "quota_pause_weekly"

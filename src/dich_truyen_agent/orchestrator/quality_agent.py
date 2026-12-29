@@ -121,6 +121,9 @@ def _check_quota(
         return None
     if hasattr(guard, "check"):
         decision = guard.check(model)
+    elif hasattr(guard, "probe") and hasattr(guard, "evaluate"):
+        snapshot = guard.probe()
+        decision = guard.evaluate(snapshot, model=model)
     elif hasattr(guard, "evaluate"):
         decision = guard.evaluate(model)
     else:
