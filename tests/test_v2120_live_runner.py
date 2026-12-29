@@ -20,7 +20,10 @@ def _make_dev_books(base: Path) -> Path:
     (bdir / "raw").mkdir(parents=True, exist_ok=True)
     (bdir / "translations").mkdir(parents=True, exist_ok=True)
     (bdir / "checkpoints" / "glossary-snapshots").mkdir(parents=True, exist_ok=True)
-    (bdir / "book.yaml").write_text(f"book_slug: {GOU_ZAI}\n", encoding="utf-8")
+    (bdir / "book.yaml").write_text(
+        f"book_slug: {GOU_ZAI}\ntitle: Test\nsource_url: http://example.com/{GOU_ZAI}\n",
+        encoding="utf-8",
+    )
     (bdir / "style.yaml").write_text("name: tien_hiep\n", encoding="utf-8")
 
     ids: set[int] = set()
@@ -708,6 +711,34 @@ def test_unified_dev_15_runs_batched_final_qa_without_gemma_self_audit(tmp_path:
         assert res["selective"]["cost_ratio"] == 0.08
         assert res["selective"]["hybrid"] == 8.5
         assert res["selective"]["errors"] == 0
+    finally:
+        if bench_root.exists():
+            shutil.rmtree(bench_root, ignore_errors=True)
+
+
+def test_prepare_orchestrator_branch_clone_passes_strict_crawl_gate(tmp_path: Path):
+    from dich_truyen_agent.checkpoints import check_gate
+    from dich_truyen_agent.models import CheckpointType, OperationStatus
+    from tools.hybrid_benchmark.v2120.live_runner import (
+        _prepare_orchestrator_branch_clone,
+    )
+    from tools.hybrid_benchmark.v2120.workspace import prepare_slice
+
+    books = _make_dev_books(tmp_path / "books")
+    bench_root = (
+        PROJECT_ROOT / ".tmp-bench" / "v2120" / f"_pytest-bclone-{tmp_path.name}"
+    )
+    bench_root.mkdir(parents=True, exist_ok=True)
+    try:
+        spec = next(s for s in suite() if s["key"] == "gz_dev_long")
+        slice_clone = prepare_slice(
+            books / spec["book"], bench_root / "clones", spec, {}
+        )
+        branch_ws = _prepare_orchestrator_branch_clone(
+            slice_clone, bench_root / "branch-A"
+        )
+        gate = check_gate(branch_ws, CheckpointType.CRAWL_APPROVED, strict=True)
+        assert gate.status is OperationStatus.OK
     finally:
         if bench_root.exists():
             shutil.rmtree(bench_root, ignore_errors=True)

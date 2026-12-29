@@ -24,7 +24,7 @@ from uuid import uuid4
 import yaml
 
 from dich_truyen_agent.checkpoints import approve_checkpoint
-from dich_truyen_agent.models import CheckpointType, CrawlReport
+from dich_truyen_agent.models import ApprovalScope, CheckpointType, CrawlReport
 from dich_truyen_agent.orchestrator.easy_pipeline import _clean_continuation_piece
 from dich_truyen_agent.orchestrator.easy_prompt import (
     EASY_SAMPLING,
@@ -556,21 +556,25 @@ def _prepare_orchestrator_branch_clone(slice_clone: Path, branch_ws: Path) -> Pa
             raw_rels.append(f"raw/{rname}")
     crawl_rep = CrawlReport(
         schema_version=1,
-        summary={
-            "chapters_count": len(raw_rels),
-            "error_count": 0,
-            "warning_count": 0,
-            "passed": True,
-        },
+        discovered_count=len(raw_rels),
+        selected_count=len(raw_rels),
+        completed_count=len(raw_rels),
+        failed_count=0,
+        max_chapters=0,
+        scope=ApprovalScope.FULL,
+        active_profile_source="benchmark_slice",
+        blockers=[],
         warnings=[],
-        errors=[],
+        chapter_lengths={},
+        suspicious_residue_findings={},
+        excerpts={},
     )
     atomic_write_yaml(branch_ws / "reports" / "crawl.yaml", crawl_rep)
     approve_checkpoint(
         branch_ws,
         CheckpointType.CRAWL_APPROVED,
         "reports/crawl.yaml",
-        ["chapters.yaml", *raw_rels],
+        ["reports/crawl.yaml", "chapters.yaml", *raw_rels],
     )
     return branch_ws
 
