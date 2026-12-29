@@ -720,16 +720,56 @@ def build_auto_routing_context(
                     '"final_errors":int,"note_passed":true}.\n\n'
                     + json.dumps(payload, ensure_ascii=False)
                 )
-            with runner.open_translation_session(
+            review_settings = json.dumps(
+                {
+                    "useG1Credits": False,
+                    "agentMode": "accept-edits",
+                    "toolPermission": "request-review",
+                    "allowNonWorkspaceAccess": False,
+                    "permissions": {
+                        "allow": [],
+                        "deny": [
+                            "command(*)",
+                            "mcp(*)",
+                            "read_url(*)",
+                            "execute_url(*)",
+                            "write_file(*)",
+                        ],
+                    },
+                },
+                separators=(",", ":"),
+            )
+            log_dir = (
+                Path(state["run_dir"]) / "harness"
+                if state.get("run_dir")
+                else ws / "reports" / "harness"
+            )
+            sess = runner.open_translation_session(
+                workspace=ws,
                 model=model,
-                workspace_root=ws,
-                phase=f"auto_{role}",
-            ) as sess:
-                turn = sess.send_turn(prompt)
-            return {
-                "text": getattr(turn, "response", "") or "",
-                "usage": getattr(turn, "usage", None),
-            }
+                run_id=state.get("run_id"),
+                settings_json=review_settings,
+                timeout_seconds=600,
+                log_dir=log_dir,
+            )
+            try:
+                turn = sess.send_turn(prompt, timeout_seconds=600)
+            finally:
+                try:
+                    sess.close()
+                except Exception:
+                    pass
+            if getattr(turn, "exit_code", 0) != 0:
+                raise RuntimeError(
+                    str(getattr(turn, "failure_detail", None) or "review turn failed")
+                )
+            from types import SimpleNamespace
+
+            data = turn.data if isinstance(getattr(turn, "data", None), dict) else {}
+            raw_txt = str(
+                data.get("response") or data.get("result") or data.get("text") or ""
+            )
+            return SimpleNamespace(text=raw_txt, usage=data.get("usage"))
 
         return _invoke
 
@@ -798,10 +838,10 @@ def build_auto_routing_context(
 
         mgr = LlamaServerManager(
             base_url=str(getattr(config, "llama_url", "http://127.0.0.1:1235")),
-            bin_path=getattr(config, "llama_bin", None),
-            model_path=getattr(config, "llama_model", None),
-            mtp_model_path=getattr(config, "llama_mtp_model", None),
-            lora_path=getattr(config, "llama_lora", None),
+            llama_bin=getattr(config, "llama_bin", None),
+            llama_model=getattr(config, "llama_model", None),
+            llama_mtp_model=getattr(config, "llama_mtp_model", None),
+            llama_lora=getattr(config, "llama_lora", None),
             n_cpu_moe=getattr(config, "llama_n_cpu_moe", None),
             autostart=bool(getattr(config, "llama_autostart", True)),
         )
@@ -811,7 +851,10 @@ def build_auto_routing_context(
             if not mgr.is_healthy():
                 mgr.start()
                 started_by_probe = bool(getattr(mgr, "owned_process", True))
-            client = LlamaServerClient(base_url=mgr.base_url)
+            client = LlamaServerClient(
+                base_url=mgr.base_url,
+                llama_model=getattr(config, "llama_model", None),
+            )
             for cid in pids:
                 p_raw = raw_paths.get(cid)
                 if p_raw is None:

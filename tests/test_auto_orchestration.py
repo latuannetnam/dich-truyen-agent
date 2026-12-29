@@ -331,3 +331,85 @@ def test_graph_translate_node_auto_classifies_workspace_and_projects_difficulty(
     assert hybrid_invoked[0]["workspace"] == easy_ws.root.name
     assert hybrid_invoked[0]["profile"] == "easy"
     assert hybrid_invoked[0]["revision"] == "easy-v1"
+
+
+def test_build_auto_routing_context_source_review_uses_agy_session_contract(
+    tmp_path: Path,
+):
+    import json
+    from types import SimpleNamespace
+
+    from dich_truyen_agent.orchestrator.book_router import build_auto_routing_context
+
+    wf = build_crawl_approved_workspace(tmp_path / "auto-rev", chapter_count=5)
+    cfg = OrchestratorConfig(
+        workspace_root=wf.root,
+        start_at="translate",
+        stop_after="translate",
+        engine="auto",
+        requested_engine="auto",
+        escalation_model="gemini-4-neon-medium",
+    )
+    run_dir = wf.root / "reports" / "runs" / cfg.run_id
+    run_dir.mkdir(parents=True, exist_ok=True)
+    store = RoutingStore(run_dir)
+    state = create_initial_state(cfg, run_dir)
+
+    recorded: dict[str, object] = {"closed": False}
+
+    class _FakeSession:
+        def send_turn(self, prompt: str, *, timeout_seconds: float | None = None):
+            recorded["prompt"] = prompt
+            recorded["send_timeout"] = timeout_seconds
+            return SimpleNamespace(
+                exit_code=0,
+                failure_detail=None,
+                data={
+                    "response": json.dumps(
+                        {
+                            "role": "source",
+                            "label": "easy",
+                            "confidence": "medium",
+                            "insufficient_data": False,
+                            "sample_ids": ["src-1", "src-3", "src-5"],
+                        }
+                    ),
+                    "usage": {"input_tokens": 120, "output_tokens": 40},
+                },
+            )
+
+        def close(self) -> None:
+            recorded["closed"] = True
+
+    class _FakeRunner:
+        def open_translation_session(self, **kwargs):
+            recorded["open_kwargs"] = kwargs
+            return _FakeSession()
+
+    ctx = build_auto_routing_context(
+        wf.root,
+        state,
+        cfg,
+        store=store,
+        scope_digest="d" * 64,
+        runner=_FakeRunner(),
+    )
+    res = ctx["run_source_review"](
+        {"label": "uncertain", "score": 45.0, "prose_count": 5}
+    )
+    assert res["status"] == "ok"
+    assert res["result"]["label"] == "easy"
+    assert res["usage"] == {"input_tokens": 120, "output_tokens": 40}
+    assert recorded["closed"] is True
+    assert recorded["send_timeout"] == 600
+
+    open_kwargs = recorded["open_kwargs"]
+    assert isinstance(open_kwargs, dict)
+    assert open_kwargs["workspace"] == wf.root
+    assert open_kwargs["model"] == "gemini-4-neon-medium"
+    assert open_kwargs["run_id"] == cfg.run_id
+    assert open_kwargs["timeout_seconds"] == 600
+    assert open_kwargs["log_dir"] == run_dir / "harness"
+    settings = json.loads(open_kwargs["settings_json"])
+    assert settings["useG1Credits"] is False
+    assert "write_file(*)" in settings["permissions"]["deny"]
