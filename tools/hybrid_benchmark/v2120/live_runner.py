@@ -25,6 +25,11 @@ import yaml
 
 from dich_truyen_agent.checkpoints import approve_checkpoint
 from dich_truyen_agent.models import ApprovalScope, CheckpointType, CrawlReport
+from dich_truyen_agent.orchestrator.difficulty import classify
+from dich_truyen_agent.orchestrator.difficulty_features import (
+    extract_windows,
+    read_allowed_chapters,
+)
 from dich_truyen_agent.orchestrator.easy_pipeline import _clean_continuation_piece
 from dich_truyen_agent.orchestrator.easy_prompt import (
     EASY_SAMPLING,
@@ -59,10 +64,20 @@ from dich_truyen_agent.storage import atomic_write_text, atomic_write_yaml, sha2
 from dich_truyen_agent.text_norm import normalize_cjk_punctuation
 from tools.hybrid_benchmark.score import NOTE_CHECKS
 from tools.hybrid_benchmark.v2120.detection import detection_metrics
-from tools.hybrid_benchmark.v2120.evidence import inclusive_tokens
+from tools.hybrid_benchmark.v2120.evidence import digest, inclusive_tokens
 from tools.hybrid_benchmark.v2120.grading import needs_judge, rate
-from tools.hybrid_benchmark.v2120.manifest import suite
-from tools.hybrid_benchmark.v2120.score import choose_qa_mode, ratio_of_sums
+from tools.hybrid_benchmark.v2120.lifecycle import require_open
+from tools.hybrid_benchmark.v2120.manifest import (
+    GOU_ZAI,
+    SEALED_CONTINUOUS_RANGE,
+    authorize_read,
+    suite,
+)
+from tools.hybrid_benchmark.v2120.score import (
+    choose_qa_mode,
+    ratio_of_sums,
+    release_decision,
+)
 from tools.hybrid_benchmark.v2120.workspace import prepare_slice
 
 _DEV_SLICE_KEYS = ("gz_dev_early", "gz_dev_long", "gz_dev_probe")
@@ -917,7 +932,14 @@ def run_dev_15(
                     d_target[k] = v
             for b_name, ch_map in (ckpt.get("grades") or {}).items():
                 for cid_s, g_obj in ch_map.items():
-                    branch_records[b_name][int(cid_s)] = dict(g_obj)
+                    rec = dict(g_obj)
+                    c_meta = (chapter_ckpt.get(str(cid_s)) or {}).get(b_name)
+                    if isinstance(c_meta, dict):
+                        if "qa_errors" in c_meta:
+                            rec.setdefault("qa_errors", int(c_meta["qa_errors"]))
+                        if "brackets_ok" in c_meta:
+                            rec.setdefault("brackets_ok", bool(c_meta["brackets_ok"]))
+                    branch_records[b_name][int(cid_s)] = rec
 
     def _flush_ckpt() -> None:
         _write_checkpoint(
@@ -1697,6 +1719,7 @@ def run_dev_15(
             l_scores: list[float] = []
             h_scores: list[float] = []
             errors = 0
+            agy_errors = 0
             failed_notes = 0
             brackets_failed = 0
             incomplete = False
@@ -1706,7 +1729,8 @@ def run_dev_15(
                     if gh.get("status") != "note_checked" or not gh.get("note_passed"):
                         failed_notes += 1
                     continue
-                ga = (branch_records["A"][cid].get("grade") or {}).get("score")
+                ga_obj = branch_records["A"][cid].get("grade") or {}
+                ga = ga_obj.get("score")
                 gl = (r.get("grade_L") or {}).get("score")
                 gh_obj = r.get("grade_H") or {}
                 gh = gh_obj.get("score")
@@ -1717,6 +1741,7 @@ def run_dev_15(
                     l_scores.append(float(gl))
                     h_scores.append(float(gh))
                 errors += int(gh_obj.get("errors", 0))
+                agy_errors += int(ga_obj.get("errors", 0))
                 if gh_obj.get("brackets_ok") is False or r.get("brackets_ok") is False:
                     brackets_failed += 1
             cost_ratio = ratio_of_sums(
@@ -1724,6 +1749,7 @@ def run_dev_15(
             )
             l0_speed = totals_cjk["L0"] / max(0.001, totals_sec["L0"])
             m_speed = totals_cjk[mode_name] / max(0.001, totals_sec[mode_name])
+            is_complete = (not incomplete) and len(recs) == 15
             return {
                 "qa_mode": mode_name,
                 "local": fmean(l_scores) if l_scores else None,
@@ -1732,10 +1758,12 @@ def run_dev_15(
                 "cost_ratio": cost_ratio,
                 "throughput_ratio": m_speed / max(0.001, l0_speed),
                 "errors": errors,
+                "agy_errors": agy_errors,
                 "failed_notes": failed_notes,
                 "qa_errors": sum(int(r.get("qa_errors", 0)) for r in recs.values()),
                 "brackets_failed": brackets_failed,
-                "complete": (not incomplete) and len(recs) == 15,
+                "complete": is_complete,
+                "local_status": "ok" if is_complete else "not_measured",
                 "unknown_usage": unknown_tok[mode_name],
                 "total_tokens": totals_tok[mode_name],
                 "agy_tokens": totals_tok["A"],
@@ -1808,3 +1836,825 @@ def run_dev_15(
                 )
             except Exception:
                 pass
+
+
+def _load_locks_file(root: Path) -> dict[str, Any]:
+    locks: dict[str, Any] = {}
+    lp = Path(root) / "locks.json"
+    fp = Path(root) / "freeze.json"
+    if lp.is_file():
+        locks.update(json.loads(lp.read_text(encoding="utf-8")))
+    if fp.is_file():
+        fz = json.loads(fp.read_text(encoding="utf-8"))
+        if fz.get("freeze_digest"):
+            locks.setdefault("freeze_digest", fz["freeze_digest"])
+    return locks
+
+
+def _decide_book_route(
+    books: Path,
+    book: str,
+    specs_for_book: list[dict[str, Any]],
+    *,
+    anchors: dict[str, Any] | None,
+    locks: dict[str, Any],
+    agy_call: Callable[..., tuple[str, dict[str, int] | None, float]],
+    local: Any,
+    models: dict[str, str],
+) -> dict[str, Any]:
+    """Compute pre-score difficulty classification and optional 1-ch probe decision."""
+    bdir = Path(books) / book
+    cat_raw = yaml.safe_load((bdir / "chapters.yaml").read_text(encoding="utf-8")) or {}
+    st_raw = yaml.safe_load((bdir / "state.yaml").read_text(encoding="utf-8")) or {}
+    cat_by_id = {int(e["chapter_id"]): e for e in (cat_raw.get("chapters") or [])}
+    st_by_id = {int(e["chapter_id"]): e for e in (st_raw.get("chapters") or [])}
+    max_cid = max(int(s["end"]) for s in specs_for_book)
+    allowed = [
+        cid
+        for cid in sorted(cat_by_id)
+        if cid <= max_cid and authorize_read(book, cid, "raw", "eval", locks)
+    ]
+
+    def _reader(cid: int) -> tuple[str, str]:
+        fname = str(cat_by_id[cid]["raw_filename"])
+        p_raw = bdir / "raw" / fname
+        text = p_raw.read_text(encoding="utf-8")
+        expected = ((st_by_id.get(cid) or {}).get("raw") or {}).get("sha256") or ""
+        actual = _sha256_text(text)
+        if expected and actual != expected:
+            if sha256(p_raw.read_bytes()).hexdigest() != expected:
+                raise ValueError(f"hash mismatch for {book} ch.{cid}")
+            return text, actual
+        return text, expected or actual
+
+    rows, _dups = read_allowed_chapters(allowed, set(), _reader)
+    windows = extract_windows(rows)
+    if anchors and windows:
+        cls_out = classify(windows, anchors)
+    else:
+        cls_out = {"label": "uncertain", "score": None, "prose_count": len(rows)}
+
+    label = str(cls_out.get("label") or "uncertain")
+    probe_tok = 0
+    probe_sec = 0.0
+    if label == "easy":
+        choice = "hybrid"
+    elif label == "hard":
+        choice = "agy"
+    else:
+        # Run a 1-chapter disposable probe on the first slice start chapter
+        first_cid = int(specs_for_book[0]["start"])
+        fname = str(cat_by_id[first_cid]["raw_filename"])
+        raw_p = (bdir / "raw" / fname).read_text(encoding="utf-8")
+        probe_prompt = (
+            f"Chấm bản thử chương {first_cid} (thang 0..10, kiểm tra lỗi nghiêm trọng và ngoặc). "
+            'Chỉ trả JSON: {"score": float, "errors": int, "brackets_ok": true|false}.\n\n'
+            f"<source>\n{dedup_leading_chapter_headers(raw_p)[:3000]}\n</source>"
+        )
+        txt, u_p, el_p = agy_call(
+            probe_prompt, model=models["escalation"], phase=f"probe_{book}"
+        )
+        probe_sec = float(el_p)
+        tok = inclusive_tokens(u_p)
+        if tok is not None:
+            probe_tok = tok
+        parsed = _parse_json_from_text(txt) or {}
+        p_score = float(parsed.get("score") or 0.0)
+        p_err = int(parsed.get("errors") or 0)
+        p_brk = bool(parsed.get("brackets_ok", False))
+        choice = "hybrid" if (p_score >= 8.0 and p_err == 0 and p_brk) else "agy"
+
+    return {
+        "book": book,
+        "classification_label": label,
+        "score": cls_out.get("score"),
+        "router_choice": choice,
+        "probe_tokens": probe_tok,
+        "probe_seconds": round(probe_sec, 2),
+    }
+
+
+def _run_slices_stage(
+    *,
+    stage_dir: Path,
+    specs: list[dict[str, Any]],
+    books: Path,
+    locks: dict[str, Any],
+    models: dict[str, str],
+    llama_cfg: dict[str, Any],
+    mgr: Any,
+    local: Any,
+    agy_call: Callable[..., tuple[str, dict[str, int] | None, float]],
+    use_orchestrator: bool,
+    seed_prefix: str,
+    presealed_labels: dict[str, dict[int, str]] | None = None,
+) -> tuple[dict[str, dict[str, Any]], bool, bool]:
+    """Execute A, L0, easy-v1, and isolated blind grading across a list of slice specs."""
+    private_dir = stage_dir / "private"
+    clones_dir = stage_dir / "clones"
+    for d in (stage_dir, private_dir, clones_dir):
+        d.mkdir(parents=True, exist_ok=True)
+
+    ckpt_path = stage_dir / "stage_checkpoint.json"
+    per_slice: dict[str, dict[str, Any]] = {}
+    if ckpt_path.is_file():
+        per_slice = json.loads(ckpt_path.read_text(encoding="utf-8"))
+
+    started_by_run = False
+    server_stopped = False
+    try:
+        pending = [s for s in specs if not per_slice.get(s["key"], {}).get("complete")]
+        if pending and not mgr.is_healthy():
+            mgr.start()
+            started_by_run = bool(getattr(mgr, "owned_process", True))
+
+        for spec in specs:
+            skey = spec["key"]
+            if per_slice.get(skey, {}).get("complete"):
+                continue
+            clone_base = clones_dir / skey
+            if clone_base.exists():
+                existing = sorted(clone_base.glob(f"{skey}-*/{skey}"))
+                clone = (
+                    existing[0]
+                    if existing
+                    else prepare_slice(
+                        Path(books) / spec["book"], clone_base, spec, locks
+                    )
+                )
+            else:
+                clone = prepare_slice(
+                    Path(books) / spec["book"], clone_base, spec, locks
+                )
+
+            chapters, init_tail, style, locked_terms = _load_slice_chapters(clone, spec)
+            slice_cids = [cid for cid, _ in chapters]
+            s_labels = dict((presealed_labels or {}).get(skey) or {})
+            for cid, raw in chapters:
+                if cid not in s_labels:
+                    lbl, _u, _e = _label_source_chapter(
+                        cid, raw, agy_call=agy_call, model=models["escalation"]
+                    )
+                    s_labels[cid] = lbl
+            _save_private(
+                private_dir, f"{skey}-labels.json", json.dumps(s_labels, indent=2)
+            )
+
+            cjk_total = sum(count_cjk_chars(raw) for _, raw in chapters)
+            a_texts: dict[int, str] = {}
+            l0_texts: dict[int, str] = {}
+            l_texts: dict[int, str] = {}
+            h_texts: dict[int, str] = {}
+            tok_a = unk_a = tok_e = unk_e = qa_err_count = 0
+            sec_a = sec_l0 = sec_e = 0.0
+
+            if use_orchestrator:
+                # 1. Pure agy (A)
+                br_a = _prepare_orchestrator_branch_clone(
+                    clone, clones_dir / skey / "branch-A"
+                )
+                rid_a = str(uuid4())
+                t0 = time.monotonic()
+                out_a = BookOrchestrator().start(
+                    OrchestratorConfig(
+                        run_id=rid_a,
+                        workspace_root=br_a,
+                        engine="agy",
+                        requested_engine="agy",
+                        effective_engine="agy",
+                        seed_chapters=0,
+                        start_at="translate",
+                        stop_after="translate",
+                        global_model=models["global"],
+                        translation_model=models["translation"],
+                        escalation_model=models["escalation"],
+                        llama_autostart=False,
+                    )
+                )
+                wall_a = time.monotonic() - t0
+                if out_a.status != "completed":
+                    raise RuntimeError(f"A failed on {skey}: {out_a.status}")
+                tok_a, unk_a, sec_a = _read_orchestrator_run_telemetry(
+                    br_a, rid_a, wall_fallback=wall_a
+                )
+                a_texts = _load_branch_translations(br_a, slice_cids)
+
+                # 2. Legacy hybrid (L0)
+                br_l0 = _prepare_orchestrator_branch_clone(
+                    clone, clones_dir / skey / "branch-L0"
+                )
+                rid_l0 = str(uuid4())
+                t0 = time.monotonic()
+                out_l0 = BookOrchestrator().start(
+                    OrchestratorConfig(
+                        run_id=rid_l0,
+                        workspace_root=br_l0,
+                        engine="hybrid",
+                        requested_engine="hybrid",
+                        effective_engine="hybrid",
+                        hybrid_quality_profile="legacy",
+                        hybrid_quality_revision="legacy-v2112",
+                        hybrid_glossary_mode=llama_cfg["hybrid_glossary_mode"],
+                        seed_chapters=0,
+                        start_at="translate",
+                        stop_after="translate",
+                        global_model=models["global"],
+                        translation_model=models["translation"],
+                        escalation_model=models["escalation"],
+                        llama_url=llama_cfg["base_url"],
+                        llama_model=llama_cfg["llama_model"],
+                        llama_autostart=False,
+                    )
+                )
+                wall_l0 = time.monotonic() - t0
+                if out_l0.status != "completed":
+                    raise RuntimeError(f"L0 failed on {skey}: {out_l0.status}")
+                _tl0, _ul0, sec_l0 = _read_orchestrator_run_telemetry(
+                    br_l0, rid_l0, wall_fallback=wall_l0
+                )
+                l0_texts = _load_branch_translations(br_l0, slice_cids)
+
+                # 3. Easy-v1 (translate -> L/H0, qa -> H)
+                br_e = _prepare_orchestrator_branch_clone(
+                    clone, clones_dir / skey / "branch-easy"
+                )
+                rid_e1 = str(uuid4())
+                t0 = time.monotonic()
+                out_e1 = BookOrchestrator().start(
+                    OrchestratorConfig(
+                        run_id=rid_e1,
+                        workspace_root=br_e,
+                        engine="hybrid",
+                        requested_engine="hybrid",
+                        effective_engine="hybrid",
+                        hybrid_quality_profile="easy",
+                        hybrid_quality_revision="easy-v1",
+                        hybrid_glossary_mode="local",
+                        seed_chapters=0,
+                        start_at="translate",
+                        stop_after="translate",
+                        global_model=models["global"],
+                        translation_model=models["translation"],
+                        escalation_model=models["escalation"],
+                        llama_url=llama_cfg["base_url"],
+                        llama_model=llama_cfg["llama_model"],
+                        llama_autostart=False,
+                    )
+                )
+                wall_e1 = time.monotonic() - t0
+                if out_e1.status != "completed":
+                    raise RuntimeError(
+                        f"easy translate failed on {skey}: {out_e1.status}"
+                    )
+                tok_e1, unk_e1, sec_e1 = _read_orchestrator_run_telemetry(
+                    br_e, rid_e1, wall_fallback=wall_e1
+                )
+                l_texts = _load_branch_translations(br_e, slice_cids)
+                _prune_predecessor_for_slice_qa(br_e, int(spec["predecessor"]))
+
+                rid_e2 = str(uuid4())
+                t0 = time.monotonic()
+                out_e2 = BookOrchestrator().start(
+                    OrchestratorConfig(
+                        run_id=rid_e2,
+                        workspace_root=br_e,
+                        engine="hybrid",
+                        requested_engine="hybrid",
+                        effective_engine="hybrid",
+                        hybrid_quality_profile="easy",
+                        hybrid_quality_revision="easy-v1",
+                        qa_repair="auto",
+                        auto_approve=True,
+                        seed_chapters=0,
+                        start_at="qa",
+                        stop_after="qa",
+                        global_model=models["global"],
+                        translation_model=models["translation"],
+                        escalation_model=models["escalation"],
+                        llama_autostart=False,
+                    )
+                )
+                wall_e2 = time.monotonic() - t0
+                if out_e2.status not in ("completed", "paused") and not (
+                    out_e2.status == "blocked" and out_e2.error_code == "needs_repair"
+                ):
+                    raise RuntimeError(f"easy qa failed on {skey}: {out_e2.status}")
+                qa_rep_p = br_e / "reports" / "qa-report.yaml"
+                if qa_rep_p.is_file():
+                    qa_rep_d = (
+                        yaml.safe_load(qa_rep_p.read_text(encoding="utf-8")) or {}
+                    )
+                    slice_set = set(slice_cids)
+                    qa_err_count = sum(
+                        1
+                        for f in (qa_rep_d.get("findings") or [])
+                        if isinstance(f, dict)
+                        and str(f.get("severity") or "").lower() == "error"
+                        and int(f.get("chapter_id", -1)) in slice_set
+                    )
+                tok_e2, unk_e2, sec_e2 = _read_orchestrator_run_telemetry(
+                    br_e, rid_e2, wall_fallback=wall_e2
+                )
+                h_texts = _load_branch_translations(br_e, slice_cids)
+                tok_e = tok_e1 + tok_e2
+                unk_e = unk_e1 + unk_e2
+                sec_e = sec_e1 + sec_e2
+            else:
+                for cid, raw in chapters:
+                    vi_a, u_a, el_a = agy_call(
+                        f"Dịch chương {cid}:\n\n{raw}",
+                        model=models["translation"],
+                        phase=f"A_ch{cid}",
+                    )
+                    a_texts[cid] = vi_a
+                    t_a = inclusive_tokens(u_a)
+                    if t_a is None:
+                        unk_a += 1
+                    else:
+                        tok_a += t_a
+                    sec_a += el_a
+
+                    t0 = time.monotonic()
+                    r_l0 = local.translate_text(
+                        chapter_id=cid,
+                        style_data=style,
+                        glossary_context_text="",
+                        prev_tail_text="",
+                        raw_text=raw,
+                    )
+                    sec_l0 += max(0.01, time.monotonic() - t0)
+                    l0_texts[cid] = normalize_cjk_punctuation(r_l0.content)
+
+                    t0 = time.monotonic()
+                    r_e = local._chat_complete(  # noqa: SLF001
+                        [{"role": "user", "content": raw}]
+                    )
+                    sec_e += max(0.01, time.monotonic() - t0)
+                    l_texts[cid] = normalize_cjk_punctuation(r_e.content)
+                    h_texts[cid] = l_texts[cid]
+
+                # Single batched QA turn on mocked path
+                _, u_qa, el_qa = agy_call(
+                    f"QA batch {skey}",
+                    model=models["escalation"],
+                    phase=f"final_qa_batch_{skey}_1",
+                )
+                t_q = inclusive_tokens(u_qa)
+                if t_q is None:
+                    unk_e += 1
+                else:
+                    tok_e += t_q
+                sec_e += el_qa
+
+            for cid in slice_cids:
+                _save_private(private_dir, f"{skey}/A/ch-{cid:04d}.txt", a_texts[cid])
+                _save_private(private_dir, f"{skey}/L0/ch-{cid:04d}.txt", l0_texts[cid])
+                _save_private(private_dir, f"{skey}/L/ch-{cid:04d}.txt", l_texts[cid])
+                _save_private(private_dir, f"{skey}/H/ch-{cid:04d}.txt", h_texts[cid])
+
+            chapter_grades: dict[str, Any] = {}
+            for cid, raw in chapters:
+                seed = int(
+                    sha256(f"{seed_prefix}-{skey}-{cid}".encode()).hexdigest(), 16
+                ) % (2**31)
+                graded = _grade_single_blind(
+                    cid,
+                    raw,
+                    s_labels[cid],
+                    {
+                        "L0": l0_texts[cid],
+                        "A": a_texts[cid],
+                        "L": l_texts[cid],
+                        "H": h_texts[cid],
+                    },
+                    agy_call=agy_call,
+                    first_model=models["escalation"],
+                    second_model=models["global"],
+                    judge_model=models["global"],
+                    seed=seed,
+                    glossary_text=_format_glossary_text(locked_terms, raw),
+                )
+                chapter_grades[str(cid)] = {
+                    "label": s_labels[cid],
+                    "brackets_ok": _check_brackets_ok(raw, h_texts[cid]),
+                    "grades": graded,
+                }
+
+            per_slice[skey] = {
+                "book": spec["book"],
+                "group": spec["group"],
+                "complete": True,
+                "cjk": cjk_total,
+                "tok_a": tok_a,
+                "unk_a": unk_a,
+                "sec_a": sec_a,
+                "sec_l0": sec_l0,
+                "tok_e": tok_e,
+                "unk_e": unk_e,
+                "sec_e": sec_e,
+                "qa_errors": qa_err_count,
+                "chapters": chapter_grades,
+            }
+            atomic_write_text(
+                ckpt_path, json.dumps(per_slice, indent=2, sort_keys=True)
+            )
+    finally:
+        if started_by_run:
+            try:
+                mgr.stop()
+                server_stopped = True
+            except Exception:
+                server_stopped = False
+    return per_slice, started_by_run, (server_stopped if started_by_run else True)
+
+
+def _summarize_slice_subset(
+    slice_rows: list[dict[str, Any]],
+    *,
+    expected_chapters: int,
+    router_choice: str = "hybrid",
+) -> dict[str, Any]:
+    a_scores: list[float] = []
+    l_scores: list[float] = []
+    h_scores: list[float] = []
+    l0_scores: list[float] = []
+    errors = agy_errors = failed_notes = brackets_failed = qa_errors = 0
+    tot_cjk = tot_tok_a = tot_tok_e = tot_unk_e = 0
+    tot_sec_l0 = tot_sec_e = 0.0
+    ch_count = 0
+    incomplete = False
+    for row in slice_rows:
+        tot_cjk += int(row.get("cjk", 0))
+        tot_tok_a += int(row.get("tok_a", 0))
+        tot_tok_e += int(row.get("tok_e", 0))
+        tot_unk_e += int(row.get("unk_e", 0))
+        tot_sec_l0 += float(row.get("sec_l0", 0.0))
+        tot_sec_e += float(row.get("sec_e", 0.0))
+        qa_errors += int(row.get("qa_errors", 0))
+        for _cid_s, c_obj in sorted((row.get("chapters") or {}).items()):
+            ch_count += 1
+            lbl = c_obj.get("label", "prose")
+            gs = c_obj.get("grades") or {}
+            if lbl == "author_note":
+                gh = gs.get("H") or {}
+                if gh.get("status") != "note_checked" or not gh.get("note_passed"):
+                    failed_notes += 1
+                continue
+            ga_obj = gs.get("A") or {}
+            gl_obj = gs.get("L") or {}
+            gh_obj = gs.get("H") or {}
+            gl0_obj = gs.get("L0") or {}
+            if (
+                ga_obj.get("score") is None
+                or gl_obj.get("score") is None
+                or gh_obj.get("score") is None
+            ):
+                incomplete = True
+            else:
+                a_scores.append(float(ga_obj["score"]))
+                l_scores.append(float(gl_obj["score"]))
+                h_scores.append(float(gh_obj["score"]))
+                if gl0_obj.get("score") is not None:
+                    l0_scores.append(float(gl0_obj["score"]))
+            errors += int(gh_obj.get("errors", 0))
+            agy_errors += int(ga_obj.get("errors", 0))
+            if gh_obj.get("brackets_ok") is False or c_obj.get("brackets_ok") is False:
+                brackets_failed += 1
+
+    cost_ratio = ratio_of_sums([float(tot_tok_e)], [float(max(1, tot_tok_a))])
+    l0_speed = tot_cjk / max(0.001, tot_sec_l0)
+    e_speed = tot_cjk / max(0.001, tot_sec_e)
+    is_complete = (not incomplete) and ch_count == expected_chapters
+    return {
+        "router_choice": router_choice,
+        "local": fmean(l_scores) if l_scores else None,
+        "hybrid": fmean(h_scores) if h_scores else None,
+        "agy": fmean(a_scores) if a_scores else None,
+        "L0_mean": fmean(l0_scores) if l0_scores else None,
+        "cost_ratio": cost_ratio,
+        "throughput_ratio": e_speed / max(0.001, l0_speed),
+        "errors": errors,
+        "agy_errors": agy_errors,
+        "failed_notes": failed_notes,
+        "qa_errors": qa_errors,
+        "brackets_failed": brackets_failed,
+        "complete": is_complete,
+        "local_status": "ok" if is_complete else "not_measured",
+        "unknown_usage": tot_unk_e,
+        "total_tokens": tot_tok_e,
+        "agy_tokens": tot_tok_a,
+        "active_seconds": round(tot_sec_e, 2),
+        "l0_active_seconds": round(tot_sec_l0, 2),
+    }
+
+
+def run_eval_and_cross(
+    root: Path,
+    books: Path,
+    *,
+    env_file: Path | None = None,
+    llama_manager: Any = None,
+    llama_runner: Any = None,
+    agy_runner: Any = None,
+    agy_call_override: Callable[..., tuple[str, dict[str, int] | None, float]]
+    | None = None,
+    quota_guard: UltraQuotaGuard | None = None,
+) -> dict[str, Any]:
+    """Run Task 27 eval (15) + cross (15) with pre-score router decisions and per-book gating."""
+    out_root = Path(root)
+    locks = _load_locks_file(out_root)
+    require_open("eval", locks)
+    require_open("cross", locks)
+
+    cal_data = json.loads((out_root / "calibration.json").read_text(encoding="utf-8"))
+    llama_cfg = _load_llama_settings(env_file)
+    models = _load_agy_models(env_file)
+    guard = quota_guard or UltraQuotaGuard(floor_5h=0.10, floor_weekly=0.10)
+    eval_dir = out_root / "eval"
+    scratch_ws = eval_dir / "scratch"
+    scratch_ws.mkdir(parents=True, exist_ok=True)
+
+    mgr = llama_manager or LlamaServerManager(
+        base_url=llama_cfg["base_url"],
+        llama_bin=llama_cfg["llama_bin"],
+        llama_model=llama_cfg["llama_model"],
+        llama_mtp_model=llama_cfg["llama_mtp_model"],
+        llama_lora=llama_cfg["llama_lora"],
+        n_cpu_moe=llama_cfg["n_cpu_moe"],
+        ctx_size=16384,
+        autostart=True,
+        log_path=eval_dir / "llama-server.log",
+    )
+    local = llama_runner or LlamaServerRunner(
+        base_url=llama_cfg["base_url"],
+        llama_model=llama_cfg["llama_model"],
+        ctx_size=16384,
+        enable_cjk_logit_bias=True,
+    )
+    agy = agy_runner or AgyRunner()
+
+    def _agy_call(
+        prompt: str, *, model: str, phase: str, timeout_seconds: int | None = None
+    ) -> tuple[str, dict[str, int] | None, float]:
+        if agy_call_override is not None:
+            return agy_call_override(prompt, model=model, phase=phase)
+        if guard is not None and hasattr(guard, "check"):
+            q_dec = guard.check(model)
+            if getattr(q_dec, "action", "proceed") != "proceed":
+                raise RuntimeError(f"quota_paused:{q_dec.action}:{q_dec.reason}")
+        return _default_agy_call(
+            agy,
+            scratch_ws,
+            prompt,
+            model=model,
+            phase=phase,
+            timeout_seconds=timeout_seconds,
+        )
+
+    eval_specs = [s for s in suite() if s["group"] == "eval"]
+    cross_specs = [s for s in suite() if s["group"] == "cross"]
+    all_specs = [*eval_specs, *cross_specs]
+
+    # Pre-score router decisions BEFORE any slice generation or blind grading
+    by_book: dict[str, list[dict[str, Any]]] = {}
+    for s in all_specs:
+        by_book.setdefault(s["book"], []).append(s)
+    rd_path = out_root / "router_decisions.json"
+    router_decisions: dict[str, dict[str, Any]] = (
+        json.loads(rd_path.read_text(encoding="utf-8")) if rd_path.is_file() else {}
+    )
+    for book, b_specs in by_book.items():
+        if book not in router_decisions:
+            router_decisions[book] = _decide_book_route(
+                books,
+                book,
+                b_specs,
+                anchors=cal_data.get("anchors"),
+                locks=locks,
+                agy_call=_agy_call,
+                local=local,
+                models=models,
+            )
+    atomic_write_text(rd_path, json.dumps(router_decisions, indent=2, sort_keys=True))
+
+    use_orchestrator = agy_call_override is None and llama_runner is None
+    per_slice, started_by_run, server_stopped = _run_slices_stage(
+        stage_dir=eval_dir,
+        specs=all_specs,
+        books=books,
+        locks=locks,
+        models=models,
+        llama_cfg=llama_cfg,
+        mgr=mgr,
+        local=local,
+        agy_call=_agy_call,
+        use_orchestrator=use_orchestrator,
+        seed_prefix="v2120-eval",
+    )
+
+    eval_rows = [per_slice[s["key"]] for s in eval_specs]
+    eval_metrics = _summarize_slice_subset(
+        eval_rows,
+        expected_chapters=15,
+        router_choice=router_decisions[GOU_ZAI]["router_choice"],
+    )
+    eval_metrics["commit_sha"] = _git_head_sha()
+    eval_metrics["completed_at"] = datetime.now(UTC).isoformat()
+    atomic_write_text(
+        out_root / "eval_metrics.json",
+        json.dumps(eval_metrics, indent=2, sort_keys=True),
+    )
+
+    cross_books_metrics: dict[str, dict[str, Any]] = {}
+    for s in cross_specs:
+        b = s["book"]
+        cross_books_metrics[b] = _summarize_slice_subset(
+            [per_slice[s["key"]]],
+            expected_chapters=5,
+            router_choice=router_decisions[b]["router_choice"],
+        )
+    cross_metrics = {
+        "books": cross_books_metrics,
+        "commit_sha": _git_head_sha(),
+        "completed_at": datetime.now(UTC).isoformat(),
+    }
+    atomic_write_text(
+        out_root / "cross_metrics.json",
+        json.dumps(cross_metrics, indent=2, sort_keys=True),
+    )
+
+    gm_path = out_root / "group_metrics.json"
+    gm = json.loads(gm_path.read_text(encoding="utf-8")) if gm_path.is_file() else {}
+    gm["eval"] = eval_metrics
+    gm["cross"] = cross_metrics
+    atomic_write_text(gm_path, json.dumps(gm, indent=2, sort_keys=True))
+
+    dec = release_decision(gm)
+    if dec["main_45_pass"]:
+        locks["continuous_open"] = True
+        atomic_write_text(
+            out_root / "locks.json", json.dumps(locks, indent=2, sort_keys=True)
+        )
+
+    return {
+        "eval": eval_metrics,
+        "cross": cross_metrics,
+        "router_decisions": router_decisions,
+        "decision": dec,
+        "server_started_by_run": started_by_run,
+        "server_stopped": server_stopped,
+    }
+
+
+def run_continuous_40(
+    root: Path,
+    books: Path,
+    *,
+    env_file: Path | None = None,
+    llama_manager: Any = None,
+    llama_runner: Any = None,
+    agy_runner: Any = None,
+    agy_call_override: Callable[..., tuple[str, dict[str, int] | None, float]]
+    | None = None,
+    quota_guard: UltraQuotaGuard | None = None,
+) -> dict[str, Any]:
+    """Run Task 27 continuous 40-chapter acceptance (1100..1139) after main 45 passes."""
+    out_root = Path(root)
+    locks = _load_locks_file(out_root)
+    if not (locks.get("continuous_open") is True and locks.get("freeze_digest")):
+        raise PermissionError(
+            "continuous 40-chapter set is sealed until main 45 passes"
+        )
+
+    sealed_book, sealed_lo, sealed_hi = SEALED_CONTINUOUS_RANGE
+    man_path = out_root / "manifest.json"
+    if man_path.is_file():
+        man = json.loads(man_path.read_text(encoding="utf-8"))
+        expected_digest = man.get("sealed_continuous_meta_digest")
+        st_raw = (
+            yaml.safe_load(
+                (Path(books) / sealed_book / "state.yaml").read_text(encoding="utf-8")
+            )
+            or {}
+        )
+        st_by_id = {int(r["chapter_id"]): r for r in (st_raw.get("chapters") or [])}
+        actual_hashes = {
+            cid: (st_by_id.get(cid, {}).get("raw") or {}).get("sha256")
+            for cid in range(sealed_lo, sealed_hi + 1)
+        }
+        if expected_digest and digest(actual_hashes) != expected_digest:
+            raise ValueError("sealed continuous metadata digest mismatch")
+
+    llama_cfg = _load_llama_settings(env_file)
+    models = _load_agy_models(env_file)
+    guard = quota_guard or UltraQuotaGuard(floor_5h=0.10, floor_weekly=0.10)
+    cont_dir = out_root / "continuous"
+    scratch_ws = cont_dir / "scratch"
+    scratch_ws.mkdir(parents=True, exist_ok=True)
+
+    mgr = llama_manager or LlamaServerManager(
+        base_url=llama_cfg["base_url"],
+        llama_bin=llama_cfg["llama_bin"],
+        llama_model=llama_cfg["llama_model"],
+        llama_mtp_model=llama_cfg["llama_mtp_model"],
+        llama_lora=llama_cfg["llama_lora"],
+        n_cpu_moe=llama_cfg["n_cpu_moe"],
+        ctx_size=16384,
+        autostart=True,
+        log_path=cont_dir / "llama-server.log",
+    )
+    local = llama_runner or LlamaServerRunner(
+        base_url=llama_cfg["base_url"],
+        llama_model=llama_cfg["llama_model"],
+        ctx_size=16384,
+        enable_cjk_logit_bias=True,
+    )
+    agy = agy_runner or AgyRunner()
+
+    def _agy_call(
+        prompt: str, *, model: str, phase: str, timeout_seconds: int | None = None
+    ) -> tuple[str, dict[str, int] | None, float]:
+        if agy_call_override is not None:
+            return agy_call_override(prompt, model=model, phase=phase)
+        if guard is not None and hasattr(guard, "check"):
+            q_dec = guard.check(model)
+            if getattr(q_dec, "action", "proceed") != "proceed":
+                raise RuntimeError(f"quota_paused:{q_dec.action}:{q_dec.reason}")
+        return _default_agy_call(
+            agy,
+            scratch_ws,
+            prompt,
+            model=model,
+            phase=phase,
+            timeout_seconds=timeout_seconds,
+        )
+
+    cont_spec = next(s for s in suite() if s["group"] == "continuous")
+    # Seal source-only labels BEFORE opening continuous reads for generation
+    cat_raw = (
+        yaml.safe_load(
+            (Path(books) / sealed_book / "chapters.yaml").read_text(encoding="utf-8")
+        )
+        or {}
+    )
+    cat_by_id = {int(e["chapter_id"]): e for e in (cat_raw.get("chapters") or [])}
+    lbl_file = cont_dir / "private" / "continuous-labels.json"
+    sealed_labels: dict[int, str] = (
+        {int(k): v for k, v in json.loads(lbl_file.read_text(encoding="utf-8")).items()}
+        if lbl_file.is_file()
+        else {}
+    )
+    for cid in range(sealed_lo, sealed_hi + 1):
+        if cid not in sealed_labels:
+            raw_txt = (
+                Path(books) / sealed_book / "raw" / str(cat_by_id[cid]["raw_filename"])
+            ).read_text(encoding="utf-8")
+            lbl, _u, _e = _label_source_chapter(
+                cid, raw_txt, agy_call=_agy_call, model=models["escalation"]
+            )
+            sealed_labels[cid] = lbl
+    _save_private(
+        cont_dir / "private",
+        "continuous-labels.json",
+        json.dumps({str(k): v for k, v in sorted(sealed_labels.items())}, indent=2),
+    )
+    locks["continuous_labels_sealed"] = True
+    atomic_write_text(
+        out_root / "locks.json", json.dumps(locks, indent=2, sort_keys=True)
+    )
+    require_open("continuous", locks)
+
+    use_orchestrator = agy_call_override is None and llama_runner is None
+    per_slice, started_by_run, server_stopped = _run_slices_stage(
+        stage_dir=cont_dir,
+        specs=[cont_spec],
+        books=books,
+        locks=locks,
+        models=models,
+        llama_cfg=llama_cfg,
+        mgr=mgr,
+        local=local,
+        agy_call=_agy_call,
+        use_orchestrator=use_orchestrator,
+        seed_prefix="v2120-continuous",
+        presealed_labels={cont_spec["key"]: sealed_labels},
+    )
+    cont_metrics = _summarize_slice_subset(
+        [per_slice[cont_spec["key"]]],
+        expected_chapters=40,
+        router_choice="hybrid",
+    )
+    cont_metrics["commit_sha"] = _git_head_sha()
+    cont_metrics["completed_at"] = datetime.now(UTC).isoformat()
+    cont_metrics["server_started_by_run"] = started_by_run
+    cont_metrics["server_stopped"] = server_stopped
+    atomic_write_text(
+        out_root / "continuous_metrics.json",
+        json.dumps(cont_metrics, indent=2, sort_keys=True),
+    )
+
+    gm_path = out_root / "group_metrics.json"
+    gm = json.loads(gm_path.read_text(encoding="utf-8")) if gm_path.is_file() else {}
+    gm["continuous"] = cont_metrics
+    atomic_write_text(gm_path, json.dumps(gm, indent=2, sort_keys=True))
+    return cont_metrics

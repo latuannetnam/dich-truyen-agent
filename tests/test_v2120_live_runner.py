@@ -1216,3 +1216,353 @@ def test_run_dev_15_reuse_baselines_refresh_l0_keeps_a_and_regenerates_l0_and_ea
     finally:
         if bench_root.exists():
             shutil.rmtree(bench_root, ignore_errors=True)
+
+
+def _make_group_books(base: Path, groups: tuple[str, ...]) -> Path:
+    from tools.hybrid_benchmark.v2120.manifest import suite as _suite
+
+    by_book: dict[str, set[int]] = {}
+    snaps: dict[str, set[int]] = {}
+    for s in _suite():
+        if s["group"] not in groups:
+            continue
+        b = s["book"]
+        by_book.setdefault(b, set()).add(int(s["predecessor"]))
+        by_book[b].update(range(int(s["start"]), int(s["end"]) + 1))
+        snaps.setdefault(b, set()).add(int(s["snapshot"]))
+
+    for book, ids in by_book.items():
+        bdir = base / book
+        (bdir / "raw").mkdir(parents=True, exist_ok=True)
+        (bdir / "translations").mkdir(parents=True, exist_ok=True)
+        (bdir / "checkpoints" / "glossary-snapshots").mkdir(parents=True, exist_ok=True)
+        (bdir / "book.yaml").write_text(
+            f"book_slug: {book}\ntitle: Test\nsource_url: http://example.com/{book}\n",
+            encoding="utf-8",
+        )
+        (bdir / "style.yaml").write_text(
+            "name: tien_hiep\ndescription: Tiên hiệp\ntone: archaic\n",
+            encoding="utf-8",
+        )
+        for sn in snaps.get(book, ()):
+            (
+                bdir / "checkpoints" / "glossary-snapshots" / f"chapter-{sn:04d}.yaml"
+            ).write_text(
+                yaml.safe_dump({"schema_version": 1, "terms": {}}), encoding="utf-8"
+            )
+        cat_rows = []
+        state_rows = []
+        for cid in sorted(ids):
+            rf = bdir / "raw" / f"chuong-{cid:04d}.txt"
+            tf = bdir / "translations" / f"chuong-{cid:04d}.txt"
+            rf.write_text(f"第{cid}章\n林青走进山门。", encoding="utf-8")
+            tf.write_text(f"# Chương {cid}: T\n\nLâm Thanh bước vào.", encoding="utf-8")
+            cat_rows.append(
+                {
+                    "chapter_id": cid,
+                    "slug": f"chuong-{cid:04d}",
+                    "source_url": f"http://example.com/{cid}",
+                    "original_title": f"C{cid}",
+                    "raw_filename": rf.name,
+                    "translation_filename": tf.name,
+                }
+            )
+            state_rows.append(
+                {
+                    "chapter_id": cid,
+                    "raw": {
+                        "status": "completed",
+                        "canonical_path": f"raw/{rf.name}",
+                        "sha256": sha256_file(rf),
+                    },
+                    "translation": {
+                        "status": "completed",
+                        "canonical_path": f"translations/{tf.name}",
+                        "sha256": sha256_file(tf),
+                    },
+                }
+            )
+        (bdir / "chapters.yaml").write_text(
+            yaml.safe_dump({"schema_version": 1, "chapters": cat_rows}),
+            encoding="utf-8",
+        )
+        (bdir / "state.yaml").write_text(
+            yaml.safe_dump({"schema_version": 1, "chapters": state_rows}),
+            encoding="utf-8",
+        )
+    return base
+
+
+def test_run_dev_15_records_agy_errors_and_resumes_completed_checkpoint_without_gpu(
+    tmp_path: Path,
+):
+    books = _make_dev_books(tmp_path / "books")
+    bench_root = (
+        PROJECT_ROOT / ".tmp-bench" / "v2120" / f"_pytest-agyerr-{tmp_path.name}"
+    )
+    bench_root.mkdir(parents=True, exist_ok=True)
+    (bench_root / "calibration.json").write_text(
+        json.dumps(
+            {
+                "separates_anchors": True,
+                "digest": "cal-d",
+                "model_fingerprint": {"model": "mock"},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    def fake_agy(prompt: str, *, model: str, phase: str):
+        if phase.startswith("A_ch"):
+            return (
+                "# Chương 1: T\n\nBản A duy nhất.",
+                {"input_tokens": 3000, "cache_read_tokens": 0, "output_tokens": 1000},
+                0.5,
+            )
+        usage = {"input_tokens": 500, "cache_read_tokens": 0, "output_tokens": 250}
+        if phase.startswith("label_ch"):
+            cid = int(phase.split("ch")[1])
+            lbl = "author_note" if cid == 1453 else "prose"
+            return json.dumps({"chapter_id": cid, "label": lbl}), usage, 0.05
+        if phase.startswith("final_qa_batch_"):
+            return json.dumps({"chapters": {}}), usage, 0.0
+        if phase.startswith("blind_"):
+            if "thông báo/lời tác giả" in prompt:
+                note_ok = {k: True for k in NOTE_CHECKS}
+                return (
+                    json.dumps({"ratings": {f"text-{i}": note_ok for i in range(6)}}),
+                    usage,
+                    0.05,
+                )
+            # Give ch 4: A gets 2 errors, H gets 1 error (paired non-inferiority: 1 <= 2 -> PASS!)
+            is_ch4 = phase.endswith("_ch4")
+            ratings = {}
+            cands = json.loads(
+                prompt.split("<candidates>\n")[1].split("\n</candidates>")[0]
+            )
+            for k, txt in cands.items():
+                if is_ch4 and "Bản A duy nhất" in txt:
+                    ratings[k] = {
+                        "values": [9.0] * 5,
+                        "errors": 2,
+                        "findings": [
+                            "[major_mistranslation@s1] a",
+                            "[major_mistranslation@s2] b",
+                        ],
+                        "brackets_ok": True,
+                    }
+                elif is_ch4:
+                    ratings[k] = {
+                        "values": [8.4] * 5,
+                        "errors": 1,
+                        "findings": ["[major_mistranslation@s2] h"],
+                        "brackets_ok": True,
+                    }
+                else:
+                    ratings[k] = {
+                        "values": [8.6] * 5,
+                        "errors": 0,
+                        "findings": [],
+                        "brackets_ok": True,
+                    }
+            return json.dumps({"ratings": ratings}), usage, 0.05
+        return "# Chương 1: T\n\nLâm Thanh bước vào sơn môn.", usage, 0.2
+
+    class PacedLocal(FakeLocalRunner):
+        def translate_text(self, *, chapter_id: int, **_kwargs):
+            import time as _t
+
+            _t.sleep(0.01)
+            return super().translate_text(chapter_id=chapter_id, **_kwargs)
+
+    try:
+        r1 = run_dev_15(
+            bench_root,
+            books,
+            llama_manager=FakeLlamaManager(),
+            llama_runner=PacedLocal(),
+            agy_call_override=fake_agy,
+            quota_guard=SimpleNamespace(
+                check=lambda _m: SimpleNamespace(action="proceed", reason="ok")
+            ),
+        )
+        assert r1["errors"] == 1
+        assert r1["agy_errors"] == 2
+        assert r1["passed"] is True
+        assert r1["winning_mode"] == "selective"
+
+        # Resuming already-completed dev checkpoint MUST NOT start llama-server or call agy
+        mgr2 = FakeLlamaManager()
+
+        def forbid_agy(*_a, **_kw):
+            raise AssertionError("must not call agy when all slices completed")
+
+        r2 = run_dev_15(
+            bench_root,
+            books,
+            llama_manager=mgr2,
+            llama_runner=FakeLocalRunner(),
+            agy_call_override=forbid_agy,
+            quota_guard=SimpleNamespace(
+                check=lambda _m: SimpleNamespace(action="proceed", reason="ok")
+            ),
+        )
+        assert mgr2.started == 0
+        assert r2["passed"] is True
+        assert r2["errors"] == 1
+        assert r2["agy_errors"] == 2
+    finally:
+        if bench_root.exists():
+            shutil.rmtree(bench_root, ignore_errors=True)
+
+
+def test_run_eval_and_cross_and_continuous_40_mocked(tmp_path: Path):
+    from dich_truyen_agent.orchestrator.difficulty import fit_anchors
+    from dich_truyen_agent.orchestrator.difficulty_features import extract_windows
+    from tools.hybrid_benchmark.v2120.evidence import digest
+    from tools.hybrid_benchmark.v2120.live_runner import (
+        run_continuous_40,
+        run_eval_and_cross,
+    )
+    from tools.hybrid_benchmark.v2120.manifest import (
+        KHAI_CUC,
+        MO_RI,
+        SHU_SHI,
+    )
+
+    books = _make_group_books(tmp_path / "books", ("eval", "cross", "continuous"))
+    bench_root = PROJECT_ROOT / ".tmp-bench" / "v2120" / f"_pytest-t27-{tmp_path.name}"
+    bench_root.mkdir(parents=True, exist_ok=True)
+
+    # Minimal valid calibration anchors + freeze + locks
+    easy_w = extract_windows([(i, f"第{i}章\n林青走进山门。") for i in range(1, 21)])
+    hard_w = extract_windows(
+        [
+            (i, f"第{i}章\n是以老夫盖闻之乎者也，然则故而焉能不亦乐乎。")
+            for i in range(1, 21)
+        ]
+    )
+    anchors = fit_anchors(easy_w, hard_w, min_quartile_agreement=1)
+    (bench_root / "calibration.json").write_text(
+        json.dumps(
+            {
+                "separates_anchors": True,
+                "digest": "cal-d",
+                "anchors": anchors,
+                "model_fingerprint": {"model": "mock"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (bench_root / "freeze.json").write_text(
+        json.dumps({"freeze_digest": "fz-1", "qa_mode": "selective"}), encoding="utf-8"
+    )
+    (bench_root / "locks.json").write_text(
+        json.dumps({"eval_open": True, "freeze_digest": "fz-1"}), encoding="utf-8"
+    )
+    (bench_root / "group_metrics.json").write_text(
+        json.dumps(
+            {
+                "dev": {
+                    "complete": True,
+                    "local": 8.0,
+                    "hybrid": 8.4,
+                    "agy": 9.0,
+                    "cost_ratio": 0.12,
+                    "throughput_ratio": 0.95,
+                    "errors": 0,
+                    "agy_errors": 1,
+                    "failed_notes": 0,
+                    "qa_errors": 0,
+                    "brackets_failed": 0,
+                    "unknown_usage": 0,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Compute sealed_continuous_meta_digest matching books/GOU_ZAI/state.yaml
+    st_gz = yaml.safe_load((books / GOU_ZAI / "state.yaml").read_text("utf-8"))
+    st_by_id = {int(r["chapter_id"]): r for r in st_gz["chapters"]}
+    sealed_hashes = {
+        cid: (st_by_id[cid].get("raw") or {}).get("sha256") for cid in range(1100, 1140)
+    }
+    (bench_root / "manifest.json").write_text(
+        json.dumps({"sealed_continuous_meta_digest": digest(sealed_hashes)}),
+        encoding="utf-8",
+    )
+
+    def fake_agy(prompt: str, *, model: str, phase: str):
+        if phase.startswith("A_ch"):
+            return (
+                "# Chương 1: T\n\nBản A.",
+                {"input_tokens": 3000, "cache_read_tokens": 0, "output_tokens": 1000},
+                0.5,
+            )
+        usage = {"input_tokens": 200, "cache_read_tokens": 0, "output_tokens": 100}
+        if phase.startswith("label_ch"):
+            cid = int(phase.split("ch")[1])
+            return json.dumps({"chapter_id": cid, "label": "prose"}), usage, 0.01
+        if phase.startswith("probe_"):
+            return (
+                json.dumps({"score": 8.5, "errors": 0, "brackets_ok": True}),
+                usage,
+                0.01,
+            )
+        if phase.startswith("final_qa_batch_"):
+            return json.dumps({"chapters": {}}), usage, 0.0
+        if phase.startswith("blind_"):
+            rating = {
+                "values": [8.5] * 5,
+                "errors": 0,
+                "findings": [],
+                "brackets_ok": True,
+            }
+            return (
+                json.dumps({"ratings": {f"text-{i}": rating for i in range(6)}}),
+                usage,
+                0.01,
+            )
+        return "# Chương 1: T\n\nLâm Thanh bước vào.", usage, 0.1
+
+    try:
+        mgr1 = FakeLlamaManager()
+        ev_res = run_eval_and_cross(
+            bench_root,
+            books,
+            llama_manager=mgr1,
+            llama_runner=FakeLocalRunner(),
+            agy_call_override=fake_agy,
+            quota_guard=SimpleNamespace(
+                check=lambda _m: SimpleNamespace(action="proceed", reason="ok")
+            ),
+        )
+        assert mgr1.stopped == 1
+        assert (bench_root / "router_decisions.json").is_file()
+        assert (bench_root / "eval_metrics.json").is_file()
+        assert (bench_root / "cross_metrics.json").is_file()
+        assert set(ev_res["cross"]["books"].keys()) == {KHAI_CUC, MO_RI, SHU_SHI}
+        assert ev_res["decision"]["main_45_pass"] is True
+        locks_after = json.loads((bench_root / "locks.json").read_text("utf-8"))
+        assert locks_after["continuous_open"] is True
+
+        mgr2 = FakeLlamaManager()
+        c_res = run_continuous_40(
+            bench_root,
+            books,
+            llama_manager=mgr2,
+            llama_runner=FakeLocalRunner(),
+            agy_call_override=fake_agy,
+            quota_guard=SimpleNamespace(
+                check=lambda _m: SimpleNamespace(action="proceed", reason="ok")
+            ),
+        )
+        assert mgr2.stopped == 1
+        assert c_res["complete"] is True
+        assert (bench_root / "continuous_metrics.json").is_file()
+        locks_final = json.loads((bench_root / "locks.json").read_text("utf-8"))
+        assert locks_final["continuous_labels_sealed"] is True
+    finally:
+        if bench_root.exists():
+            shutil.rmtree(bench_root, ignore_errors=True)

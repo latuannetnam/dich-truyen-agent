@@ -98,6 +98,14 @@ def test_cli_matrix_and_books_overlap_guard(tmp_path: Path):
         encoding="utf-8",
     )
     assert main(["--root", str(root), "freeze"]) == 0
+    locks = json.loads((root / "locks.json").read_text(encoding="utf-8"))
+    assert locks["eval_open"] is True
+    assert locks["freeze_digest"]
+    gm = json.loads((root / "group_metrics.json").read_text(encoding="utf-8"))
+    assert "dev" in gm
+    # After freeze, eval opens to GPU confirmation (2) while continuous stays blocked (3)
+    assert main(["--root", str(root), "eval"]) == 2
+    assert main(["--root", str(root), "continuous"]) == 3
     assert main(["--root", str(root), "report"]) == 0
 
     # Overlapping protected books directory is blocked (3)

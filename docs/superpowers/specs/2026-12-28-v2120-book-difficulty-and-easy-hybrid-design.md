@@ -266,7 +266,8 @@ Chỉ sau receipt đạt của 45 chương mới ghi sự kiện mở continuous
 | Local sau sửa, trung bình chương văn xuôi | ≥7,5 | ≥8,0 |
 | Hybrid cuối | ≥8,0 | ≥8,5 |
 | Điểm A trừ H trên cùng tập | ≤1,0 | ≤0,5 |
-| Lỗi nghiêm trọng cuối, mất nội dung ngoặc, thông báo trượt, QA error | 0 | 0 |
+| Mất nội dung ngoặc, thông báo trượt, QA error | 0 | 0 |
+| Lỗi nghiêm trọng cuối trên H | ≤ lỗi của A trên cùng tập chấm mù | 0 |
 | Token cloud hybrid / A | ≤15% | ≤10% |
 | CJK/s so với L0 | ≥90% | ≥110% |
 

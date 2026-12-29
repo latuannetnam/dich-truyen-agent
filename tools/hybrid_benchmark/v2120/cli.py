@@ -21,7 +21,7 @@ from tools.hybrid_benchmark.v2120.manifest import (
     manifest_digest,
     suite,
 )
-from tools.hybrid_benchmark.v2120.score import passes
+from tools.hybrid_benchmark.v2120.score import passes, release_decision
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
 
@@ -179,8 +179,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_dev.add_argument("--reuse-baselines", action="store_true", default=False)
     p_dev.add_argument("--refresh-l0", action="store_true", default=False)
     sub.add_parser("freeze")
-    sub.add_parser("eval")
-    sub.add_parser("continuous")
+    p_eval = sub.add_parser("eval")
+    p_eval.add_argument("--books", type=Path, default=None)
+    p_eval.add_argument("--env-file", type=Path, default=None)
+    p_eval.add_argument("--confirm-gpu", action="store_true", default=False)
+    p_cont = sub.add_parser("continuous")
+    p_cont.add_argument("--books", type=Path, default=None)
+    p_cont.add_argument("--env-file", type=Path, default=None)
+    p_cont.add_argument("--confirm-gpu", action="store_true", default=False)
     sub.add_parser("report")
     return parser
 
@@ -314,6 +320,24 @@ def main(argv: list[str] | None = None) -> int:
                     "dev_metrics_digest": digest(dev_m),
                 },
             )
+            locks_updated = {
+                **locks,
+                "eval_open": True,
+                "freeze_digest": f_digest,
+            }
+            (root / "locks.json").write_text(
+                json.dumps(locks_updated, indent=2, sort_keys=True), encoding="utf-8"
+            )
+            gm_path = root / "group_metrics.json"
+            gm_data = (
+                json.loads(gm_path.read_text(encoding="utf-8"))
+                if gm_path.is_file()
+                else {}
+            )
+            gm_data["dev"] = dev_m
+            gm_path.write_text(
+                json.dumps(gm_data, indent=2, sort_keys=True), encoding="utf-8"
+            )
             print(json.dumps({"status": "ok", "freeze_digest": f_digest}))
             return 0
 
@@ -324,33 +348,81 @@ def main(argv: list[str] | None = None) -> int:
             except PermissionError as err:
                 print(json.dumps({"status": "blocked", "error": str(err)}))
                 return 3
+            if not getattr(args, "confirm_gpu", False):
+                print(
+                    json.dumps(
+                        {
+                            "status": "paused",
+                            "error_code": "gpu_confirmation_required",
+                            "stage": "eval",
+                        }
+                    )
+                )
+                return 2
+            if getattr(args, "books", None) is None:
+                print(
+                    json.dumps({"status": "blocked", "error_code": "missing_books_dir"})
+                )
+                return 3
+            from tools.hybrid_benchmark.v2120.live_runner import run_eval_and_cross
+
+            res = run_eval_and_cross(root, args.books, env_file=args.env_file)
+            dec = res.get("decision") or release_decision({})
             print(
                 json.dumps(
                     {
-                        "status": "paused",
-                        "error_code": "gpu_confirmation_required",
-                        "stage": "eval",
-                    }
+                        "status": "ok" if dec.get("main_45_pass") else "blocked",
+                        "main_45_pass": dec.get("main_45_pass"),
+                        "can_open_continuous": dec.get("can_open_continuous"),
+                        "failures": dec.get("failures"),
+                        "server_stopped": res.get("server_stopped"),
+                    },
+                    ensure_ascii=False,
                 )
             )
-            return 2
+            return 0 if dec.get("main_45_pass") else 3
 
         if stage == "continuous":
             try:
-                require_open("continuous", locks)
+                if not (
+                    locks.get("continuous_open") is True and locks.get("freeze_digest")
+                ):
+                    require_open("continuous", locks)
             except PermissionError as err:
                 print(json.dumps({"status": "blocked", "error": str(err)}))
                 return 3
+            if not getattr(args, "confirm_gpu", False):
+                print(
+                    json.dumps(
+                        {
+                            "status": "paused",
+                            "error_code": "gpu_confirmation_required",
+                            "stage": "continuous",
+                        }
+                    )
+                )
+                return 2
+            if getattr(args, "books", None) is None:
+                print(
+                    json.dumps({"status": "blocked", "error_code": "missing_books_dir"})
+                )
+                return 3
+            from tools.hybrid_benchmark.v2120.live_runner import run_continuous_40
+
+            res = run_continuous_40(root, args.books, env_file=args.env_file)
+            ok = passes(res)
             print(
                 json.dumps(
                     {
-                        "status": "paused",
-                        "error_code": "gpu_confirmation_required",
-                        "stage": "continuous",
-                    }
+                        "status": "ok" if ok else "blocked",
+                        "passed": ok,
+                        "complete": res.get("complete"),
+                        "server_stopped": res.get("server_stopped"),
+                    },
+                    ensure_ascii=False,
                 )
             )
-            return 2
+            return 0 if ok else 3
 
         if stage == "report":
             rel = release(root)

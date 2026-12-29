@@ -25,6 +25,7 @@ def metric_case():
         cost_ratio: float = 0.10,
         throughput_ratio: float = 1.0,
         errors: int = 0,
+        agy_errors: int | None = None,
         failed_notes: int = 0,
         qa_errors: int = 0,
         brackets_failed: int = 0,
@@ -33,7 +34,7 @@ def metric_case():
         local_status: str = "ok",
         router_choice: str = "hybrid",
     ) -> dict:
-        return {
+        out = {
             "local": local,
             "hybrid": hybrid,
             "agy": agy,
@@ -48,6 +49,9 @@ def metric_case():
             "local_status": local_status,
             "router_choice": router_choice,
         }
+        if agy_errors is not None:
+            out["agy_errors"] = agy_errors
+        return out
 
     return _build
 
@@ -166,3 +170,70 @@ def test_locks_receipts_and_late_qa_accounting(tmp_path: Path):
     rel = release(tmp_path)
     assert rel["frozen"] is True
     assert rel["freeze_digest"] == f_digest
+
+
+def test_paired_agy_errors_non_inferiority_and_per_book_cross_decision(metric_case):
+    base = metric_case(
+        local=7.9, hybrid=8.39, agy=9.05, cost_ratio=0.13, throughput_ratio=0.90
+    )
+    # Without agy_errors, errors=1 still fails (backward-compatible default agy_errors=0)
+    assert not passes({**base, "errors": 1})
+    # Paired non-inferiority: errors <= agy_errors passes
+    assert passes({**base, "errors": 1, "agy_errors": 3})
+    assert passes({**base, "errors": 3, "agy_errors": 3})
+    # Exceeding agy_errors fails
+    assert not passes({**base, "errors": 4, "agy_errors": 3})
+    assert not passes({**base, "errors": 1, "agy_errors": 0})
+    # Structural/integrity gates remain strictly == 0 even when agy_errors > 0
+    assert not passes({**base, "errors": 0, "agy_errors": 3, "brackets_failed": 1})
+    assert not passes({**base, "errors": 0, "agy_errors": 3, "failed_notes": 1})
+    assert not passes({**base, "errors": 0, "agy_errors": 3, "qa_errors": 1})
+
+    # Per-book cross evaluation without cross-book averaging
+    dec_ok = release_decision(
+        {
+            "dev": metric_case(errors=1, agy_errors=3),
+            "eval": metric_case(errors=0, agy_errors=1),
+            "cross": {
+                "books": {
+                    "kc": metric_case(errors=0, agy_errors=1),
+                    "mr": metric_case(local=5.0, hybrid=6.0, router_choice="agy"),
+                    "ss": metric_case(errors=1, agy_errors=2),
+                }
+            },
+        }
+    )
+    assert dec_ok["main_45_pass"] is True
+    assert dec_ok["can_open_continuous"] is True
+
+    # One failing hybrid-routed cross book blocks main_45_pass (no averaging!)
+    dec_fail_hyb = release_decision(
+        {
+            "dev": metric_case(),
+            "eval": metric_case(),
+            "cross": {
+                "books": {
+                    "kc": metric_case(hybrid=9.5),
+                    "mr": metric_case(hybrid=7.5, router_choice="hybrid"),
+                }
+            },
+        }
+    )
+    assert dec_fail_hyb["main_45_pass"] is False
+    assert "cross:mr" in dec_fail_hyb["failures"]
+
+    # One agy-routed cross book with local_failed blocks main_45_pass
+    dec_fail_loc = release_decision(
+        {
+            "dev": metric_case(),
+            "eval": metric_case(),
+            "cross": {
+                "books": {
+                    "kc": metric_case(),
+                    "mr": metric_case(router_choice="agy", local_status="local_failed"),
+                }
+            },
+        }
+    )
+    assert dec_fail_loc["main_45_pass"] is False
+    assert dec_fail_loc["failures"]["cross:mr"] == "local_failed"

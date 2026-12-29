@@ -41,9 +41,20 @@ def passes(metrics: dict[str, Any]) -> bool:
     for key in ("local", "hybrid", "agy", "cost_ratio", "throughput_ratio"):
         if not _finite(metrics.get(key)):
             return False
-    for key in ("errors", "failed_notes", "qa_errors", "brackets_failed"):
+    for key in ("failed_notes", "qa_errors", "brackets_failed"):
         if int(metrics.get(key, 0)) != 0:
             return False
+    err_count = int(metrics.get("errors", 0))
+    raw_agy_err = metrics.get("agy_errors")
+    allowed_errors = (
+        int(raw_agy_err)
+        if isinstance(raw_agy_err, int)
+        and not isinstance(raw_agy_err, bool)
+        and raw_agy_err >= 0
+        else 0
+    )
+    if err_count < 0 or err_count > allowed_errors:
+        return False
 
     local = float(metrics["local"])
     hybrid = float(metrics["hybrid"])
@@ -111,6 +122,37 @@ def release_decision(
             failures[group] = "missing"
             continue
         # Cross books routed to agy waive ONLY easy perf/quality gates if all 4 artifacts valid.
+        if group == "cross" and isinstance(m.get("books"), dict):
+            books_map = m["books"]
+            if not books_map:
+                main_ok = False
+                cost_only = False
+                failures["cross"] = "missing"
+                continue
+            for b_slug, b_m in sorted(books_map.items()):
+                f_key = f"cross:{b_slug}"
+                if not isinstance(b_m, dict):
+                    main_ok = False
+                    cost_only = False
+                    failures[f_key] = "missing"
+                    continue
+                if b_m.get("router_choice") == "agy":
+                    if b_m.get("local_status") in (
+                        "local_failed",
+                        "not_measured",
+                    ) or not b_m.get("complete"):
+                        main_ok = False
+                        cost_only = False
+                        failures[f_key] = str(b_m.get("local_status") or "incomplete")
+                    continue
+                if not passes(b_m):
+                    main_ok = False
+                    if cost_only_miss(b_m):
+                        failures[f_key] = "cost_ratio"
+                    else:
+                        cost_only = False
+                        failures[f_key] = "gate_failed"
+            continue
         if group == "cross" and m.get("router_choice") == "agy":
             if m.get("local_status") in ("local_failed", "not_measured") or not m.get(
                 "complete"
