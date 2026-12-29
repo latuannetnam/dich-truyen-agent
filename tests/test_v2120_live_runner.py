@@ -24,7 +24,10 @@ def _make_dev_books(base: Path) -> Path:
         f"book_slug: {GOU_ZAI}\ntitle: Test\nsource_url: http://example.com/{GOU_ZAI}\n",
         encoding="utf-8",
     )
-    (bdir / "style.yaml").write_text("name: tien_hiep\n", encoding="utf-8")
+    (bdir / "style.yaml").write_text(
+        "name: tien_hiep\ndescription: Tiên hiệp\ntone: archaic\n",
+        encoding="utf-8",
+    )
 
     ids: set[int] = set()
     for s in suite():
@@ -54,6 +57,8 @@ def _make_dev_books(base: Path) -> Path:
         cat_rows.append(
             {
                 "chapter_id": cid,
+                "slug": f"chuong-{cid:04d}",
+                "source_url": f"http://example.com/{cid}",
                 "original_title": f"C{cid}",
                 "raw_filename": rf.name,
                 "translation_filename": tf.name,
@@ -62,8 +67,16 @@ def _make_dev_books(base: Path) -> Path:
         state_rows.append(
             {
                 "chapter_id": cid,
-                "raw": {"status": "completed", "sha256": sha256_file(rf)},
-                "translation": {"status": "completed", "sha256": sha256_file(tf)},
+                "raw": {
+                    "status": "completed",
+                    "canonical_path": f"raw/{rf.name}",
+                    "sha256": sha256_file(rf),
+                },
+                "translation": {
+                    "status": "completed",
+                    "canonical_path": f"translations/{tf.name}",
+                    "sha256": sha256_file(tf),
+                },
             }
         )
     (bdir / "chapters.yaml").write_text(
@@ -739,6 +752,99 @@ def test_prepare_orchestrator_branch_clone_passes_strict_crawl_gate(tmp_path: Pa
         )
         gate = check_gate(branch_ws, CheckpointType.CRAWL_APPROVED, strict=True)
         assert gate.status is OperationStatus.OK
+    finally:
+        if bench_root.exists():
+            shutil.rmtree(bench_root, ignore_errors=True)
+
+
+def test_slice_branch_clone_runs_book_orchestrator_qa_after_pruning_predecessor(
+    tmp_path: Path,
+):
+    from uuid import uuid4
+
+    from dich_truyen_agent.models import (
+        BookState,
+        ChapterCatalog,
+        StageRecord,
+        StageStatus,
+    )
+    from dich_truyen_agent.orchestrator.models import OrchestratorConfig
+    from dich_truyen_agent.orchestrator.orchestrator import BookOrchestrator
+    from dich_truyen_agent.storage import (
+        atomic_write_text,
+        atomic_write_yaml,
+        load_yaml_model,
+    )
+    from tools.hybrid_benchmark.v2120.live_runner import (
+        _prepare_orchestrator_branch_clone,
+        _prune_predecessor_for_slice_qa,
+    )
+    from tools.hybrid_benchmark.v2120.workspace import prepare_slice
+
+    books = _make_dev_books(tmp_path / "books")
+    bench_root = PROJECT_ROOT / ".tmp-bench" / "v2120" / f"_pytest-bqa-{tmp_path.name}"
+    bench_root.mkdir(parents=True, exist_ok=True)
+    try:
+        spec = next(s for s in suite() if s["key"] == "gz_dev_long")
+        slice_clone = prepare_slice(
+            books / spec["book"], bench_root / "clones", spec, {}
+        )
+        branch_ws = _prepare_orchestrator_branch_clone(
+            slice_clone, bench_root / "branch-easy"
+        )
+        cat = load_yaml_model(branch_ws / "chapters.yaml", ChapterCatalog)
+        st = load_yaml_model(branch_ws / "state.yaml", BookState)
+        by_cid = {c.chapter_id: c for c in cat.chapters}
+        for ch_st in st.chapters:
+            if ch_st.chapter_id == spec["predecessor"]:
+                continue
+            tf = (
+                branch_ws
+                / "translations"
+                / by_cid[ch_st.chapter_id].translation_filename
+            )
+            atomic_write_text(
+                tf,
+                f"# Chương {ch_st.chapter_id}: Sơn Môn\n\nLâm Thanh bước vào sơn môn.\n",
+            )
+            ch_st.translation = StageRecord(
+                status=StageStatus.COMPLETED,
+                canonical_path=f"translations/{tf.name}",
+                sha256=sha256_file(tf),
+            )
+        atomic_write_yaml(branch_ws / "state.yaml", st)
+        _prune_predecessor_for_slice_qa(branch_ws, int(spec["predecessor"]))
+
+        outcome = BookOrchestrator().start(
+            OrchestratorConfig(
+                run_id=str(uuid4()),
+                workspace_root=branch_ws,
+                engine="hybrid",
+                requested_engine="hybrid",
+                effective_engine="hybrid",
+                hybrid_quality_profile="easy",
+                hybrid_quality_revision="easy-v1",
+                qa_repair="report",
+                auto_approve=True,
+                seed_chapters=0,
+                start_at="qa",
+                stop_after="qa",
+                llama_autostart=False,
+            )
+        )
+        assert outcome.status in ("completed", "paused") or (
+            outcome.status == "blocked" and outcome.error_code == "needs_repair"
+        ), outcome.error_message
+        qa_rep = yaml.safe_load(
+            (branch_ws / "reports" / "qa-report.yaml").read_text(encoding="utf-8")
+        )
+        slice_errs = [
+            f
+            for f in (qa_rep.get("findings") or [])
+            if f.get("severity") == "error"
+            and int(f.get("chapter_id", -1)) in range(670, 675)
+        ]
+        assert slice_errs == []
     finally:
         if bench_root.exists():
             shutil.rmtree(bench_root, ignore_errors=True)

@@ -579,6 +579,42 @@ def _prepare_orchestrator_branch_clone(slice_clone: Path, branch_ws: Path) -> Pa
     return branch_ws
 
 
+def _prune_predecessor_for_slice_qa(branch_ws: Path, predecessor_cid: int) -> None:
+    """Drop predecessor metadata after translate so BookOrchestrator(start_at='qa') audits only slice chapters."""
+    cat_path = branch_ws / "chapters.yaml"
+    st_path = branch_ws / "state.yaml"
+    cat = yaml.safe_load(cat_path.read_text(encoding="utf-8")) or {}
+    st = yaml.safe_load(st_path.read_text(encoding="utf-8")) or {}
+    cat["chapters"] = [
+        e
+        for e in (cat.get("chapters") or [])
+        if int(e.get("chapter_id", -1)) != int(predecessor_cid)
+    ]
+    st["chapters"] = [
+        e
+        for e in (st.get("chapters") or [])
+        if int(e.get("chapter_id", -1)) != int(predecessor_cid)
+    ]
+    cat_path.write_text(
+        yaml.safe_dump(cat, allow_unicode=True, sort_keys=False), encoding="utf-8"
+    )
+    st_path.write_text(
+        yaml.safe_dump(st, allow_unicode=True, sort_keys=False), encoding="utf-8"
+    )
+    raw_rels = [
+        f"raw/{str(e['raw_filename']).strip()}"
+        for e in cat["chapters"]
+        if str(e.get("raw_filename") or "").strip()
+        and (branch_ws / "raw" / str(e["raw_filename"]).strip()).is_file()
+    ]
+    approve_checkpoint(
+        branch_ws,
+        CheckpointType.CRAWL_APPROVED,
+        "reports/crawl.yaml",
+        ["reports/crawl.yaml", "chapters.yaml", *raw_rels],
+    )
+
+
 def _read_orchestrator_run_telemetry(
     branch_ws: Path, run_id: str, *, wall_fallback: float
 ) -> tuple[int, int, float]:
@@ -1146,6 +1182,10 @@ def run_dev_15(
                         "preroute_tok": 0,
                         "preroute_unk": 0,
                     }
+                _flush_ckpt()
+
+                # Prune predecessor entry (raw not copied per §8) so BookOrchestrator qa checks slice chapters only
+                _prune_predecessor_for_slice_qa(branch_e, int(spec["predecessor"]))
 
                 # Mark pure author_note chapters as already audited so batched prose QA skips them
                 prov_p = branch_e / "reports" / "easy-provenance.json"
@@ -1187,6 +1227,7 @@ def run_dev_15(
                         hybrid_quality_profile="easy",
                         hybrid_quality_revision="easy-v1",
                         qa_repair="auto",
+                        auto_approve=True,
                         seed_chapters=0,
                         start_at="qa",
                         stop_after="qa",
@@ -1197,7 +1238,23 @@ def run_dev_15(
                     )
                 )
                 wall_e2 = time.monotonic() - t0_e2
-                if out_e2.status not in ("completed", "paused"):
+                qa_err_count = 0
+                qa_rep_p = branch_e / "reports" / "qa-report.yaml"
+                if qa_rep_p.is_file():
+                    qa_rep_d = (
+                        yaml.safe_load(qa_rep_p.read_text(encoding="utf-8")) or {}
+                    )
+                    slice_id_set = set(slice_cids)
+                    qa_err_count = sum(
+                        1
+                        for f in (qa_rep_d.get("findings") or [])
+                        if isinstance(f, dict)
+                        and str(f.get("severity") or "").lower() == "error"
+                        and int(f.get("chapter_id", -1)) in slice_id_set
+                    )
+                if out_e2.status not in ("completed", "paused") and not (
+                    out_e2.status == "blocked" and out_e2.error_code == "needs_repair"
+                ):
                     raise RuntimeError(
                         f"BookOrchestrator easy qa failed on {spec['key']}: {out_e2.status} ({out_e2.error_message})"
                     )
@@ -1224,7 +1281,11 @@ def run_dev_15(
                             unk=tot_unk_e if idx_c == 0 else 0,
                             rel_path=rel_h,
                             text_hash=_sha256_text(final_h),
-                            extra={"brackets_ok": brk_ok, "detected": []},
+                            extra={
+                                "brackets_ok": brk_ok,
+                                "detected": [],
+                                "qa_errors": qa_err_count if idx_c == 0 else 0,
+                            },
                         )
                         branch_records[qa_mode][cid] = {
                             "D": draft_d,
@@ -1233,6 +1294,7 @@ def run_dev_15(
                             "H": final_h,
                             "final": final_h,
                             "brackets_ok": brk_ok,
+                            "qa_errors": qa_err_count if idx_c == 0 else 0,
                         }
                 _flush_ckpt()
             else:
@@ -1569,7 +1631,7 @@ def run_dev_15(
                 "throughput_ratio": m_speed / max(0.001, l0_speed),
                 "errors": errors,
                 "failed_notes": failed_notes,
-                "qa_errors": 0,
+                "qa_errors": sum(int(r.get("qa_errors", 0)) for r in recs.values()),
                 "brackets_failed": brackets_failed,
                 "complete": (not incomplete) and len(recs) == 15,
                 "unknown_usage": unknown_tok[mode_name],
