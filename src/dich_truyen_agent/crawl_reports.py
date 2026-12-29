@@ -28,6 +28,7 @@ def _is_catalog_ordinal_note(message: str) -> bool:
     return (
         message.startswith("duplicate chapter ordinal:")
         or message.startswith("clear numeric chapter gaps")
+        or message.startswith("merged chapter ordinals covered:")
         or message == "chapter ordinals are not strictly increasing"
         or message.endswith("chapters do not have parsed ordinals")
     )

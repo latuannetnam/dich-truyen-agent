@@ -302,6 +302,48 @@ def test_validate_discovered_catalog() -> None:
     assert any("duplicate" in b for b in res_dup_outside["blockers"])
 
 
+def test_validate_discovered_catalog_allows_merged_chapter_markers() -> None:
+    merged = [
+        DiscoveredChapter(
+            position=1,
+            source_id="c87",
+            source_url="http://a/87",
+            original_title="第八十七章 逐光北上，踏风南归（二合一大章）",
+            parsed_ordinal=87,
+        ),
+        DiscoveredChapter(
+            position=2,
+            source_id="c89",
+            source_url="http://a/89",
+            original_title="第89章 天下无双",
+            parsed_ordinal=89,
+        ),
+    ]
+    res = validate_discovered_catalog(merged)
+    assert res["blockers"] == []
+    assert "merged chapter ordinals covered: [88]" in res["warnings"]
+
+    # Unmarked gap must still block
+    unmarked = [
+        DiscoveredChapter(
+            position=1,
+            source_id="c87",
+            source_url="http://a/87",
+            original_title="第八十七章 普通",
+            parsed_ordinal=87,
+        ),
+        DiscoveredChapter(
+            position=2,
+            source_id="c89",
+            source_url="http://a/89",
+            original_title="第89章 天下无双",
+            parsed_ordinal=89,
+        ),
+    ]
+    res_bad = validate_discovered_catalog(unmarked)
+    assert any("clear numeric chapter gaps: [88]" in b for b in res_bad["blockers"])
+
+
 def test_to_chapter_catalog() -> None:
     chapters = [
         DiscoveredChapter(

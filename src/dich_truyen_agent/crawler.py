@@ -237,6 +237,40 @@ def discover_catalog(
     return chapters
 
 
+_MERGED_SPAN_MAP = {
+    "二合一": 2,
+    "两章合一": 2,
+    "二章合一": 2,
+    "2合1": 2,
+    "三合一": 3,
+    "三章合一": 3,
+    "3合1": 3,
+    "四合一": 4,
+    "四章合一": 4,
+    "4合1": 4,
+    "五合一": 5,
+    "5合1": 5,
+}
+_MERGED_RANGE_TITLE_RE = re.compile(r"第\s*(\d+)\s*[-~—–、,，]\s*(\d+)\s*[章回节]")
+
+
+def _merged_chapter_covered_ordinals(chapters: list[DiscoveredChapter]) -> set[int]:
+    """Return ordinals explicitly covered by merged-chapter markers in titles."""
+    covered: set[int] = set()
+    for c in chapters:
+        if c.parsed_ordinal is None:
+            continue
+        title = c.original_title or ""
+        for marker, span in _MERGED_SPAN_MAP.items():
+            if marker in title:
+                covered.update(range(c.parsed_ordinal + 1, c.parsed_ordinal + span))
+        if m := _MERGED_RANGE_TITLE_RE.search(title):
+            lo, hi = int(m.group(1)), int(m.group(2))
+            if lo == c.parsed_ordinal and 1 <= hi - lo <= 5:
+                covered.update(range(lo + 1, hi + 1))
+    return covered
+
+
 def validate_discovered_catalog(
     chapters: list[DiscoveredChapter],
     *,
@@ -274,35 +308,46 @@ def validate_discovered_catalog(
         min_ord, max_ord = min(ordinals), max(ordinals)
         expected = set(range(min_ord, max_ord + 1))
         actual = set(ordinals)
-        full_gaps = expected - actual
-        if full_gaps:
-            if selected_limit is not None and 1 <= selected_limit < len(chapters):
-                selected_ords = [
-                    c.parsed_ordinal
-                    for c in chapters[:selected_limit]
-                    if c.parsed_ordinal is not None
-                ]
-                selected_dup_ords = {
-                    o for o in selected_ords if selected_ords.count(o) > 1
-                }
-                selected_gaps = (
-                    set(range(min(selected_ords), max(selected_ords) + 1))
-                    - set(selected_ords)
-                    if selected_ords
-                    else set()
+        merged_covered = _merged_chapter_covered_ordinals(chapters)
+        raw_full_gaps = expected - actual
+        merged_in_full = raw_full_gaps & merged_covered
+        full_gaps = raw_full_gaps - merged_covered
+        if selected_limit is not None and 1 <= selected_limit < len(chapters):
+            selected_slice = chapters[:selected_limit]
+            selected_ords = [
+                c.parsed_ordinal for c in selected_slice if c.parsed_ordinal is not None
+            ]
+            selected_dup_ords = {o for o in selected_ords if selected_ords.count(o) > 1}
+            selected_merged = _merged_chapter_covered_ordinals(selected_slice)
+            raw_selected_gaps = (
+                set(range(min(selected_ords), max(selected_ords) + 1))
+                - set(selected_ords)
+                if selected_ords
+                else set()
+            )
+            merged_in_selected = raw_selected_gaps & selected_merged
+            selected_gaps = raw_selected_gaps - selected_merged
+            if merged_in_selected:
+                warnings.append(
+                    f"merged chapter ordinals covered: {sorted(merged_in_selected)}"
                 )
-                out_of_scope_gaps = full_gaps - selected_gaps
-                if selected_gaps:
-                    gap_msg = f"clear numeric chapter gaps: {sorted(selected_gaps)}"
-                    if selected_dup_ords:
-                        warnings.append(gap_msg)
-                    else:
-                        blockers.append(gap_msg)
-                if out_of_scope_gaps:
-                    warnings.append(
-                        f"clear numeric chapter gaps (outside selected scope): {sorted(out_of_scope_gaps)}"
-                    )
-            else:
+            out_of_scope_gaps = full_gaps - selected_gaps
+            if selected_gaps:
+                gap_msg = f"clear numeric chapter gaps: {sorted(selected_gaps)}"
+                if selected_dup_ords:
+                    warnings.append(gap_msg)
+                else:
+                    blockers.append(gap_msg)
+            if out_of_scope_gaps:
+                warnings.append(
+                    f"clear numeric chapter gaps (outside selected scope): {sorted(out_of_scope_gaps)}"
+                )
+        else:
+            if merged_in_full:
+                warnings.append(
+                    f"merged chapter ordinals covered: {sorted(merged_in_full)}"
+                )
+            if full_gaps:
                 if duplicate_ords:
                     warnings.append(
                         f"clear numeric chapter gaps: {sorted(list(full_gaps))}"
