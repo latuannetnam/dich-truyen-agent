@@ -570,13 +570,28 @@ class PreWindowGlossaryMiner:
         self.last_quota_error = None
         if not chapter_ids or not raw_paths:
             return stats
+        from dich_truyen_agent.glossary import (
+            _load_cjk_book_title,
+            _strip_leading_book_title_header,
+        )
+
         paths = workspace_paths(self.workspace_root.parent, self.workspace_root.name)
         glossary = _load_glossary(paths)
         rejected_set = load_rejected_candidates(self.workspace_root)
-        texts = [p.read_text(encoding="utf-8") for p in raw_paths if p.is_file()]
+        cjk_book_title = _load_cjk_book_title(self.workspace_root)
+        excluded_existing = set(glossary.terms.keys()) | (
+            {cjk_book_title} if cjk_book_title else set()
+        )
+        texts = [
+            _strip_leading_book_title_header(
+                p.read_text(encoding="utf-8"), cjk_book_title
+            )
+            for p in raw_paths
+            if p.is_file()
+        ]
         candidates = extract_window_glossary_candidates(
             texts,
-            existing_terms=set(glossary.terms.keys()),
+            existing_terms=excluded_existing,
             rejected_terms=rejected_set,
         )
         base_count = len(candidates)
@@ -584,7 +599,7 @@ class PreWindowGlossaryMiner:
         if self.balanced:
             extra = rare_name_candidates(
                 texts,
-                excluded=set(glossary.terms)
+                excluded=excluded_existing
                 | rejected_set
                 | {c.term for c in candidates},
             )

@@ -677,6 +677,8 @@ def merge_ledger_findings(
     merged = list(report.findings)
     seen: set[tuple[int, str, str]] = set()
     for item in ledger_findings:
+        if bool(item.get("resolved")):
+            continue
         internal_sev = str(item.get("severity") or "warning").lower()
         if internal_sev == "info":
             continue

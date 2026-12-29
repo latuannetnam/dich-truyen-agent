@@ -704,3 +704,74 @@ def test_run_batched_bilingual_qa_injects_archaic_pronoun_sweep(tmp_path: Path):
     assert "<archaic_pronoun_fixes_required>" in seen[0]
     assert "L3 ('Ông ta')" in seen[0]
     assert "Lão gật đầu." in tf.read_text(encoding="utf-8")
+
+
+def test_batched_qa_resolves_ledger_findings_and_runs_pronoun_followup_pass(
+    tmp_path: Path,
+):
+    from dich_truyen_agent.orchestrator.final_qa import run_batched_bilingual_qa
+
+    wf = build_crawl_approved_workspace(tmp_path / "followup-pronoun", chapter_count=1)
+    (wf.root / "style.yaml").write_text(
+        "name: tien_hiep\ntone: archaic\n", encoding="utf-8"
+    )
+    cat = load_yaml_model(wf.catalog, ChapterCatalog)
+    ch = cat.chapters[0]
+    (wf.root / "raw" / ch.raw_filename).write_text(
+        "第一章 测试\n他点点头。\n", encoding="utf-8"
+    )
+    tf = wf.root / "translations" / ch.translation_filename
+    tf.write_text("# Chương 1: Kiểm tra\n\nÔng ta gật đầu.\n", encoding="utf-8")
+
+    scope = "f" * 64
+    store = RoutingStore(wf.root / "reports" / "runs" / "run-1")
+    store.record_finding(
+        scope_digest=scope,
+        chapter_id=1,
+        content_hash=sha256_file(tf),
+        source_hash="s",
+        severity="error",
+        reason_code="confirmation_serious_defect",
+        payload={"score": 6.0, "errors": 1},
+    )
+
+    phases: list[str] = []
+
+    def fake_call(prompt: str, *, model: str, phase: str):
+        phases.append(phase)
+        if phase.startswith("final_qa_batch_"):
+            # Round 1 mistakenly returns empty patches despite archaic pronoun hint
+            return {
+                "status": "ok",
+                "result": {"chapters": {"1": {"defects": [], "patches": []}}},
+                "usage": {
+                    "input_tokens": 50,
+                    "cache_read_tokens": 0,
+                    "output_tokens": 10,
+                },
+                "duration_seconds": 0.1,
+            }
+        # Follow-up pronoun pass fixes line 3 cleanly
+        assert "L3: Ông ta gật đầu." in prompt
+        return {
+            "status": "ok",
+            "result": {
+                "chapters": {"1": {"patches": [{"line": 3, "text": "Lão gật đầu."}]}}
+            },
+            "usage": {"input_tokens": 30, "cache_read_tokens": 0, "output_tokens": 10},
+            "duration_seconds": 0.05,
+        }
+
+    out = run_batched_bilingual_qa(
+        wf.root,
+        store=store,
+        scope_digest=scope,
+        epoch=0,
+        chapter_ids=[1],
+        agy_batch_call=fake_call,
+        model="gemini-4-neon-medium",
+    )
+    assert out["status"] == "ok"
+    assert phases == ["final_qa_batch_1", "final_qa_pronoun_1"]
+    assert "Lão gật đầu." in tf.read_text(encoding="utf-8")
+    assert store.list_findings(scope, include_resolved=False) == []

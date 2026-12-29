@@ -13,6 +13,7 @@ import yaml
 
 from dich_truyen_agent.models import (
     BookGlossary,
+    BookMetadata,
     GlossaryTerm,
     GlossaryContext,
     GlossaryContextTerm,
@@ -28,6 +29,7 @@ from dich_truyen_agent.storage import (
     atomic_write_yaml,
     load_yaml_model,
 )
+from dich_truyen_agent.text_norm import EAST_ASIAN_SCRIPT_RE
 
 logger = logging.getLogger(__name__)
 
@@ -239,6 +241,28 @@ def load_rejected_alias_glossary(
     return alias_glossary, aliases
 
 
+def _load_cjk_book_title(workspace_root: Path) -> str | None:
+    """Return stripped CJK book title from book.yaml when present and >= 2 chars."""
+    paths = workspace_paths(workspace_root.parent, workspace_root.name)
+    if not paths.book.is_file():
+        return None
+    try:
+        meta = load_yaml_model(paths.book, BookMetadata)
+        title = str(meta.title or "").strip()
+        if len(title) >= 2 and EAST_ASIAN_SCRIPT_RE.search(title):
+            return title
+    except Exception:
+        return None
+    return None
+
+
+def _strip_leading_book_title_header(raw_text: str, book_title: str | None) -> str:
+    """Strip a site-prepended `<BookTitle>  第N章` prefix on line 1 only."""
+    if not book_title or not raw_text:
+        return raw_text
+    return re.sub(rf"^\s*{re.escape(book_title)}\s+(?=第)", "", raw_text, count=1)
+
+
 def build_chapter_glossary_context(
     workspace_root: Path,
     chapter_id: int,
@@ -258,9 +282,17 @@ def build_chapter_glossary_context(
     else:
         aliases = rejected_aliases
 
+    cjk_book_title = _load_cjk_book_title(workspace_root)
+    scan_text = _strip_leading_book_title_header(raw_text, cjk_book_title)
     relevant_terms = {}
     for term, glossary_term in glossary.terms.items():
-        if term not in raw_text:
+        if (
+            cjk_book_title
+            and term.strip() == cjk_book_title
+            and not glossary_term.is_canonical
+        ):
+            continue
+        if term not in scan_text:
             continue
         relevant_terms[term] = _to_glossary_context_term(
             glossary_term, aliases.get(term, [])
@@ -793,8 +825,13 @@ def prepare_glossary_merge(
     glossary = _load_glossary(paths, copy=True)
     conflict_report = _load_conflict_report(paths, copy=True)
 
+    cjk_book_title = _load_cjk_book_title(workspace_root)
     conflicts_changed = False
     for term, proposed_term in proposals.items():
+        if cjk_book_title and term.strip() == cjk_book_title:
+            existing_match = glossary.terms.get(term)
+            if existing_match is None or not existing_match.is_canonical:
+                continue
         if term not in glossary.terms:
             proposed_term.source = f"chapter_{chapter_id}_proposal"
             proposed_term.is_canonical = False

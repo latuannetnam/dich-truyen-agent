@@ -750,3 +750,90 @@ def test_hybrid_easy_monitor_fires_at_milestone_20_and_records_routing_jsonl(
     assert diff["last_committed_chapter"] == 20
     rj = (run_dir / "routing.jsonl").read_text(encoding="utf-8")
     assert "easy_monitor_milestone" in rj
+
+
+def test_cjk_book_title_and_leading_header_excluded_from_glossary_and_adherence(
+    tmp_path: Path,
+):
+    from dich_truyen_agent.glossary import (
+        build_chapter_glossary_context,
+        clear_glossary_caches,
+        prepare_glossary_merge,
+    )
+    from dich_truyen_agent.models import (
+        BookGlossary,
+        BookMetadata,
+        GlossaryContext,
+        GlossaryContextTerm,
+        GlossaryTerm,
+    )
+    from dich_truyen_agent.orchestrator.hybrid_quality import check_glossary_adherence
+
+    clear_glossary_caches()
+    wf = build_crawl_approved_workspace(tmp_path / "title-guard", chapter_count=1)
+    meta = load_yaml_model(wf.book, BookMetadata).model_copy(
+        update={"title": "龙藏", "translated_title": "Long Tàng"}
+    )
+    atomic_write_yaml(wf.book, meta)
+    atomic_write_yaml(wf.root / "glossary.yaml", BookGlossary(terms={}))
+
+    # 1. prepare_glossary_merge drops non-canonical CJK book title proposal
+    merged, _ = prepare_glossary_merge(
+        wf.root,
+        51,
+        {
+            "龙藏": GlossaryTerm(
+                translation="Long Tạng",
+                category="location",
+                source="chapter_51_proposal",
+            ),
+            "卫渊": GlossaryTerm(
+                translation="Vệ Uyên",
+                category="character",
+                source="chapter_51_proposal",
+            ),
+        },
+    )
+    assert "龙藏" not in merged.terms
+    assert "卫渊" in merged.terms
+
+    # 2. build_chapter_glossary_context strips leading `<BookTitle>  第N章` & ignores non-canonical book title
+    atomic_write_yaml(
+        wf.root / "glossary.yaml",
+        BookGlossary(
+            terms={
+                "龙藏": GlossaryTerm(
+                    translation="Long Tạng",
+                    category="location",
+                    source="chapter_51_proposal",
+                    is_canonical=False,
+                ),
+                "卫渊": GlossaryTerm(
+                    translation="Vệ Uyên",
+                    category="character",
+                    source="chapter_1_proposal",
+                    is_canonical=True,
+                ),
+            }
+        ),
+    )
+    clear_glossary_caches()
+    raw = "龙藏  第五十一章 来个猛的\n\n卫渊微微点头。"
+    ctx = build_chapter_glossary_context(wf.root, 51, raw)
+    assert "龙藏" not in ctx.terms
+    assert "卫渊" in ctx.terms
+
+    # 3. check_glossary_adherence ignores site-prepended `<BookTitle>  第N章` header
+    adh_ctx = GlossaryContext(
+        chapter_id=51,
+        terms={
+            "龙藏": GlossaryContextTerm(
+                translation="Long Tạng", category="location", is_canonical=True
+            )
+        },
+    )
+    adh = check_glossary_adherence(
+        raw, "# Chương 51: Tới một đòn mạnh\n\nVệ Uyên khẽ gật đầu.", adh_ctx
+    )
+    assert adh.ok is True
+    assert adh.missing_terms == []

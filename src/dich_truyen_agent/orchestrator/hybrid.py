@@ -39,7 +39,9 @@ from typing import Any
 import yaml
 
 from dich_truyen_agent.glossary import (
+    _load_cjk_book_title,
     _load_glossary,
+    _strip_leading_book_title_header,
     build_chapter_glossary_context,
     clear_glossary_caches,
     prepare_glossary_merge,
@@ -1262,6 +1264,10 @@ class HybridTranslationPipeline:
             gm[key] = gm.get(key, 0) + value
         return None
 
+    def _excluded_book_title_terms(self) -> set[str]:
+        title = _load_cjk_book_title(self.workspace_root)
+        return {title} if title else set()
+
     def _maybe_mine_local_window(
         self, catalog: ChapterCatalog, bstate: BookState, current_cid: int
     ) -> None:
@@ -1301,9 +1307,14 @@ class HybridTranslationPipeline:
                 return
             glossary = _load_glossary(self.paths)
             rejected = load_rejected_candidates(self.workspace_root)
+            title_terms = self._excluded_book_title_terms()
+            cjk_title = next(iter(title_terms), None)
+            clean_window_texts = [
+                _strip_leading_book_title_header(t, cjk_title) for t in window_texts
+            ]
             cands = extract_window_glossary_candidates(
-                window_texts,
-                existing_terms=set(glossary.terms.keys()),
+                clean_window_texts,
+                existing_terms=set(glossary.terms.keys()) | title_terms,
                 rejected_terms=rejected,
             )
             batch = cands[: self.config.hybrid_glossary_batch_candidates]
@@ -3256,9 +3267,12 @@ class HybridTranslationPipeline:
         try:
             glossary = _load_glossary(self.paths)
             rejected = load_rejected_candidates(self.workspace_root)
+            title_terms = self._excluded_book_title_terms()
+            cjk_title = next(iter(title_terms), None)
+            clean_raw = _strip_leading_book_title_header(raw_text, cjk_title)
             cands = extract_window_glossary_candidates(
-                [raw_text],
-                existing_terms=set(glossary.terms.keys()),
+                [clean_raw],
+                existing_terms=set(glossary.terms.keys()) | title_terms,
                 rejected_terms=rejected,
             )
             balanced = self.balanced and self._benchmark_prompt is None
@@ -3266,8 +3280,11 @@ class HybridTranslationPipeline:
             cap = self.config.hybrid_glossary_batch_candidates
             if balanced and len(cands) < cap:
                 extra = rare_name_candidates(
-                    [raw_text],
-                    excluded=set(glossary.terms) | rejected | {c.term for c in cands},
+                    [clean_raw],
+                    excluded=set(glossary.terms)
+                    | title_terms
+                    | rejected
+                    | {c.term for c in cands},
                     limit=cap - len(cands),
                 )
                 extras = {c.term for c in extra}

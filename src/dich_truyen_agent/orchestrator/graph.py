@@ -2759,7 +2759,9 @@ def build_orchestrator_graph(
             if scope_digest:
                 from dich_truyen_agent.qa import merge_ledger_findings
 
-                ledger_findings = store.list_findings(scope_digest)
+                ledger_findings = store.list_findings(
+                    scope_digest, include_resolved=False
+                )
                 if ledger_findings:
                     cat = (
                         load_yaml_model(paths.chapters, ChapterCatalog)

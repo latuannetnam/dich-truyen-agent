@@ -360,6 +360,8 @@ def run_final_qa(
         )
         commit_revision(root, rev)
         revisions.append(rev)
+        if store is not None and scope and hasattr(store, "resolve_findings"):
+            store.resolve_findings(scope, sorted(replacements))
         _persist_rounds(rounds, revisions)
         post = list(scan_fn(root))
         _write_public_qa_report(root, post)
@@ -533,6 +535,8 @@ def run_final_qa(
             )
             commit_revision(root, rev)
             revisions.append(rev)
+            if store is not None and scope and hasattr(store, "resolve_findings"):
+                store.resolve_findings(scope, sorted(replacements))
             any_committed = True
 
         if not any_committed:
@@ -860,7 +864,12 @@ def run_batched_bilingual_qa(
             "6. `bracket_payload_error`: kiểm tra TỪNG cặp `【…】` → `[…]`, đảm bảo đủ cặp, dịch ĐÚNG nghĩa và ĐÚNG mọi con số bên trong `[…]`.\n"
             "7. `major_omission_or_hallucination`: bỏ sót câu/ý quan trọng hoặc thêm tình tiết không có trong nguyên tác; "
             "kiểm tra đủ mọi vế trong câu dài nhiều mệnh đề để phát hiện vế câu bị bỏ sót hoặc ghép nhầm chủ-vị giữa hai vế liền kề.\n"
-            "TUYỆT ĐỐI KHÔNG sửa lỗi chọn từ phong cách nhỏ. "
+            "TUYỆT ĐỐI KHÔNG sửa lỗi chọn từ phong cách nhỏ, NGOẠI TRỪ các dòng nằm trong "
+            "<archaic_pronoun_fixes_required>: riêng mọi dòng có đại từ hiện đại được liệt kê "
+            "trong <archaic_pronoun_fixes_required> thì BẮT BUỘC phải xuất vào patches để thay "
+            "đại từ hiện đại sang đại từ cổ trang phù hợp ngữ cảnh (hắn/y/lão/ông ấy/người/nàng/ta...) "
+            "kể cả khi chương đó không có lỗi ngữ nghĩa nào khác (có thể trả defects: [] kèm patches "
+            "cho các dòng đại từ này). "
             "Với mỗi chương có lỗi nghiêm trọng, trả về `patches` đúng số dòng 1-indexed `n` từ tiền tố `L<n>:` "
             "(KHÔNG kèm tiền tố `L<n>:` trong `text`; giữ nguyên định dạng, bảo toàn `[…]` và số liệu, không để sót chữ Hán, "
             "không dùng đại từ hiện đại nếu tone cổ trang). Chương sạch trả `defects: [], patches: []`. "
@@ -895,6 +904,7 @@ def run_batched_bilingual_qa(
             )
     wall_seconds = max(0.0, time.monotonic() - t0)
 
+    clean_or_repaired_cids: list[int] = []
     for b_idx, batch, _prompt, rejected_aliases in prepared:
         resp = responses.get(b_idx)
         if isinstance(resp, dict) and resp.get("status") in (
@@ -962,6 +972,8 @@ def run_batched_bilingual_qa(
                 continue
             raw_patches = ch_out.get("patches")
             if not isinstance(raw_patches, list) or not raw_patches:
+                if not ch_out.get("defects"):
+                    clean_or_repaired_cids.append(cid)
                 continue
             validated = validate_bilingual_patch(
                 ch["raw"],
@@ -988,6 +1000,138 @@ def run_batched_bilingual_qa(
             commit_revision(root, rev)
             revisions.append(rev)
             patched_chapters.extend(sorted(replacements))
+            clean_or_repaired_cids.extend(sorted(replacements))
+
+    if store is not None and scope_digest and clean_or_repaired_cids:
+        if hasattr(store, "resolve_findings"):
+            store.resolve_findings(scope_digest, sorted(set(clean_or_repaired_cids)))
+
+    # Lightweight archaic modern-pronoun follow-up pass for any chapter still unpatched
+    if str(tone or "").strip().lower() == "archaic":
+        remaining_pronoun_items: list[dict[str, Any]] = []
+        for ch in items:
+            if ch.get("is_note"):
+                continue
+            cid = int(ch["chapter_id"])
+            tf = _translation_path(root, cid)
+            if not tf.is_file():
+                continue
+            cur_vi = tf.read_text(encoding="utf-8")
+            hits = _find_archaic_modern_pronoun_hits(cur_vi)
+            if hits:
+                remaining_pronoun_items.append(
+                    {
+                        "chapter_id": cid,
+                        "raw": ch["raw"],
+                        "vi": cur_vi,
+                        "hits": hits,
+                    }
+                )
+        for p_idx, start_i in enumerate(
+            range(0, len(remaining_pronoun_items), 5), start=1
+        ):
+            p_batch = remaining_pronoun_items[start_i : start_i + 5]
+            combined_raw = "\n".join(x["raw"] for x in p_batch)
+            gloss_excerpt, rej_aliases = _load_glossary_summary(root, combined_raw)
+            blocks: list[str] = []
+            for x in p_batch:
+                vi_lines = x["vi"].splitlines()
+                hit_lines = sorted({int(ln) for ln, _w, _ctx in x["hits"]})
+                line_strs = [
+                    f"L{ln}: {vi_lines[ln - 1]}"
+                    for ln in hit_lines
+                    if 1 <= ln <= len(vi_lines)
+                ]
+                blocks.append(
+                    f"=== CHAPTER {x['chapter_id']} ===\n" + "\n".join(line_strs)
+                )
+            p_prompt = (
+                "Thay thế MỌI đại từ hiện đại (ông ta/bà ta/cậu ta/cậu ấy/bọn tôi/tôi...) "
+                "trong các dòng sau sang đại từ cổ trang tự nhiên phù hợp ngữ cảnh tiên hiệp "
+                "(hắn/y/lão/ông ấy/người/nàng/bà ấy/ta/chúng ta...). Giữ nguyên mọi chi tiết, "
+                "dấu câu, số liệu và `[…]`, KHÔNG kèm tiền tố `L<n>:` trong `text`. "
+                'Chỉ trả JSON nghiêm ngặt: {"chapters": {"<chapter_id>": '
+                '{"patches": [{"line": <int>, "text": "<dòng đã sửa>"}]}}}.\n\n'
+                + (
+                    f"<glossary>\n{gloss_excerpt}\n</glossary>\n\n"
+                    if gloss_excerpt
+                    else ""
+                )
+                + "\n\n".join(blocks)
+            )
+            p_resp = agy_batch_call(
+                p_prompt, model=model, phase=f"final_qa_pronoun_{p_idx}"
+            )
+            if not isinstance(p_resp, dict) or p_resp.get("status") != "ok":
+                continue
+            p_usage = p_resp.get("usage")
+            if isinstance(p_usage, dict):
+                for k in ("input_tokens", "cache_read_tokens", "output_tokens"):
+                    v = p_usage.get(k)
+                    if isinstance(v, int) and not isinstance(v, bool) and v >= 0:
+                        total_usage[k] += v
+            p_dur = p_resp.get("duration_seconds")
+            if isinstance(p_dur, (int, float)) and p_dur >= 0:
+                total_seconds += float(p_dur)
+            if tracer is not None and hasattr(tracer, "record_invocation"):
+                try:
+                    tracer.record_invocation(
+                        {
+                            "phase": "qa",
+                            "subphase": "final_qa_pronoun_followup",
+                            "backend": "agy",
+                            "model": model,
+                            "status": "ok",
+                            "duration_seconds": float(p_dur or 0.0),
+                            "usage": dict(p_usage) if isinstance(p_usage, dict) else {},
+                            "chapter_ids": [x["chapter_id"] for x in p_batch],
+                        }
+                    )
+                except Exception:
+                    pass
+            p_body = p_resp.get("result") or {}
+            p_ch_results = (
+                p_body.get("chapters")
+                if isinstance(p_body.get("chapters"), dict)
+                else {}
+            )
+            p_replacements: dict[int, str] = {}
+            for x in p_batch:
+                cid = int(x["chapter_id"])
+                ch_out = p_ch_results.get(str(cid)) or p_ch_results.get(cid)
+                if not isinstance(ch_out, dict):
+                    continue
+                raw_patches = ch_out.get("patches")
+                if not isinstance(raw_patches, list) or not raw_patches:
+                    continue
+                validated = validate_bilingual_patch(
+                    x["raw"],
+                    x["vi"],
+                    raw_patches,
+                    tone=tone,
+                    rejected_aliases=rej_aliases,
+                )
+                if validated is not None:
+                    p_replacements[cid] = validated
+            if p_replacements:
+                rev = begin_revision(
+                    root,
+                    {
+                        "group_id": f"batched-qa-pronoun-{p_idx}",
+                        "scope_digest": scope_digest,
+                        "epoch": epoch,
+                    },
+                    p_replacements,
+                )
+                commit_revision(root, rev)
+                revisions.append(rev)
+                patched_chapters.extend(sorted(p_replacements))
+                if (
+                    store is not None
+                    and scope_digest
+                    and hasattr(store, "resolve_findings")
+                ):
+                    store.resolve_findings(scope_digest, sorted(p_replacements))
 
     rep_path, digest = _write_repair_report(
         root,

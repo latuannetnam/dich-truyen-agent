@@ -107,3 +107,43 @@ def test_append_audit_populates_routing_jsonl(tmp_path: Path, evidence: dict):
     row = json.loads(lines[0])
     assert row["event"] == "route_decision"
     assert row["payload"] == {"route": "hybrid", "reason": "auto_easy"}
+
+
+def test_resolve_findings_marks_rows_resolved_and_skips_in_merge(
+    tmp_path: Path, evidence: dict
+):
+    from dich_truyen_agent.models import QAReport
+    from dich_truyen_agent.qa import merge_ledger_findings
+
+    s = RoutingStore(tmp_path / "run-resolve")
+    scope = evidence["scope_digest"]
+    s.record_finding(
+        scope_digest=scope,
+        chapter_id=131,
+        content_hash="oldhash",
+        source_hash="srchash",
+        severity="error",
+        reason_code="confirmation_serious_defect",
+        payload={"score": 6.5, "errors": 1},
+    )
+    assert len(s.list_findings(scope, include_resolved=False)) == 1
+    # Even if caller passes resolved findings, merge_ledger_findings ignores them
+    assert s.resolve_findings(scope, [131]) == 1
+    assert s.list_findings(scope, include_resolved=False) == []
+
+    all_findings = s.list_findings(scope, include_resolved=True)
+    rep = QAReport(
+        schema_version=1,
+        generated_at="2026-12-30T00:00:00",
+        summary={
+            "total_chapters": 1,
+            "findings_count": 0,
+            "error_count": 0,
+            "warning_count": 0,
+            "passed": True,
+        },
+        findings=[],
+    )
+    merged = merge_ledger_findings(rep, all_findings, {131: "newhash"})
+    assert merged.summary["error_count"] == 0
+    assert merged.summary["passed"] is True

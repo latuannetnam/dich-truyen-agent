@@ -465,6 +465,27 @@ class RoutingStore:
             conn.commit()
         return finding_key
 
+    def resolve_findings(self, scope: str, chapter_ids: list[int]) -> int:
+        """Mark open ``v2120_findings`` rows resolved for repaired/clean chapters."""
+        cids = sorted({int(c) for c in chapter_ids})
+        if not scope or not cids:
+            return 0
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            resolved_count = 0
+            for cid in cids:
+                cur = conn.execute(
+                    """
+                    UPDATE v2120_findings
+                    SET resolved = 1
+                    WHERE scope_digest = ? AND chapter_id = ? AND resolved = 0
+                    """,
+                    (scope, cid),
+                )
+                resolved_count += int(cur.rowcount or 0)
+            conn.commit()
+        return resolved_count
+
     def list_findings(
         self,
         scope: str,

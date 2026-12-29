@@ -480,6 +480,11 @@ def _is_term_satisfied(expected: str, vi_folded: str) -> bool:
     )
 
 
+_LEADING_BOOK_HEADER_RE = re.compile(
+    r"^\s*\S{2,20}\s+(?=第\s*[0-9零一二三四五六七八九十百千万两]+\s*[章回节卷])"
+)
+
+
 def check_glossary_adherence(
     raw_text: str,
     translated_text: str,
@@ -487,12 +492,13 @@ def check_glossary_adherence(
 ) -> GlossaryAdherenceResult:
     """Check that multi-char non-'other' glossary terms present in raw appear in translation."""
     vi_folded = translated_text.casefold()
+    scan_raw = _LEADING_BOOK_HEADER_RE.sub("", raw_text, count=1)
     candidates = [
         (src_term, ctx_term)
         for src_term, ctx_term in glossary_context.terms.items()
-        if len(src_term) > 1 and ctx_term.category != "other" and src_term in raw_text
+        if len(src_term) > 1 and ctx_term.category != "other" and src_term in scan_raw
     ]
-    masked_raw = raw_text
+    masked_raw = scan_raw
     active_terms: set[str] = set()
     for src_term, ctx_term in sorted(
         candidates, key=lambda item: (-len(item[0]), item[0])
@@ -521,10 +527,10 @@ def check_glossary_adherence(
                 }
             if src_term not in proper_2char:
                 continue
-        idx = raw_text.find(src_term)
+        idx = scan_raw.find(src_term)
         start = max(0, idx - 40)
-        end = min(len(raw_text), idx + len(src_term) + 40)
-        snippet = raw_text[start:end].replace("\n", " ").strip()
+        end = min(len(scan_raw), idx + len(src_term) + 40)
+        snippet = scan_raw[start:end].replace("\n", " ").strip()
         missing.append({"term": src_term, "expected": expected, "snippet": snippet})
     return GlossaryAdherenceResult(ok=not missing, missing_terms=missing)
 
