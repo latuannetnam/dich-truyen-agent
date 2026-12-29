@@ -1284,6 +1284,42 @@ def run_orchestrate(args: argparse.Namespace) -> Any:
             )
 
         try:
+            easy_fields: dict[str, Any] = (
+                {
+                    "engine": resolved_easy["requested_engine"],
+                    "requested_engine": resolved_easy["requested_engine"],
+                    "effective_engine": resolved_easy["effective_engine"],
+                    "hybrid_quality_profile": resolved_easy["hybrid_quality_profile"],
+                    "hybrid_quality_revision": resolved_easy["hybrid_quality_revision"],
+                    "qa_mode": resolved_easy["qa_mode"],
+                    "qa_mode_explicit": resolved_easy["qa_mode_explicit"],
+                    "qa_repair": resolved_easy["qa_repair"],
+                    "qa_repair_explicit": resolved_easy["qa_repair_explicit"],
+                    "policy_digest": resolved_easy["policy_digest"],
+                }
+                if resolved_easy is not None
+                else {
+                    **(
+                        {
+                            "qa_mode": getattr(args, "hybrid_qa_mode", None),
+                            "qa_mode_explicit": getattr(args, "hybrid_qa_mode", None)
+                            is not None,
+                        }
+                        if getattr(args, "hybrid_qa_mode", None) is not None
+                        else {}
+                    ),
+                    **(
+                        {
+                            "qa_repair": getattr(args, "qa_repair", None),
+                            "qa_repair_explicit": getattr(args, "qa_repair", None)
+                            is not None,
+                        }
+                        if getattr(args, "qa_repair", None) is not None
+                        else {}
+                    ),
+                }
+            )
+            merged_hybrid_cfg = {**hybrid_cfg, **easy_fields}
             config = OrchestratorConfig(
                 workspace_root=workspace_root,
                 source_url=url_arg,
@@ -1317,48 +1353,7 @@ def run_orchestrate(args: argparse.Namespace) -> Any:
                 quota_floor_5h=effective_floor_5h,
                 quota_floor_weekly=effective_floor_weekly,
                 quota_auto_wait_5h=effective_auto_wait_5h,
-                **hybrid_cfg,
-                **(
-                    {
-                        "engine": resolved_easy["requested_engine"],
-                        "requested_engine": resolved_easy["requested_engine"],
-                        "effective_engine": resolved_easy["effective_engine"],
-                        "hybrid_quality_profile": resolved_easy[
-                            "hybrid_quality_profile"
-                        ],
-                        "hybrid_quality_revision": resolved_easy[
-                            "hybrid_quality_revision"
-                        ],
-                        "qa_mode": resolved_easy["qa_mode"],
-                        "qa_mode_explicit": resolved_easy["qa_mode_explicit"],
-                        "qa_repair": resolved_easy["qa_repair"],
-                        "qa_repair_explicit": resolved_easy["qa_repair_explicit"],
-                        "policy_digest": resolved_easy["policy_digest"],
-                    }
-                    if resolved_easy is not None
-                    else {
-                        **(
-                            {
-                                "qa_mode": getattr(args, "hybrid_qa_mode", None),
-                                "qa_mode_explicit": getattr(
-                                    args, "hybrid_qa_mode", None
-                                )
-                                is not None,
-                            }
-                            if getattr(args, "hybrid_qa_mode", None) is not None
-                            else {}
-                        ),
-                        **(
-                            {
-                                "qa_repair": getattr(args, "qa_repair", None),
-                                "qa_repair_explicit": getattr(args, "qa_repair", None)
-                                is not None,
-                            }
-                            if getattr(args, "qa_repair", None) is not None
-                            else {}
-                        ),
-                    }
-                ),
+                **merged_hybrid_cfg,
                 qa_repair_manifest=getattr(args, "qa_repair_manifest", None),
             )
             if config.engine in ("hybrid", "auto"):
