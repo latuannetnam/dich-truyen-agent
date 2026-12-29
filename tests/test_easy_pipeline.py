@@ -371,3 +371,149 @@ def test_hybrid_translation_pipeline_executes_easy_profile_end_to_end(tmp_path: 
         (wf.root / "reports" / "easy-provenance.json").read_text(encoding="utf-8")
     )
     assert "1" in prov and prov["1"]["revision"] == "easy-v1"
+    assert prov["1"]["is_note"] is False
+
+
+def test_hybrid_easy_pipeline_isolates_author_note_and_following_prose(tmp_path: Path):
+    import json as _json
+    from types import SimpleNamespace
+    from uuid import uuid4
+
+    from dich_truyen_agent.checkpoints import approve_full_crawl
+    from dich_truyen_agent.models import BookState, ChapterCatalog, CrawlReport
+    from dich_truyen_agent.orchestrator.attempts import AttemptJournal
+    from dich_truyen_agent.orchestrator.hybrid import HybridTranslationPipeline
+    from dich_truyen_agent.orchestrator.models import OrchestratorConfig, RunSummary
+    from dich_truyen_agent.orchestrator.tracer import ActivityTracer
+    from dich_truyen_agent.storage import (
+        atomic_write_yaml,
+        load_yaml_model,
+        sha256_file,
+    )
+    from orchestrator_support import build_crawl_approved_workspace
+
+    wf = build_crawl_approved_workspace(tmp_path / "easy-note-book", chapter_count=3)
+    cat = load_yaml_model(wf.catalog, ChapterCatalog)
+    raws = [
+        "第一章 山门\n" + ("林青走进山门，心中微动，望向远处云海。\n" * 6),
+        "聊聊近况\n各位书友晚上好！今天更新推迟到晚上十点，顺便求一下月票和推荐票，感谢各位支持本书！",
+        "第三章 试炼\n" + ("次日清晨，林青前往演武场参加宗门试炼。\n" * 6),
+    ]
+    st_init = load_yaml_model(wf.state, BookState)
+    for idx, content in enumerate(raws):
+        rf = wf.root / "raw" / cat.chapters[idx].raw_filename
+        rf.write_text(content, encoding="utf-8")
+        st_init.chapters[idx].raw.sha256 = sha256_file(rf)
+    atomic_write_yaml(wf.state, st_init)
+    approve_full_crawl(wf.root, load_yaml_model(wf.report, CrawlReport))
+
+    run_id = str(uuid4())
+    run_dir = wf.root / "reports" / "runs" / run_id
+    run_dir.mkdir(parents=True, exist_ok=True)
+    cfg = OrchestratorConfig(
+        workspace_root=wf.root,
+        engine="hybrid",
+        requested_engine="hybrid",
+        effective_engine="hybrid",
+        hybrid_quality_profile="easy",
+        hybrid_quality_revision="easy-v1",
+        hybrid_glossary_mode="local",
+        seed_chapters=0,
+        start_at="translate",
+        stop_after="translate",
+        run_id=run_id,
+    )
+    chat_calls: list[list[dict]] = []
+
+    class FakeMgr:
+        owned_process = False
+
+        def is_healthy(self):
+            return True
+
+        def start(self):
+            pass
+
+        def stop(self):
+            pass
+
+    class FakeRunner:
+        ctx_size = 16384
+
+        def observed_slot_context(self):
+            return 16384
+
+        def _ensure_cjk_logit_bias(self):
+            return None
+
+        def _chat_complete(self, messages, **_kwargs):
+            chat_calls.append(messages)
+            idx = len(chat_calls)
+            if idx == 1:
+                body = "\n".join(
+                    "Lâm Thanh bước vào sơn môn, trong lòng khẽ động, nhìn ra biển mây."
+                    for _ in range(6)
+                )
+                txt = f"# Chương 1: Sơn Môn\n\n{body}"
+            elif idx == 2:
+                txt = (
+                    "# Chương 2: Trò Chuyện Tình Hình Gần Đây\n\n"
+                    "Chào buổi tối các đạo hữu! Hôm nay cập nhật lùi sang mười giờ tối, "
+                    "nhân tiện xin nguyệt phiếu và phiếu đề cử, cảm ơn mọi người ủng hộ bộ sách này!"
+                )
+            else:
+                body = "\n".join(
+                    "Sáng sớm hôm sau, Lâm Thanh đến diễn võ trường tham gia thí luyện tông môn."
+                    for _ in range(6)
+                )
+                txt = f"# Chương 3: Thí Luyện\n\n{body}"
+            return SimpleNamespace(
+                content=txt,
+                wall_seconds=0.1,
+                prompt_tokens=100,
+                completion_tokens=40,
+                decode_tok_per_s=95.0,
+                cached_tokens=0,
+                finish_reason="stop",
+                truncated=False,
+                requested_max_tokens=1024,
+            )
+
+        def extract_glossary_local(self, **_kwargs):
+            return {}, [], SimpleNamespace(content="{}", wall_seconds=0.05)
+
+        def repair_lines(self, **_kwargs):
+            return [], SimpleNamespace(content="{}", wall_seconds=0.05)
+
+    summary = RunSummary(
+        run_id=run_id,
+        start_at="translate",
+        stop_after="translate",
+        selected_span=("translate", "translate"),
+        current_phase="translate",
+        requested_formats=["epub"],
+    )
+    pipe = HybridTranslationPipeline(
+        config=cfg,
+        workspace_root=wf.root,
+        run_dir=run_dir,
+        tracer=ActivityTracer(run_dir, summary),
+        journal=AttemptJournal(run_dir / "attempts.json"),
+        llama_manager=FakeMgr(),
+        llama_runner=FakeRunner(),
+    )
+    out = pipe.run_translation_loop()
+    assert out["status"] == "completed"
+    assert len(chat_calls) == 3
+    # Ch 2 (author note): uses _NOTICE_RULES, omits <tail> from ch 1
+    assert "THÔNG BÁO / LỜI TÁC GIẢ" in chat_calls[1][0]["content"]
+    assert "<tail>" not in chat_calls[1][1]["content"]
+    # Ch 3 (prose after author note): omits <tail> from ch 2 author note
+    assert "<tail>" not in chat_calls[2][1]["content"]
+    # easy-provenance.json marks is_note accurately
+    prov = _json.loads(
+        (wf.root / "reports" / "easy-provenance.json").read_text(encoding="utf-8")
+    )
+    assert prov["1"]["is_note"] is False
+    assert prov["2"]["is_note"] is True
+    assert prov["3"]["is_note"] is False

@@ -176,6 +176,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_dev.add_argument("--books", type=Path, default=None)
     p_dev.add_argument("--env-file", type=Path, default=None)
     p_dev.add_argument("--confirm-gpu", action="store_true", default=False)
+    p_dev.add_argument("--reuse-baselines", action="store_true", default=False)
     sub.add_parser("freeze")
     sub.add_parser("eval")
     sub.add_parser("continuous")
@@ -246,7 +247,12 @@ def main(argv: list[str] | None = None) -> int:
                 return 3
             from tools.hybrid_benchmark.v2120.live_runner import run_dev_15
 
-            res = run_dev_15(root, args.books, env_file=args.env_file)
+            res = run_dev_15(
+                root,
+                args.books,
+                env_file=args.env_file,
+                reuse_baselines=bool(getattr(args, "reuse_baselines", False)),
+            )
             print(
                 json.dumps(
                     {

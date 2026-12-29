@@ -28,13 +28,17 @@ from dich_truyen_agent.models import ApprovalScope, CheckpointType, CrawlReport
 from dich_truyen_agent.orchestrator.easy_pipeline import _clean_continuation_piece
 from dich_truyen_agent.orchestrator.easy_prompt import (
     EASY_SAMPLING,
+    is_runtime_author_note,
     plan_easy,
     render_easy_span,
 )
 from dich_truyen_agent.orchestrator.easy_terms import prepare_terms
 from dich_truyen_agent.orchestrator.final_qa import (
+    DEFAULT_QA_BATCH_MAX_CHAPTERS,
+    DEFAULT_QA_BATCH_MAX_CJK,
     SEVERE_DEFECT_CODES,
     batch_easy_chapters_for_qa,
+    format_interleaved_bilingual_chapter,
     validate_bilingual_patch,
 )
 from dich_truyen_agent.orchestrator.models import OrchestratorConfig
@@ -615,10 +619,19 @@ def _prune_predecessor_for_slice_qa(branch_ws: Path, predecessor_cid: int) -> No
     )
 
 
+def _parse_iso_dt(value: Any) -> datetime | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        return datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
 def _read_orchestrator_run_telemetry(
     branch_ws: Path, run_id: str, *, wall_fallback: float
 ) -> tuple[int, int, float]:
-    """Return (inclusive_agy_tokens, unknown_usage_count, active_seconds) from run_summary.json."""
+    """Return (inclusive_agy_tokens, unknown_usage_count, active_wall_seconds) from run_summary.json."""
     summary_path = branch_ws / "reports" / "runs" / run_id / "run_summary.json"
     if not summary_path.is_file():
         return 0, 1, wall_fallback
@@ -626,14 +639,10 @@ def _read_orchestrator_run_telemetry(
     invs = data.get("invocations") or []
     agy_tok = 0
     unk = 0
-    active_s = 0.0
     saw_agy = False
     for inv in invs:
         if not isinstance(inv, dict):
             continue
-        dur = inv.get("duration_seconds")
-        if isinstance(dur, (int, float)) and dur >= 0:
-            active_s += float(dur)
         if inv.get("backend") == "llama_server":
             continue
         saw_agy = True
@@ -651,7 +660,25 @@ def _read_orchestrator_run_telemetry(
             tok = inclusive_tokens(tu)
             if tok is not None:
                 agy_tok = tok
-    return agy_tok, unk, (active_s if active_s > 0 else wall_fallback)
+
+    quota_wait_s = 0.0
+    for ev in data.get("quota_wait_events") or []:
+        if not isinstance(ev, dict):
+            continue
+        wait_v = ev.get("actual_seconds")
+        if not isinstance(wait_v, (int, float)):
+            wait_v = ev.get("wait_seconds")
+        if isinstance(wait_v, (int, float)) and wait_v > 0:
+            quota_wait_s += float(wait_v)
+
+    started_dt = _parse_iso_dt(data.get("started_at"))
+    finished_dt = _parse_iso_dt(data.get("finished_at"))
+    if started_dt is not None and finished_dt is not None and finished_dt >= started_dt:
+        raw_wall = (finished_dt - started_dt).total_seconds()
+    else:
+        raw_wall = float(wall_fallback)
+    active_s = max(0.001, raw_wall - quota_wait_s)
+    return agy_tok, unk, active_s
 
 
 def _load_branch_translations(branch_ws: Path, cids: list[int]) -> dict[int, str]:
@@ -725,6 +752,7 @@ def run_dev_15(
     agy_call_override: Callable[..., tuple[str, dict[str, int] | None, float]]
     | None = None,
     quota_guard: UltraQuotaGuard | None = None,
+    reuse_baselines: bool = False,
 ) -> dict[str, Any]:
     """Run the 15-chapter dev acceptance suite on real GPU/agy with strict ownership cleanup."""
     out_root = Path(root)
@@ -809,23 +837,50 @@ def run_dev_15(
     ckpt_path = dev_dir / "dev_checkpoint.json"
     if ckpt_path.is_file():
         ckpt = json.loads(ckpt_path.read_text(encoding="utf-8"))
-        completed_slices = set(ckpt.get("completed_slices") or [])
-        chapter_ckpt = dict(ckpt.get("chapters") or {})
         labels.update({int(k): v for k, v in (ckpt.get("labels") or {}).items()})
-        gold_defects.extend(ckpt.get("gold_defects") or [])
-        sel_detected.extend(ckpt.get("sel_detected") or [])
-        full_detected.extend(ckpt.get("full_detected") or [])
-        for d_target, key in (
-            (totals_cjk, "totals_cjk"),
-            (totals_sec, "totals_sec"),
-            (totals_tok, "totals_tok"),
-            (unknown_tok, "unknown_tok"),
-        ):
-            for k, v in (ckpt.get(key) or {}).items():
-                d_target[k] = v
-        for b_name, ch_map in (ckpt.get("grades") or {}).items():
-            for cid_s, g_obj in ch_map.items():
-                branch_records[b_name][int(cid_s)] = dict(g_obj)
+        if reuse_baselines:
+            raw_chapters = dict(ckpt.get("chapters") or {})
+            for cid_s, c_obj in raw_chapters.items():
+                if not isinstance(c_obj, dict):
+                    continue
+                kept: dict[str, Any] = {}
+                if "label" in c_obj:
+                    kept["label"] = c_obj["label"]
+                for base_b in ("A", "L0"):
+                    meta = c_obj.get(base_b)
+                    if _load_verified_private(private_dir, meta) is not None:
+                        kept[base_b] = dict(meta)
+                        totals_cjk[base_b] += int(meta.get("cjk", 0))
+                        totals_sec[base_b] += float(meta.get("sec", 0.0))
+                        totals_tok[base_b] += int(meta.get("tok", 0))
+                        unknown_tok[base_b] += int(meta.get("unk", 0))
+                if kept:
+                    chapter_ckpt[str(cid_s)] = kept
+            for stale_rel in ("D", "selective", "full"):
+                stale_dir = private_dir / stale_rel
+                if stale_dir.exists():
+                    shutil.rmtree(stale_dir, ignore_errors=True)
+            for spec in dev_specs:
+                stale_easy = clones_dir / spec["key"] / "branch-easy"
+                if stale_easy.exists():
+                    shutil.rmtree(stale_easy, ignore_errors=True)
+        else:
+            completed_slices = set(ckpt.get("completed_slices") or [])
+            chapter_ckpt = dict(ckpt.get("chapters") or {})
+            gold_defects.extend(ckpt.get("gold_defects") or [])
+            sel_detected.extend(ckpt.get("sel_detected") or [])
+            full_detected.extend(ckpt.get("full_detected") or [])
+            for d_target, key in (
+                (totals_cjk, "totals_cjk"),
+                (totals_sec, "totals_sec"),
+                (totals_tok, "totals_tok"),
+                (unknown_tok, "unknown_tok"),
+            ):
+                for k, v in (ckpt.get(key) or {}).items():
+                    d_target[k] = v
+            for b_name, ch_map in (ckpt.get("grades") or {}).items():
+                for cid_s, g_obj in ch_map.items():
+                    branch_records[b_name][int(cid_s)] = dict(g_obj)
 
     def _flush_ckpt() -> None:
         _write_checkpoint(
@@ -1315,8 +1370,11 @@ def run_dev_15(
                 )
                 merged_gloss = {**locked_terms, **window_overlay.get("proposed", {})}
 
+                prev_is_note = False
                 for cid, raw in chapters:
-                    is_note = labels[cid] == "author_note"
+                    is_note = labels[cid] == "author_note" or is_runtime_author_note(
+                        raw
+                    )
                     c_entry = chapter_ckpt.setdefault(str(cid), {})
                     cached_d = _load_verified_private(private_dir, c_entry.get("D"))
                     if cached_d is not None:
@@ -1332,9 +1390,10 @@ def run_dev_15(
                         t_d = time.monotonic()
                         plan_ctx = {
                             "style": style,
-                            "tail": "" if is_note else easy_tail,
+                            "tail": "" if (is_note or prev_is_note) else easy_tail,
                             "glossary": merged_gloss,
                             "note": is_note,
+                            "prev_is_note": prev_is_note,
                             "observed_slot": 16384,
                             "overrides": {},
                         }
@@ -1402,8 +1461,9 @@ def run_dev_15(
                     slice_preroute[cid] = (preroute_tok, preroute_unk)
                     if not is_note:
                         easy_tail = draft_d
+                    prev_is_note = is_note
 
-                # Batched agy final QA across slice (<= 5 chapters AND <= 10,000 CJK per batch)
+                # Batched agy final QA across slice (DEFAULT_QA_BATCH_MAX_CHAPTERS / DEFAULT_QA_BATCH_MAX_CJK)
                 if not all_easy_cached:
                     final_h_map: dict[int, str] = dict(slice_drafts)
                     batch_items = [
@@ -1412,12 +1472,15 @@ def run_dev_15(
                             "raw": dedup_leading_chapter_headers(raw),
                             "vi": slice_drafts[cid],
                             "cjk": count_cjk_chars(dedup_leading_chapter_headers(raw)),
-                            "is_note": labels[cid] == "author_note",
+                            "is_note": labels[cid] == "author_note"
+                            or is_runtime_author_note(raw),
                         }
                         for cid, raw in chapters
                     ]
                     qa_batches = batch_easy_chapters_for_qa(
-                        batch_items, max_chapters=5, max_cjk=10_000
+                        batch_items,
+                        max_chapters=DEFAULT_QA_BATCH_MAX_CHAPTERS,
+                        max_cjk=DEFAULT_QA_BATCH_MAX_CJK,
                     )
                     qa_tok_total = 0
                     qa_unk_total = 0
@@ -1428,14 +1491,12 @@ def run_dev_15(
                     for b_idx, batch in enumerate(qa_batches, start=1):
                         ch_blocks = []
                         for item in batch:
-                            numbered_vi = "\n".join(
-                                f"{i + 1}: {ln}"
-                                for i, ln in enumerate(item["vi"].splitlines())
+                            interleaved = format_interleaved_bilingual_chapter(
+                                item["raw"], item["vi"]
                             )
                             ch_blocks.append(
                                 f"=== CHAPTER {item['chapter_id']} ===\n"
-                                f"<source>\n{item['raw']}\n</source>\n"
-                                f"<translation_lines>\n{numbered_vi}\n</translation_lines>"
+                                f"<aligned_bilingual>\n{interleaved}\n</aligned_bilingual>"
                             )
                         b_prompt = (
                             "Bạn là biên tập viên song ngữ Trung–Việt ĐỘC LẬP. "

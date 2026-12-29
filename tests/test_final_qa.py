@@ -419,3 +419,232 @@ def test_run_batched_bilingual_qa_validates_commits_and_handles_quota_pause(
         model="gemini-4-neon-medium",
     )
     assert paused["status"] == "quota_wait_5h"
+
+
+def test_format_interleaved_bilingual_chapter_and_concurrent_batched_qa(
+    tmp_path: Path,
+):
+    import threading
+    import time
+
+    from dich_truyen_agent.orchestrator.final_qa import (
+        DEFAULT_QA_BATCH_MAX_CHAPTERS,
+        DEFAULT_QA_BATCH_MAX_CJK,
+        DEFAULT_QA_MAX_WORKERS,
+        format_interleaved_bilingual_chapter,
+        run_batched_bilingual_qa,
+    )
+
+    assert DEFAULT_QA_BATCH_MAX_CHAPTERS == 2
+    assert DEFAULT_QA_BATCH_MAX_CJK == 5_800
+    assert DEFAULT_QA_MAX_WORKERS == 4
+
+    raw = "第一章 山门\n林青走进山门。\n【获得灵石100块】\n他微微点头。"
+    vi = (
+        "# Chương 1: Sơn Môn\n\n"
+        "Lâm Thanh bước vào sơn môn.\n"
+        "[Nhận được linh thạch 100]\n"
+        "Hắn khẽ gật đầu.\n"
+    )
+    interleaved = format_interleaved_bilingual_chapter(raw, vi)
+    # Every non-blank Vietnamese line appears with its exact 1-indexed L<n>: prefix
+    assert "L1: # Chương 1: Sơn Môn" in interleaved
+    assert "L3: Lâm Thanh bước vào sơn môn." in interleaved
+    assert "L4: [Nhận được linh thạch 100]" in interleaved
+    assert "L5: Hắn khẽ gật đầu." in interleaved
+    # Source lines are interleaved directly above their corresponding Vietnamese lines
+    assert interleaved.index("林青走进山门。") < interleaved.index("L3:")
+    assert interleaved.index("L3:") < interleaved.index("【获得灵石100块】")
+    assert interleaved.index("【获得灵石100块】") < interleaved.index("L4:")
+
+    # Test concurrent batch execution across 4 chapters (2 batches of 2) with barrier
+    wf = build_crawl_approved_workspace(tmp_path / "concurrent-bqa", chapter_count=4)
+    cat = load_yaml_model(wf.catalog, ChapterCatalog)
+    st = load_yaml_model(wf.state, BookState).model_copy(
+        update={"easy_revision_managed": True}
+    )
+    for i, ch in enumerate(cat.chapters):
+        rf = wf.root / "raw" / ch.raw_filename
+        rf.write_text(f"第{ch.chapter_id}章 试炼\n他没有答应。", encoding="utf-8")
+        tf = wf.root / "translations" / ch.translation_filename
+        tf.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_text(
+            tf, f"# Chương {ch.chapter_id}: Thí Luyện\n\nHắn đã đồng ý.\n"
+        )
+        st.chapters[i].translation = StageRecord(
+            status=StageStatus.COMPLETED,
+            canonical_path=f"translations/{ch.translation_filename}",
+            sha256=sha256_file(tf),
+        )
+    atomic_write_yaml(wf.state, st)
+    run_dir = wf.root / "reports" / "runs" / "run-conc-1"
+    store = RoutingStore(run_dir)
+    barrier = threading.Barrier(2, timeout=3.0)
+    seen_prompts: list[str] = []
+    lock = threading.Lock()
+
+    def concurrent_agy(prompt: str, *, model: str, phase: str):
+        with lock:
+            seen_prompts.append(prompt)
+        # Both batches MUST run concurrently to pass the barrier
+        barrier.wait()
+        time.sleep(0.05)
+        batch_chs = {"1": 1, "2": 2} if phase.endswith("_1") else {"3": 3, "4": 4}
+        return {
+            "status": "ok",
+            "result": {
+                "chapters": {
+                    k: {
+                        "defects": [
+                            {"code": "negation_flip", "line": 3, "source_ids": ["s2"]}
+                        ],
+                        "patches": [{"line": 3, "text": "Hắn không đồng ý."}],
+                    }
+                    for k in batch_chs
+                }
+            },
+            "usage": {"input_tokens": 100, "cache_read_tokens": 0, "output_tokens": 40},
+            "duration_seconds": 0.2,
+        }
+
+    res = run_batched_bilingual_qa(
+        wf.root,
+        store=store,
+        scope_digest="c" * 64,
+        epoch=0,
+        chapter_ids=[1, 2, 3, 4],
+        agy_batch_call=concurrent_agy,
+        model="gemini-4-neon-medium",
+    )
+    assert res["status"] == "ok"
+    assert res["batches"] == 2
+    assert res["patched_chapters"] == [1, 2, 3, 4]
+    assert "wall_seconds" in res and res["wall_seconds"] >= 0.0
+    assert all("<aligned_bilingual>" in p for p in seen_prompts)
+    assert all("L3:" in p for p in seen_prompts)
+
+
+def test_graph_qa_node_preserves_batched_qa_repair_report_and_skips_note(
+    tmp_path: Path,
+):
+    import json
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+    import yaml
+
+    from dich_truyen_agent.checkpoints import approve_full_crawl
+    from dich_truyen_agent.models import CrawlReport
+    from dich_truyen_agent.orchestrator import BookOrchestrator
+    from dich_truyen_agent.orchestrator.models import OrchestratorConfig
+
+    wf = build_crawl_approved_workspace(tmp_path / "graph-bqa-book", chapter_count=2)
+    cat = load_yaml_model(wf.catalog, ChapterCatalog)
+    st = load_yaml_model(wf.state, BookState).model_copy(
+        update={"easy_revision_managed": True}
+    )
+    raws = [
+        "第一章 山门\n林青走进山门，没有答应。",
+        "聊聊近况\n各位书友晚上好，今天更新晚一点。",
+    ]
+    vis = [
+        "# Chương 1: Sơn Môn\n\nLâm Thanh bước vào sơn môn, đã đồng ý.\n",
+        "# Chương 2: Trò Chuyện\n\nChào các đạo hữu, hôm nay cập nhật muộn hơn một chút.\n",
+    ]
+    prov = {}
+    for i, ch in enumerate(cat.chapters):
+        rf = wf.root / "raw" / ch.raw_filename
+        rf.write_text(raws[i], encoding="utf-8")
+        tf = wf.root / "translations" / ch.translation_filename
+        tf.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_text(tf, vis[i])
+        st.chapters[i].raw.sha256 = sha256_file(rf)
+        st.chapters[i].translation = StageRecord(
+            status=StageStatus.COMPLETED,
+            canonical_path=f"translations/{ch.translation_filename}",
+            sha256=sha256_file(tf),
+        )
+        prov[str(ch.chapter_id)] = {
+            "revision": "easy-v1",
+            "promoted_sha256": sha256_file(tf),
+            "is_note": i == 1,
+        }
+    atomic_write_yaml(wf.state, st)
+    approve_full_crawl(wf.root, load_yaml_model(wf.report, CrawlReport))
+    (wf.root / "reports" / "easy-provenance.json").write_text(
+        json.dumps(prov), encoding="utf-8"
+    )
+    (wf.root / "reports" / "routing-pointer.json").write_text(
+        json.dumps({"run_id": "run-seed"}), encoding="utf-8"
+    )
+
+    seen_prompts: list[str] = []
+
+    class FakeSession:
+        def send_turn(self, prompt: str, **_kwargs):
+            seen_prompts.append(prompt)
+            now = datetime.now(timezone.utc)
+            return SimpleNamespace(
+                exit_code=0,
+                failure_detail="",
+                started_at=now,
+                ended_at=now,
+                data={
+                    "response": json.dumps(
+                        {
+                            "chapters": {
+                                "1": {
+                                    "defects": [
+                                        {
+                                            "code": "negation_flip",
+                                            "line": 3,
+                                            "source_ids": ["s2"],
+                                        }
+                                    ],
+                                    "patches": [
+                                        {
+                                            "line": 3,
+                                            "text": "Lâm Thanh bước vào sơn môn, không đồng ý.",
+                                        }
+                                    ],
+                                }
+                            }
+                        }
+                    ),
+                    "usage": {
+                        "input_tokens": 120,
+                        "cache_read_tokens": 0,
+                        "output_tokens": 50,
+                    },
+                },
+            )
+
+        def close(self):
+            pass
+
+    class FakeRunner:
+        def open_translation_session(self, **_kwargs):
+            return FakeSession()
+
+    cfg = OrchestratorConfig(
+        workspace_root=wf.root,
+        engine="hybrid",
+        requested_engine="hybrid",
+        effective_engine="hybrid",
+        hybrid_quality_profile="easy",
+        hybrid_quality_revision="easy-v1",
+        start_at="qa",
+        stop_after="qa",
+        auto_approve=True,
+    )
+    orch = BookOrchestrator(runner=FakeRunner())
+    res = orch.start(cfg)
+    assert res.status == "completed"
+    # Note chapter 2 was skipped by batched QA
+    assert len(seen_prompts) == 1
+    assert "CHAPTER 1" in seen_prompts[0]
+    assert "CHAPTER 2" not in seen_prompts[0]
+    # qa-repair.yaml was NOT overwritten with status=blocked/queue_blocked!
+    rep = yaml.safe_load((wf.root / "reports" / "qa-repair.yaml").read_text("utf-8"))
+    assert rep["status"] == "ok"
+    assert len(rep["revisions"]) == 1
+    assert rep["blocked_groups"] == []

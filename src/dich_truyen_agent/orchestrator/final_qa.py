@@ -3,17 +3,22 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 import json
 from pathlib import Path
 import re
+import time
 from typing import Any
 
 import yaml
 
 from dich_truyen_agent.models import QAFinding, QAFindingType, QAReport
 from dich_truyen_agent.orchestrator.easy_repair import _apply_line_patch
-from dich_truyen_agent.orchestrator.qa_alignment import dedup_leading_chapter_headers
+from dich_truyen_agent.orchestrator.qa_alignment import (
+    align,
+    dedup_leading_chapter_headers,
+)
 from dich_truyen_agent.orchestrator.session_budget import count_cjk_chars
 from dich_truyen_agent.qa import _find_archaic_modern_pronoun_hits
 from dich_truyen_agent.qa_queue import build_queue
@@ -30,6 +35,9 @@ from dich_truyen_agent.text_norm import (
 )
 
 MAX_FINAL_QA_ROUNDS = 2
+DEFAULT_QA_BATCH_MAX_CHAPTERS = 2
+DEFAULT_QA_BATCH_MAX_CJK = 5_800
+DEFAULT_QA_MAX_WORKERS = 4
 SEVERE_DEFECT_CODES: tuple[str, ...] = (
     "major_mistranslation",
     "negation_flip",
@@ -563,8 +571,8 @@ def run_final_qa(
 def batch_easy_chapters_for_qa(
     chapters: list[dict[str, Any]],
     *,
-    max_chapters: int = 5,
-    max_cjk: int = 10_000,
+    max_chapters: int = DEFAULT_QA_BATCH_MAX_CHAPTERS,
+    max_cjk: int = DEFAULT_QA_BATCH_MAX_CJK,
 ) -> list[list[dict[str, Any]]]:
     """Group prose easy-v1 chapters in ascending order respecting dual chapter & CJK caps."""
     ordered = sorted(
@@ -705,6 +713,52 @@ def _load_glossary_summary(root: Path, combined_raw: str) -> tuple[str, set[str]
     return "\n".join(lines[:200]), rejected
 
 
+def format_interleaved_bilingual_chapter(raw: str, vi: str) -> str:
+    """Interleave aligned Chinese source regions directly above exact 1-indexed Vietnamese lines."""
+    regions = align(raw or "", vi or "")
+    vi_lines_meta: list[tuple[int, int, int, str]] = []
+    offset = 0
+    for ln_no, raw_ln in enumerate((vi or "").splitlines(keepends=True), start=1):
+        start = offset
+        end = offset + len(raw_ln)
+        offset = end
+        stripped = raw_ln.rstrip("\r\n")
+        if stripped.strip():
+            vi_lines_meta.append((ln_no, start, end, stripped))
+
+    blocks: list[str] = []
+    emitted: set[int] = set()
+    for reg in regions:
+        r_id = str(reg.get("id") or "r?")
+        s_ids = ",".join(str(x) for x in (reg.get("source_ids") or [])) or "none"
+        src_txt = str(reg.get("source_text") or "").strip()
+        t_start, t_end = (reg.get("offsets") or {}).get("target", (0, 0))
+        matched_vi: list[str] = []
+        if t_end > t_start:
+            for ln_no, s, e, txt in vi_lines_meta:
+                if ln_no not in emitted and s >= t_start and e <= t_end:
+                    emitted.add(ln_no)
+                    matched_vi.append(f"L{ln_no}: {txt}")
+        header = (
+            f"[{r_id} | {s_ids}] {src_txt}"
+            if src_txt
+            else f"[{r_id} | {s_ids}] (no source)"
+        )
+        if matched_vi:
+            blocks.append(header + "\n" + "\n".join(matched_vi))
+        else:
+            blocks.append(header + "\n(missing translation)")
+
+    extra_vi = [
+        f"L{ln_no}: {txt}"
+        for ln_no, _s, _e, txt in vi_lines_meta
+        if ln_no not in emitted
+    ]
+    if extra_vi:
+        blocks.append("[extra]\n" + "\n".join(extra_vi))
+    return "\n\n".join(blocks)
+
+
 def run_batched_bilingual_qa(
     root: Path,
     *,
@@ -714,8 +768,9 @@ def run_batched_bilingual_qa(
     chapter_ids: list[int],
     agy_batch_call: Callable[..., dict[str, Any]],
     model: str,
-    max_chapters: int = 5,
-    max_cjk: int = 10_000,
+    max_chapters: int = DEFAULT_QA_BATCH_MAX_CHAPTERS,
+    max_cjk: int = DEFAULT_QA_BATCH_MAX_CJK,
+    max_workers: int = DEFAULT_QA_MAX_WORKERS,
     note_chapter_ids: set[int] | None = None,
     tracer: Any = None,
 ) -> dict[str, Any]:
@@ -761,26 +816,33 @@ def run_batched_bilingual_qa(
     total_seconds = 0.0
 
     codes_str = ", ".join(SEVERE_DEFECT_CODES)
+    prepared: list[tuple[int, list[dict[str, Any]], str, set[str]]] = []
     for b_idx, batch in enumerate(batches, start=1):
         combined_raw = "\n".join(ch["raw"] for ch in batch)
         gloss_excerpt, rejected_aliases = _load_glossary_summary(root, combined_raw)
         ch_blocks: list[str] = []
         for ch in batch:
-            numbered_vi = "\n".join(
-                f"{i + 1}: {ln}" for i, ln in enumerate(ch["vi"].splitlines())
-            )
+            interleaved = format_interleaved_bilingual_chapter(ch["raw"], ch["vi"])
             ch_blocks.append(
                 f"=== CHAPTER {ch['chapter_id']} ===\n"
-                f"<source>\n{ch['raw']}\n</source>\n"
-                f"<translation_lines>\n{numbered_vi}\n</translation_lines>"
+                f"<aligned_bilingual>\n{interleaved}\n</aligned_bilingual>"
             )
         prompt = (
             "Bạn là biên tập viên song ngữ Trung–Việt ĐỘC LẬP cho tiểu thuyết tiên hiệp. "
-            "Quét từng chương trong lô sau và CHỈ báo các lỗi NGHIÊM TRỌNG thuộc đúng 7 mã sau: "
-            f"[{codes_str}]. "
+            "Mỗi đoạn nguyên tác `[rK | s...]` đặt ngay phía trên các dòng dịch tương ứng có đánh số 1-indexed `L<n>:`. "
+            "Đọc đối chiếu TỪNG ĐOẠN và CHỈ báo các lỗi NGHIÊM TRỌNG thuộc đúng 7 mã sau: "
+            f"[{codes_str}].\n"
+            "Danh mục kiểm tra bắt buộc:\n"
+            "1. `major_mistranslation`: dịch sai nghĩa thành ngữ/điển cố/ẩn dụ/động từ/mệnh đề, dịch đoán chữ.\n"
+            "2. `negation_flip`: đảo ngược phủ định/khẳng định.\n"
+            "3. `role_reversal`: nhầm chủ-tân, nhầm vai nhân vật hoặc người nói.\n"
+            "4. `wrong_canonical_name`: sai tên nhân vật, địa danh, tông môn, công pháp so với `<glossary>`.\n"
+            "5. `number_unit_error`: sai con số, thứ tự, đơn vị (vạn/nghìn/trăm, thời gian, số lượng, cảnh giới).\n"
+            "6. `bracket_payload_error`: kiểm tra TỪNG cặp `【…】` → `[…]`, đảm bảo đủ cặp, dịch ĐÚNG nghĩa và ĐÚNG mọi con số bên trong `[…]`.\n"
+            "7. `major_omission_or_hallucination`: bỏ sót câu/ý quan trọng hoặc thêm tình tiết không có trong nguyên tác.\n"
             "TUYỆT ĐỐI KHÔNG sửa lỗi chọn từ phong cách nhỏ. "
-            "Với mỗi chương có lỗi nghiêm trọng, trả về `patches` đúng số dòng 1-indexed cần sửa "
-            "(giữ nguyên định dạng, bảo toàn `[…]` và số liệu, không để sót chữ Hán, "
+            "Với mỗi chương có lỗi nghiêm trọng, trả về `patches` đúng số dòng 1-indexed `n` từ tiền tố `L<n>:` "
+            "(KHÔNG kèm tiền tố `L<n>:` trong `text`; giữ nguyên định dạng, bảo toàn `[…]` và số liệu, không để sót chữ Hán, "
             "không dùng đại từ hiện đại nếu tone cổ trang). Chương sạch trả `defects: [], patches: []`. "
             'Chỉ trả JSON nghiêm ngặt: {"chapters": {"<chapter_id>": '
             '{"defects": [{"code": "<1 trong 7 mã>", "line": <int>, "source_ids": ["s1"]}], '
@@ -788,7 +850,33 @@ def run_batched_bilingual_qa(
             + (f"<glossary>\n{gloss_excerpt}\n</glossary>\n\n" if gloss_excerpt else "")
             + "\n\n".join(ch_blocks)
         )
-        resp = agy_batch_call(prompt, model=model, phase=f"final_qa_batch_{b_idx}")
+        prepared.append((b_idx, batch, prompt, rejected_aliases))
+
+    t0 = time.monotonic()
+    responses: dict[int, Any] = {}
+    worker_count = min(max(1, int(max_workers)), len(prepared)) if prepared else 0
+    if worker_count > 1:
+        with ThreadPoolExecutor(max_workers=worker_count) as pool:
+            futs = {
+                b_idx: pool.submit(
+                    agy_batch_call,
+                    prompt,
+                    model=model,
+                    phase=f"final_qa_batch_{b_idx}",
+                )
+                for b_idx, _batch, prompt, _rej in prepared
+            }
+            for b_idx, fut in futs.items():
+                responses[b_idx] = fut.result()
+    else:
+        for b_idx, _batch, prompt, _rej in prepared:
+            responses[b_idx] = agy_batch_call(
+                prompt, model=model, phase=f"final_qa_batch_{b_idx}"
+            )
+    wall_seconds = max(0.0, time.monotonic() - t0)
+
+    for b_idx, batch, _prompt, rejected_aliases in prepared:
+        resp = responses.get(b_idx)
         if isinstance(resp, dict) and resp.get("status") in (
             "paused",
             "quota_wait_5h",
@@ -808,6 +896,7 @@ def run_batched_bilingual_qa(
                 "patched_chapters": patched_chapters,
                 "usage": total_usage,
                 "duration_seconds": total_seconds,
+                "wall_seconds": wall_seconds,
                 "report_path": str(rep_path),
                 "repair_digest": digest,
             }
@@ -901,6 +990,7 @@ def run_batched_bilingual_qa(
         "batches": len(batches),
         "usage": total_usage,
         "duration_seconds": total_seconds,
+        "wall_seconds": wall_seconds,
         "report_path": str(rep_path),
         "repair_digest": digest,
     }

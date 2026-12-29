@@ -6,13 +6,21 @@ from html import escape
 import re
 from typing import Any
 
+from dich_truyen_agent.orchestrator.difficulty_features import (
+    _NOTICE_BODY_RE,
+    _NOTICE_TITLE_RE,
+    _QUOTE_BLOCK_RE,
+)
 from dich_truyen_agent.orchestrator.hybrid_budget import budget, prompt_tokens
 from dich_truyen_agent.orchestrator.hybrid_chunks import _scan
 from dich_truyen_agent.orchestrator.hybrid_prompt import (
     accepted_tail,
     note_clause,
 )
-from dich_truyen_agent.orchestrator.qa_alignment import dedup_leading_chapter_headers
+from dich_truyen_agent.orchestrator.qa_alignment import (
+    _ZH_HEADER_RE,
+    dedup_leading_chapter_headers,
+)
 from dich_truyen_agent.orchestrator.runners.llama_server import (
     _estimate_content_tokens,
     _format_style_block,
@@ -38,10 +46,28 @@ _EASY_BRACKET_RULE = (
 )
 _NOTICE_RULES = (
     "Bạn đang dịch một THÔNG BÁO / LỜI TÁC GIẢ thuần túy (không lẫn nội dung truyện). "
-    "Dịch đầy đủ ý, giữ nguyên con số, tiêu đề, phân cảnh; không thêm bình luận hay kéo ngữ cảnh chương trước."
+    "Dịch ĐẦY ĐỦ, CHÍNH XÁC từng câu; bảo toàn NGUYÊN VẸN mọi con số, mốc giờ, ngày tháng, "
+    "số chương, số phiếu, tiêu đề và dòng phân cảnh. "
+    "TUYỆT ĐỐI không sáng tác thêm tình tiết, không thêm bình luận, và không kéo ngữ cảnh chương trước."
 )
 _OPEN_CLOSE_PAIRS = (("【", "】"), ("“", "”"), ("「", "」"), ("『", "』"), ("《", "》"))
 _BRACKET_RE = re.compile(r"[【】]")
+
+
+def is_runtime_author_note(raw: str) -> bool:
+    """Detect standalone short author notices at runtime without altering calibration features."""
+    cleaned = dedup_leading_chapter_headers(raw or "")
+    lines = [ln.strip() for ln in cleaned.splitlines() if ln.strip()]
+    if not lines:
+        return False
+    title = lines[0]
+    if count_cjk_chars(cleaned) > 450:
+        return False
+    if len(_QUOTE_BLOCK_RE.findall(cleaned)) >= 2:
+        return False
+    if _NOTICE_TITLE_RE.search(title):
+        return True
+    return not _ZH_HEADER_RE.match(title) and bool(_NOTICE_BODY_RE.search(cleaned))
 
 
 def _sanitize_data(text: str) -> str:

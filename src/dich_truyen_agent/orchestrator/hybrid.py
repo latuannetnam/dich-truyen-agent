@@ -7,7 +7,12 @@ from hashlib import sha256
 from uuid import uuid4
 
 from dich_truyen_agent.hybrid_warnings import QualityRecord
-from .easy_prompt import EASY_SAMPLING, plan_easy, render_easy_span
+from .easy_prompt import (
+    EASY_SAMPLING,
+    is_runtime_author_note,
+    plan_easy,
+    render_easy_span,
+)
 from .easy_terms import sanitize_archaic_pronoun_fields
 from .hybrid_budget import is_cut
 from .hybrid_prompt import accepted_tail, select_glossary, plan_prompt
@@ -379,6 +384,7 @@ class HybridTranslationPipeline:
         self.config = config
         self.balanced = config.hybrid_quality_profile == "balanced"
         self.easy = config.hybrid_quality_profile == "easy"
+        self._prev_easy_was_note = False
         self._state: BalancedChapter | None = None
         self._part: ChunkPlan | None = None
         self._attempt = 1
@@ -1339,6 +1345,8 @@ class HybridTranslationPipeline:
         prev_tail_chapter: str,
         style_data: dict[str, Any],
         style_tone: str,
+        is_note: bool = False,
+        prev_is_note: bool = False,
     ) -> tuple[list[str], int, list[dict[str, str]], bool, dict[str, Any] | None]:
         """Execute unified easy-v1 local translation + CPU deterministic checks + 1 local JSON repair."""
         import re as _re
@@ -1363,7 +1371,8 @@ class HybridTranslationPipeline:
             "style": style_data,
             "tail": prev_tail_chapter,
             "glossary": gloss_dict,
-            "note": False,
+            "note": bool(is_note),
+            "prev_is_note": bool(prev_is_note),
             "observed_slot": slot,
             "overrides": overrides,
         }
@@ -2289,6 +2298,7 @@ class HybridTranslationPipeline:
                         style=style_data,
                         chunked=is_chunked,
                     )
+                is_easy_note = is_runtime_author_note(raw_text) if self.easy else False
                 if self.balanced:
                     self._state.tail = prev_tail_chapter
                     stop = self._balanced_ranges(self._state, chunks)
@@ -2300,6 +2310,21 @@ class HybridTranslationPipeline:
                     ch_repaired_chunks = self._state.repaired
                     is_chunked = len(translated_chunks) > 1
                 elif self.easy:
+                    prev_is_note = self._prev_easy_was_note
+                    if not prev_is_note and cid > 1:
+                        prev_ch = next(
+                            (c for c in catalog.chapters if c.chapter_id == cid - 1),
+                            None,
+                        )
+                        if prev_ch is not None:
+                            prev_raw_p = self.paths.raw / prev_ch.raw_filename
+                            if prev_raw_p.is_file():
+                                try:
+                                    prev_is_note = is_runtime_author_note(
+                                        prev_raw_p.read_text(encoding="utf-8")
+                                    )
+                                except OSError:
+                                    prev_is_note = False
                     (
                         translated_chunks,
                         ch_repaired_chunks,
@@ -2313,6 +2338,8 @@ class HybridTranslationPipeline:
                         prev_tail_chapter=prev_tail_chapter,
                         style_data=style_data,
                         style_tone=style_tone,
+                        is_note=is_easy_note,
+                        prev_is_note=prev_is_note,
                     )
                     if stop is not None:
                         if _is_pause_stop(stop):
@@ -2642,11 +2669,13 @@ class HybridTranslationPipeline:
                                 prov_data[str(cid)] = {
                                     "revision": "easy-v1",
                                     "promoted_sha256": prom_hash,
+                                    "is_note": bool(is_easy_note),
                                 }
                                 atomic_write_text(
                                     prov_path,
                                     json.dumps(prov_data, indent=2, sort_keys=True),
                                 )
+                                self._prev_easy_was_note = bool(is_easy_note)
                             elif self.config.hybrid_glossary_mode == "local":
                                 self._mine_local_chapter_glossary(cid, raw_text)
                             self.tracer.write_summary()

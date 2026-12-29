@@ -2508,6 +2508,7 @@ def build_orchestrator_graph(
             )
 
             # Run batched agy bilingual semantic QA + surgical line-patch on easy-v1 chapters
+            ran_batched_bqa = False
             if (
                 effective_qa_repair == "auto"
                 and qa_manifest is None
@@ -2515,6 +2516,10 @@ def build_orchestrator_graph(
                 and runner is not None
                 and hasattr(runner, "open_translation_session")
             ):
+                from dich_truyen_agent.orchestrator.easy_prompt import (
+                    is_runtime_author_note,
+                )
+
                 esc_model = (
                     getattr(config, "escalation_model", None) or "gemini-4-neon-medium"
                 )
@@ -2546,11 +2551,20 @@ def build_orchestrator_graph(
                             or entry.get("revision") != "easy-v1"
                         ):
                             continue
+                        if entry.get("is_note") is True:
+                            continue
                         cur_sha = sha256_file(tf)
                         if entry.get("qa_audited_sha256") == cur_sha:
                             continue
+                    else:
+                        try:
+                            if is_runtime_author_note(rf.read_text(encoding="utf-8")):
+                                continue
+                        except OSError:
+                            pass
                     easy_cids.append(ch.chapter_id)
                 if easy_cids:
+                    ran_batched_bqa = True
 
                     def _agy_qa_batch(
                         prompt: str, *, model: str, phase: str
@@ -2652,32 +2666,38 @@ def build_orchestrator_graph(
                             prov_path, json.dumps(prov_map, indent=2, sort_keys=True)
                         )
 
-            fqa_res = run_final_qa(
-                workspace_root,
-                {
-                    "store": store,
-                    "scope_digest": scope_digest,
-                    "epoch": int(state.get("routing_epoch", 0)),
-                    "scan_findings": lambda r: [
-                        {
-                            "chapter_id": f.chapter_id,
-                            "severity": f.severity,
-                            "reason_code": str(
-                                f.details.get("reason_code") or f.finding_type.value
-                            ),
-                        }
-                        for f in run_qa_check(r).findings
-                    ],
-                },
-                mode=effective_qa_repair or "report",
-                manifest=Path(qa_manifest) if qa_manifest else None,
-            )
-            if fqa_res["status"] in ("paused", "quota_wait_5h", "blocked"):
-                return {
-                    "status": fqa_res["status"],
-                    "error_code": fqa_res.get("error_code") or "needs_repair",
-                    "error_message": f"Final QA repair ended with {fqa_res['status']} ({fqa_res.get('error_code')})",
-                }
+            if qa_manifest is not None or not ran_batched_bqa:
+                fqa_mode = (
+                    "report"
+                    if qa_manifest is None and is_easy_managed
+                    else (effective_qa_repair or "report")
+                )
+                fqa_res = run_final_qa(
+                    workspace_root,
+                    {
+                        "store": store,
+                        "scope_digest": scope_digest,
+                        "epoch": int(state.get("routing_epoch", 0)),
+                        "scan_findings": lambda r: [
+                            {
+                                "chapter_id": f.chapter_id,
+                                "severity": f.severity,
+                                "reason_code": str(
+                                    f.details.get("reason_code") or f.finding_type.value
+                                ),
+                            }
+                            for f in run_qa_check(r).findings
+                        ],
+                    },
+                    mode=fqa_mode,
+                    manifest=Path(qa_manifest) if qa_manifest else None,
+                )
+                if fqa_res["status"] in ("paused", "quota_wait_5h", "blocked"):
+                    return {
+                        "status": fqa_res["status"],
+                        "error_code": fqa_res.get("error_code") or "needs_repair",
+                        "error_message": f"Final QA repair ended with {fqa_res['status']} ({fqa_res.get('error_code')})",
+                    }
             report = run_qa_check(workspace_root)
             if scope_digest:
                 from dich_truyen_agent.qa import merge_ledger_findings

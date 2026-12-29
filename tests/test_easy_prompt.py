@@ -138,3 +138,41 @@ def test_easy_prompt_l0_system_glossary_dedup_header_and_render_continuation(
     assert cont["route"] == "local"
     assert "Đoạn 1 vừa dịch xong ở đây." in cont["messages"][1]["content"]
     assert "Đuôi chương 3." not in cont["messages"][1]["content"]
+
+
+def test_is_runtime_author_note_detects_non_chapter_notice_and_ignores_prose(
+    easy_context,
+):
+    from dich_truyen_agent.orchestrator.easy_prompt import is_runtime_author_note
+
+    # Non-chapter title without explicit "请假" in title, but body has notice cues
+    notice_raw = (
+        "新年快乐，聊聊近况\n"
+        "各位书友新年好！今天更新稍微晚一点，晚上十点发两章，顺便求一下月票和推荐票，感谢大家支持本书！"
+    )
+    assert is_runtime_author_note(notice_raw) is True
+
+    # Explicit notice title
+    assert is_runtime_author_note("请假条\n家里有事，明天恢复正常更新。") is True
+
+    # Standard numbered chapter with narrative prose (even if short) is NOT a note
+    prose_raw = (
+        "第一百章 试炼\n"
+        "“师兄，前面有动静。”\n"
+        "“小心些，莫要惊动了山中妖兽。”\n"
+        "林青握紧长剑，缓缓走入迷雾之中。"
+    )
+    assert is_runtime_author_note(prose_raw) is False
+
+    # Long chapter (>450 CJK) even with non-chapter title is NOT a note
+    long_raw = "新年特别篇\n" + ("各位书友大家好，这是一段很长的正文内容。" * 40)
+    assert is_runtime_author_note(long_raw) is False
+
+    # Strengthened _NOTICE_RULES preserves numbers/dates/times and forbids inventing content
+    note_plan = plan_easy(
+        notice_raw, 1453, {**easy_context, "tail": "OLD_TAIL", "note": True}, 16384
+    )
+    sys_msg = note_plan[0]["messages"][0]["content"]
+    assert "mốc giờ" in sys_msg or "ngày tháng" in sys_msg
+    assert "không sáng tác thêm" in sys_msg.lower()
+    assert "<tail>" not in note_plan[0]["messages"][1]["content"]

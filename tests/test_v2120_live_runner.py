@@ -185,7 +185,13 @@ def test_run_dev_15_mocked_and_stops_owned_server(tmp_path: Path):
     mgr = FakeLlamaManager()
 
     def fake_agy(prompt: str, *, model: str, phase: str):
-        usage = {"input_tokens": 500, "cache_read_tokens": 0, "output_tokens": 500}
+        usage = {"input_tokens": 500, "cache_read_tokens": 0, "output_tokens": 250}
+        if phase.startswith("A_ch"):
+            return (
+                "# Chương 1: T\n\nLâm Thanh bước vào sơn môn.",
+                {"input_tokens": 3000, "cache_read_tokens": 0, "output_tokens": 1000},
+                0.5,
+            )
         if phase.startswith("label_ch"):
             cid = int(phase.split("ch")[1])
             lbl = "author_note" if cid == 1453 else "prose"
@@ -230,7 +236,7 @@ def test_run_dev_15_mocked_and_stops_owned_server(tmp_path: Path):
         assert res["selective"]["complete"] is True
         assert res["full"]["complete"] is True
         assert res["selective"]["hybrid"] == 8.5
-        assert res["selective"]["cost_ratio"] == 0.2
+        assert res["selective"]["cost_ratio"] == 0.1
         assert res["winning_mode"] in ("selective", "none")
         assert (bench_root / "dev_metrics.json").is_file()
         saved = json.loads(
@@ -363,8 +369,10 @@ def test_easy_tail_chains_and_normalizes_draft_d(tmp_path: Path):
         # Chapter 5 prompt must contain normalized tail from D of ch 4 (not only init_tail)
         assert len(seen_prompts) >= 2
         assert "Đuôi_D_1." in seen_prompts[1]
-        # Author note ch 1453 (index 13 in 15 chapters) must NOT overwrite easy_tail for ch 1454 (index 14)
-        assert "Đuôi_D_13." in seen_prompts[14]
+        # Author note ch 1453 (index 13 in 15 chapters) isolates both itself and ch 1454 (prev_is_note=True)
+        assert "<tail>" not in json.loads(seen_prompts[13])[1]["content"]
+        assert "<tail>" not in json.loads(seen_prompts[14])[1]["content"]
+        assert "Đuôi_D_14." not in json.loads(seen_prompts[14])[1]["content"]
         assert "Đuôi_D_14." not in seen_prompts[14]
     finally:
         if bench_root.exists():
@@ -645,9 +653,10 @@ def test_unified_dev_15_runs_batched_final_qa_without_gemma_self_audit(tmp_path:
                 {"input_tokens": 8000, "cache_read_tokens": 0, "output_tokens": 2000},
                 0.1,
             )
-        usage = {"input_tokens": 3000, "cache_read_tokens": 0, "output_tokens": 1000}
+        usage = {"input_tokens": 1000, "cache_read_tokens": 0, "output_tokens": 500}
         if phase.startswith("final_qa_batch_"):
             batch_qa_phases.append(phase)
+            assert "<aligned_bilingual>" in prompt
             return (
                 json.dumps(
                     {
@@ -714,8 +723,8 @@ def test_unified_dev_15_runs_batched_final_qa_without_gemma_self_audit(tmp_path:
         )
         # Gemma self-audit retired (0 calls!)
         assert gemma_audit_calls == 0
-        # Batched agy final QA ran once per slice (3 slices -> 3 batch calls, not 15 per-chapter!)
-        assert len(batch_qa_phases) == 3
+        # Finer 2-ch batches across 3 slices (3 + 3 + 2 = 8 batches, < 15 per-chapter)
+        assert len(batch_qa_phases) == 8
         h4 = (bench_root / "dev" / "private" / "selective" / "ch-0004-H.txt").read_text(
             encoding="utf-8"
         )
@@ -845,6 +854,180 @@ def test_slice_branch_clone_runs_book_orchestrator_qa_after_pruning_predecessor(
             and int(f.get("chapter_id", -1)) in range(670, 675)
         ]
         assert slice_errs == []
+    finally:
+        if bench_root.exists():
+            shutil.rmtree(bench_root, ignore_errors=True)
+
+
+def test_read_orchestrator_run_telemetry_uses_active_wall_clock_minus_quota_wait(
+    tmp_path: Path,
+):
+    from tools.hybrid_benchmark.v2120.live_runner import (
+        _read_orchestrator_run_telemetry,
+    )
+
+    ws = tmp_path / "ws-tel"
+    run_id = "run-concurrent-qa"
+    run_dir = ws / "reports" / "runs" / run_id
+    run_dir.mkdir(parents=True, exist_ok=True)
+    # 4 concurrent agy QA batches (50s each -> sum 200s), total wall = 120s, quota wait = 40s -> active = 80s
+    payload = {
+        "started_at": "2026-12-29T00:00:00+00:00",
+        "finished_at": "2026-12-29T00:02:00+00:00",
+        "quota_wait_events": [{"actual_seconds": 40.0}],
+        "invocations": [
+            {
+                "backend": "agy",
+                "duration_seconds": 50.0,
+                "usage": {
+                    "input_tokens": 1000,
+                    "cache_read_tokens": 500,
+                    "output_tokens": 200,
+                },
+            }
+            for _ in range(4)
+        ],
+    }
+    (run_dir / "run_summary.json").write_text(json.dumps(payload), encoding="utf-8")
+    tok, unk, active_s = _read_orchestrator_run_telemetry(
+        ws, run_id, wall_fallback=125.0
+    )
+    assert tok == 6800
+    assert unk == 0
+    assert active_s == 80.0
+
+    # When finished_at is None, fall back to wall_fallback - quota_wait_seconds
+    payload["finished_at"] = None
+    (run_dir / "run_summary.json").write_text(json.dumps(payload), encoding="utf-8")
+    tok2, unk2, active_s2 = _read_orchestrator_run_telemetry(
+        ws, run_id, wall_fallback=125.0
+    )
+    assert tok2 == 6800
+    assert unk2 == 0
+    assert active_s2 == 85.0
+
+
+def test_run_dev_15_reuse_baselines_preserves_a_and_l0_while_regenerating_easy_and_regrading(
+    tmp_path: Path,
+):
+    books = _make_dev_books(tmp_path / "books")
+    bench_root = (
+        PROJECT_ROOT / ".tmp-bench" / "v2120" / f"_pytest-reuse-{tmp_path.name}"
+    )
+    bench_root.mkdir(parents=True, exist_ok=True)
+    (bench_root / "calibration.json").write_text(
+        json.dumps(
+            {
+                "separates_anchors": True,
+                "digest": "cal-d",
+                "model_fingerprint": {"model": "mock"},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    class VersionedLocal(FakeLocalRunner):
+        def __init__(self, version: str) -> None:
+            self.version = version
+
+        def _chat_complete(self, _messages, **_kwargs):
+            return SimpleNamespace(
+                content=f"# Chương X: T\n\nLâm Thanh bước vào sơn môn ({self.version})."
+            )
+
+    def make_fake_agy(*, forbid_a: bool, blind_score: float):
+        def _fn(prompt: str, *, model: str, phase: str):
+            if phase.startswith("A_ch"):
+                if forbid_a:
+                    raise AssertionError(f"A should be reused, not called: {phase}")
+                return (
+                    "# Chương 1: T\n\nBản A gốc.",
+                    {
+                        "input_tokens": 3000,
+                        "cache_read_tokens": 0,
+                        "output_tokens": 1000,
+                    },
+                    0.5,
+                )
+            usage = {"input_tokens": 500, "cache_read_tokens": 0, "output_tokens": 250}
+            if phase.startswith("label_ch"):
+                cid = int(phase.split("ch")[1])
+                lbl = "author_note" if cid == 1453 else "prose"
+                return json.dumps({"chapter_id": cid, "label": lbl}), usage, 0.1
+            if phase.startswith("final_qa_batch_"):
+                return json.dumps({"chapters": {}}), usage, 0.1
+            if phase.startswith("blind_"):
+                if "thông báo/lời tác giả" in prompt:
+                    note_ok = {k: True for k in NOTE_CHECKS}
+                    return (
+                        json.dumps(
+                            {"ratings": {f"text-{i}": note_ok for i in range(6)}}
+                        ),
+                        usage,
+                        0.1,
+                    )
+                rating = {
+                    "values": [blind_score] * 5,
+                    "errors": 0,
+                    "findings": [],
+                    "brackets_ok": True,
+                }
+                return (
+                    json.dumps({"ratings": {f"text-{i}": rating for i in range(6)}}),
+                    usage,
+                    0.1,
+                )
+            return "# Chương 1: T\n\nFallback.", usage, 0.2
+
+        return _fn
+
+    try:
+        r1 = run_dev_15(
+            bench_root,
+            books,
+            llama_manager=FakeLlamaManager(),
+            llama_runner=VersionedLocal("v1"),
+            agy_call_override=make_fake_agy(forbid_a=False, blind_score=7.5),
+            quota_guard=SimpleNamespace(
+                check=lambda _m: SimpleNamespace(action="proceed", reason="ok")
+            ),
+        )
+        assert r1["selective"]["complete"] is True
+        assert r1["selective"]["agy_tokens"] == 60_000
+        a_ch4_before = (bench_root / "dev" / "private" / "A" / "ch-0004.txt").read_text(
+            encoding="utf-8"
+        )
+        l0_ch4_before = (
+            bench_root / "dev" / "private" / "L0" / "ch-0004.txt"
+        ).read_text(encoding="utf-8")
+
+        r2 = run_dev_15(
+            bench_root,
+            books,
+            llama_manager=FakeLlamaManager(),
+            llama_runner=VersionedLocal("v2"),
+            agy_call_override=make_fake_agy(forbid_a=True, blind_score=8.6),
+            quota_guard=SimpleNamespace(
+                check=lambda _m: SimpleNamespace(action="proceed", reason="ok")
+            ),
+            reuse_baselines=True,
+        )
+        assert r2["selective"]["complete"] is True
+        assert r2["selective"]["agy_tokens"] == 60_000
+        assert r2["selective"]["hybrid"] == 8.6
+        # A and L0 untouched; D and selective regenerated with v2
+        assert (bench_root / "dev" / "private" / "A" / "ch-0004.txt").read_text(
+            encoding="utf-8"
+        ) == a_ch4_before
+        assert (bench_root / "dev" / "private" / "L0" / "ch-0004.txt").read_text(
+            encoding="utf-8"
+        ) == l0_ch4_before
+        assert "(v2)" in (
+            bench_root / "dev" / "private" / "D" / "ch-0004.txt"
+        ).read_text(encoding="utf-8")
+        assert "(v2)" in (
+            bench_root / "dev" / "private" / "selective" / "ch-0004-H.txt"
+        ).read_text(encoding="utf-8")
     finally:
         if bench_root.exists():
             shutil.rmtree(bench_root, ignore_errors=True)
