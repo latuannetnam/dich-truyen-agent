@@ -1505,6 +1505,7 @@ def test_run_eval_and_cross_and_continuous_40_mocked(tmp_path: Path):
             cid = int(phase.split("ch")[1])
             return json.dumps({"chapter_id": cid, "label": "prose"}), usage, 0.01
         if phase.startswith("probe_"):
+            assert "<candidate>" in prompt
             return (
                 json.dumps({"score": 8.5, "errors": 0, "brackets_ok": True}),
                 usage,

@@ -71,6 +71,7 @@ from tools.hybrid_benchmark.v2120.manifest import (
     GOU_ZAI,
     SEALED_CONTINUOUS_RANGE,
     authorize_read,
+    excluded_chapters_for_book,
     suite,
 )
 from tools.hybrid_benchmark.v2120.score import (
@@ -1868,12 +1869,30 @@ def _decide_book_route(
     st_raw = yaml.safe_load((bdir / "state.yaml").read_text(encoding="utf-8")) or {}
     cat_by_id = {int(e["chapter_id"]): e for e in (cat_raw.get("chapters") or [])}
     st_by_id = {int(e["chapter_id"]): e for e in (st_raw.get("chapters") or [])}
-    max_cid = max(int(s["end"]) for s in specs_for_book)
-    allowed = [
+    excluded = excluded_chapters_for_book(book)
+    avail = [
         cid
         for cid in sorted(cat_by_id)
-        if cid <= max_cid and authorize_read(book, cid, "raw", "eval", locks)
+        if cid not in excluded
+        and (bdir / "raw" / str(cat_by_id[cid]["raw_filename"])).is_file()
+        and authorize_read(book, cid, "raw", "eval", locks)
     ]
+    if not avail:
+        avail = [
+            cid
+            for cid in sorted(cat_by_id)
+            if (bdir / "raw" / str(cat_by_id[cid]["raw_filename"])).is_file()
+            and authorize_read(book, cid, "raw", "eval", locks)
+        ]
+    if len(avail) > 160:
+        step = max(1, (len(avail) - 30) // 3)
+        selected_set: set[int] = set()
+        for q in range(4):
+            q_start = min(len(avail) - 30, q * step)
+            selected_set.update(avail[q_start : q_start + 30])
+        allowed = sorted(selected_set)
+    else:
+        allowed = avail
 
     def _reader(cid: int) -> tuple[str, str]:
         fname = str(cat_by_id[cid]["raw_filename"])
@@ -1902,14 +1921,50 @@ def _decide_book_route(
     elif label == "hard":
         choice = "agy"
     else:
-        # Run a 1-chapter disposable probe on the first slice start chapter
+        # Run a 1-chapter disposable local draft + isolated agy monitor probe
         first_cid = int(specs_for_book[0]["start"])
         fname = str(cat_by_id[first_cid]["raw_filename"])
-        raw_p = (bdir / "raw" / fname).read_text(encoding="utf-8")
+        raw_p = dedup_leading_chapter_headers(
+            (bdir / "raw" / fname).read_text(encoding="utf-8")
+        )
+        style_p = (
+            yaml.safe_load((bdir / "style.yaml").read_text(encoding="utf-8"))
+            if (bdir / "style.yaml").is_file()
+            else {"name": "general"}
+        ) or {"name": "general"}
+        probe_plans = plan_easy(
+            raw_p,
+            first_cid,
+            {
+                "style": style_p,
+                "tail": "",
+                "glossary": {},
+                "note": False,
+                "observed_slot": 16384,
+                "overrides": {},
+            },
+            16384,
+        )
+        cand_parts: list[str] = []
+        for p_item in probe_plans:
+            if p_item["route"] == "local" and hasattr(local, "_chat_complete"):
+                r_probe = local._chat_complete(  # noqa: SLF001
+                    p_item["messages"],
+                    max_tokens=min(8192, max(512, int(p_item["max_tokens"]))),
+                    temperature=EASY_SAMPLING["temperature"],
+                    top_p=EASY_SAMPLING["top_p"],
+                    top_k=EASY_SAMPLING["top_k"],
+                    min_p=EASY_SAMPLING["min_p"],
+                    cache_prompt=False,
+                    logit_bias=local._ensure_cjk_logit_bias(),  # noqa: SLF001
+                )
+                cand_parts.append(normalize_cjk_punctuation(r_probe.content))
+        cand_vi = "\n\n".join(cand_parts).strip()
         probe_prompt = (
-            f"Chấm bản thử chương {first_cid} (thang 0..10, kiểm tra lỗi nghiêm trọng và ngoặc). "
+            f"Chấm bản dịch thử chương {first_cid} (thang 0..10, kiểm tra lỗi nghiêm trọng và ngoặc 【…】->[…]). "
             'Chỉ trả JSON: {"score": float, "errors": int, "brackets_ok": true|false}.\n\n'
-            f"<source>\n{dedup_leading_chapter_headers(raw_p)[:3000]}\n</source>"
+            f"<source>\n{raw_p[:6000]}\n</source>\n\n"
+            f"<candidate>\n{cand_vi[:12000]}\n</candidate>"
         )
         txt, u_p, el_p = agy_call(
             probe_prompt, model=models["escalation"], phase=f"probe_{book}"
@@ -1989,231 +2044,357 @@ def _run_slices_stage(
 
             chapters, init_tail, style, locked_terms = _load_slice_chapters(clone, spec)
             slice_cids = [cid for cid, _ in chapters]
-            s_labels = dict((presealed_labels or {}).get(skey) or {})
+            s_state = per_slice.setdefault(
+                skey,
+                {
+                    "book": spec["book"],
+                    "group": spec["group"],
+                    "complete": False,
+                    "cjk": sum(count_cjk_chars(raw) for _, raw in chapters),
+                    "chapters": {},
+                },
+            )
+            s_labels: dict[int, str] = {
+                int(k): v for k, v in (s_state.get("labels") or {}).items()
+            }
+            s_labels.update(dict((presealed_labels or {}).get(skey) or {}))
             for cid, raw in chapters:
                 if cid not in s_labels:
                     lbl, _u, _e = _label_source_chapter(
                         cid, raw, agy_call=agy_call, model=models["escalation"]
                     )
                     s_labels[cid] = lbl
+            s_state["labels"] = {str(k): v for k, v in sorted(s_labels.items())}
             _save_private(
                 private_dir, f"{skey}-labels.json", json.dumps(s_labels, indent=2)
             )
+            atomic_write_text(
+                ckpt_path, json.dumps(per_slice, indent=2, sort_keys=True)
+            )
 
-            cjk_total = sum(count_cjk_chars(raw) for _, raw in chapters)
-            a_texts: dict[int, str] = {}
-            l0_texts: dict[int, str] = {}
-            l_texts: dict[int, str] = {}
-            h_texts: dict[int, str] = {}
-            tok_a = unk_a = tok_e = unk_e = qa_err_count = 0
-            sec_a = sec_l0 = sec_e = 0.0
+            def _try_reload_branch(b_dir: str) -> dict[int, str] | None:
+                loaded: dict[int, str] = {}
+                for cid in slice_cids:
+                    p = private_dir / f"{skey}/{b_dir}/ch-{cid:04d}.txt"
+                    if not p.is_file():
+                        return None
+                    loaded[cid] = p.read_text(encoding="utf-8")
+                return loaded
+
+            a_texts: dict[int, str] = (
+                _try_reload_branch("A") if s_state.get("a_done") else None
+            ) or {}
+            l0_texts: dict[int, str] = (
+                _try_reload_branch("L0") if s_state.get("l0_done") else None
+            ) or {}
+            l_texts: dict[int, str] = (
+                _try_reload_branch("L") if s_state.get("easy_done") else None
+            ) or {}
+            h_texts: dict[int, str] = (
+                _try_reload_branch("H") if s_state.get("easy_done") else None
+            ) or {}
 
             if use_orchestrator:
                 # 1. Pure agy (A)
-                br_a = _prepare_orchestrator_branch_clone(
-                    clone, clones_dir / skey / "branch-A"
-                )
-                rid_a = str(uuid4())
-                t0 = time.monotonic()
-                out_a = BookOrchestrator().start(
-                    OrchestratorConfig(
-                        run_id=rid_a,
-                        workspace_root=br_a,
-                        engine="agy",
-                        requested_engine="agy",
-                        effective_engine="agy",
-                        seed_chapters=0,
-                        start_at="translate",
-                        stop_after="translate",
-                        global_model=models["global"],
-                        translation_model=models["translation"],
-                        escalation_model=models["escalation"],
-                        llama_autostart=False,
+                if not a_texts:
+                    br_a = _prepare_orchestrator_branch_clone(
+                        clone, clones_dir / skey / "branch-A"
                     )
-                )
-                wall_a = time.monotonic() - t0
-                if out_a.status != "completed":
-                    raise RuntimeError(f"A failed on {skey}: {out_a.status}")
-                tok_a, unk_a, sec_a = _read_orchestrator_run_telemetry(
-                    br_a, rid_a, wall_fallback=wall_a
-                )
-                a_texts = _load_branch_translations(br_a, slice_cids)
+                    rid_a = str(uuid4())
+                    t0 = time.monotonic()
+                    out_a = BookOrchestrator().start(
+                        OrchestratorConfig(
+                            run_id=rid_a,
+                            workspace_root=br_a,
+                            engine="agy",
+                            requested_engine="agy",
+                            effective_engine="agy",
+                            seed_chapters=0,
+                            start_at="translate",
+                            stop_after="translate",
+                            global_model=models["global"],
+                            translation_model=models["translation"],
+                            escalation_model=models["escalation"],
+                            llama_autostart=False,
+                        )
+                    )
+                    wall_a = time.monotonic() - t0
+                    if out_a.status != "completed":
+                        raise RuntimeError(f"A failed on {skey}: {out_a.status}")
+                    tok_a, unk_a, sec_a = _read_orchestrator_run_telemetry(
+                        br_a, rid_a, wall_fallback=wall_a
+                    )
+                    a_texts = _load_branch_translations(br_a, slice_cids)
+                    for cid in slice_cids:
+                        _save_private(
+                            private_dir, f"{skey}/A/ch-{cid:04d}.txt", a_texts[cid]
+                        )
+                    s_state.update(a_done=True, tok_a=tok_a, unk_a=unk_a, sec_a=sec_a)
+                    atomic_write_text(
+                        ckpt_path, json.dumps(per_slice, indent=2, sort_keys=True)
+                    )
 
                 # 2. Legacy hybrid (L0)
-                br_l0 = _prepare_orchestrator_branch_clone(
-                    clone, clones_dir / skey / "branch-L0"
-                )
-                rid_l0 = str(uuid4())
-                t0 = time.monotonic()
-                out_l0 = BookOrchestrator().start(
-                    OrchestratorConfig(
-                        run_id=rid_l0,
-                        workspace_root=br_l0,
-                        engine="hybrid",
-                        requested_engine="hybrid",
-                        effective_engine="hybrid",
-                        hybrid_quality_profile="legacy",
-                        hybrid_quality_revision="legacy-v2112",
-                        hybrid_glossary_mode=llama_cfg["hybrid_glossary_mode"],
-                        seed_chapters=0,
-                        start_at="translate",
-                        stop_after="translate",
-                        global_model=models["global"],
-                        translation_model=models["translation"],
-                        escalation_model=models["escalation"],
-                        llama_url=llama_cfg["base_url"],
-                        llama_model=llama_cfg["llama_model"],
-                        llama_autostart=False,
+                if not l0_texts:
+                    br_l0 = _prepare_orchestrator_branch_clone(
+                        clone, clones_dir / skey / "branch-L0"
                     )
-                )
-                wall_l0 = time.monotonic() - t0
-                if out_l0.status != "completed":
-                    raise RuntimeError(f"L0 failed on {skey}: {out_l0.status}")
-                _tl0, _ul0, sec_l0 = _read_orchestrator_run_telemetry(
-                    br_l0, rid_l0, wall_fallback=wall_l0
-                )
-                l0_texts = _load_branch_translations(br_l0, slice_cids)
+                    rid_l0 = str(uuid4())
+                    t0 = time.monotonic()
+                    out_l0 = BookOrchestrator().start(
+                        OrchestratorConfig(
+                            run_id=rid_l0,
+                            workspace_root=br_l0,
+                            engine="hybrid",
+                            requested_engine="hybrid",
+                            effective_engine="hybrid",
+                            hybrid_quality_profile="legacy",
+                            hybrid_quality_revision="legacy-v2112",
+                            hybrid_glossary_mode=llama_cfg["hybrid_glossary_mode"],
+                            seed_chapters=0,
+                            start_at="translate",
+                            stop_after="translate",
+                            global_model=models["global"],
+                            translation_model=models["translation"],
+                            escalation_model=models["escalation"],
+                            llama_url=llama_cfg["base_url"],
+                            llama_model=llama_cfg["llama_model"],
+                            llama_autostart=False,
+                        )
+                    )
+                    wall_l0 = time.monotonic() - t0
+                    if out_l0.status != "completed":
+                        raise RuntimeError(f"L0 failed on {skey}: {out_l0.status}")
+                    _tl0, _ul0, sec_l0 = _read_orchestrator_run_telemetry(
+                        br_l0, rid_l0, wall_fallback=wall_l0
+                    )
+                    l0_texts = _load_branch_translations(br_l0, slice_cids)
+                    for cid in slice_cids:
+                        _save_private(
+                            private_dir, f"{skey}/L0/ch-{cid:04d}.txt", l0_texts[cid]
+                        )
+                    s_state.update(l0_done=True, sec_l0=sec_l0)
+                    atomic_write_text(
+                        ckpt_path, json.dumps(per_slice, indent=2, sort_keys=True)
+                    )
 
                 # 3. Easy-v1 (translate -> L/H0, qa -> H)
-                br_e = _prepare_orchestrator_branch_clone(
-                    clone, clones_dir / skey / "branch-easy"
-                )
-                rid_e1 = str(uuid4())
-                t0 = time.monotonic()
-                out_e1 = BookOrchestrator().start(
-                    OrchestratorConfig(
-                        run_id=rid_e1,
-                        workspace_root=br_e,
-                        engine="hybrid",
-                        requested_engine="hybrid",
-                        effective_engine="hybrid",
-                        hybrid_quality_profile="easy",
-                        hybrid_quality_revision="easy-v1",
-                        hybrid_glossary_mode="local",
-                        seed_chapters=0,
-                        start_at="translate",
-                        stop_after="translate",
-                        global_model=models["global"],
-                        translation_model=models["translation"],
-                        escalation_model=models["escalation"],
-                        llama_url=llama_cfg["base_url"],
-                        llama_model=llama_cfg["llama_model"],
-                        llama_autostart=False,
+                if not l_texts or not h_texts:
+                    br_e = _prepare_orchestrator_branch_clone(
+                        clone, clones_dir / skey / "branch-easy"
                     )
-                )
-                wall_e1 = time.monotonic() - t0
-                if out_e1.status != "completed":
-                    raise RuntimeError(
-                        f"easy translate failed on {skey}: {out_e1.status}"
+                    rid_e1 = str(uuid4())
+                    t0 = time.monotonic()
+                    out_e1 = BookOrchestrator().start(
+                        OrchestratorConfig(
+                            run_id=rid_e1,
+                            workspace_root=br_e,
+                            engine="hybrid",
+                            requested_engine="hybrid",
+                            effective_engine="hybrid",
+                            hybrid_quality_profile="easy",
+                            hybrid_quality_revision="easy-v1",
+                            hybrid_glossary_mode="local",
+                            seed_chapters=0,
+                            start_at="translate",
+                            stop_after="translate",
+                            global_model=models["global"],
+                            translation_model=models["translation"],
+                            escalation_model=models["escalation"],
+                            llama_url=llama_cfg["base_url"],
+                            llama_model=llama_cfg["llama_model"],
+                            llama_autostart=False,
+                        )
                     )
-                tok_e1, unk_e1, sec_e1 = _read_orchestrator_run_telemetry(
-                    br_e, rid_e1, wall_fallback=wall_e1
-                )
-                l_texts = _load_branch_translations(br_e, slice_cids)
-                _prune_predecessor_for_slice_qa(br_e, int(spec["predecessor"]))
+                    wall_e1 = time.monotonic() - t0
+                    if out_e1.status != "completed":
+                        raise RuntimeError(
+                            f"easy translate failed on {skey}: {out_e1.status}"
+                        )
+                    tok_e1, unk_e1, sec_e1 = _read_orchestrator_run_telemetry(
+                        br_e, rid_e1, wall_fallback=wall_e1
+                    )
+                    l_texts = _load_branch_translations(br_e, slice_cids)
+                    _prune_predecessor_for_slice_qa(br_e, int(spec["predecessor"]))
 
-                rid_e2 = str(uuid4())
-                t0 = time.monotonic()
-                out_e2 = BookOrchestrator().start(
-                    OrchestratorConfig(
-                        run_id=rid_e2,
-                        workspace_root=br_e,
-                        engine="hybrid",
-                        requested_engine="hybrid",
-                        effective_engine="hybrid",
-                        hybrid_quality_profile="easy",
-                        hybrid_quality_revision="easy-v1",
-                        qa_repair="auto",
-                        auto_approve=True,
-                        seed_chapters=0,
-                        start_at="qa",
-                        stop_after="qa",
-                        global_model=models["global"],
-                        translation_model=models["translation"],
-                        escalation_model=models["escalation"],
-                        llama_autostart=False,
+                    # Mark pure author_note chapters as audited so batched prose QA skips them
+                    prov_p = br_e / "reports" / "easy-provenance.json"
+                    if prov_p.is_file():
+                        prov_d = json.loads(prov_p.read_text(encoding="utf-8"))
+                        cat_e = (
+                            yaml.safe_load(
+                                (br_e / "chapters.yaml").read_text(encoding="utf-8")
+                            )
+                            or {}
+                        )
+                        by_id_e = {
+                            int(r["chapter_id"]): r
+                            for r in (cat_e.get("chapters") or [])
+                        }
+                        for cid in slice_cids:
+                            if (
+                                s_labels.get(cid) == "author_note"
+                                and str(cid) in prov_d
+                            ):
+                                tf_n = (
+                                    br_e
+                                    / "translations"
+                                    / str(by_id_e[cid]["translation_filename"])
+                                )
+                                if tf_n.is_file():
+                                    prov_d[str(cid)]["qa_audited_sha256"] = sha256_file(
+                                        tf_n
+                                    )
+                        atomic_write_text(
+                            prov_p, json.dumps(prov_d, indent=2, sort_keys=True)
+                        )
+
+                    rid_e2 = str(uuid4())
+                    t0 = time.monotonic()
+                    out_e2 = BookOrchestrator().start(
+                        OrchestratorConfig(
+                            run_id=rid_e2,
+                            workspace_root=br_e,
+                            engine="hybrid",
+                            requested_engine="hybrid",
+                            effective_engine="hybrid",
+                            hybrid_quality_profile="easy",
+                            hybrid_quality_revision="easy-v1",
+                            qa_repair="auto",
+                            auto_approve=True,
+                            seed_chapters=0,
+                            start_at="qa",
+                            stop_after="qa",
+                            global_model=models["global"],
+                            translation_model=models["translation"],
+                            escalation_model=models["escalation"],
+                            llama_autostart=False,
+                        )
                     )
-                )
-                wall_e2 = time.monotonic() - t0
-                if out_e2.status not in ("completed", "paused") and not (
-                    out_e2.status == "blocked" and out_e2.error_code == "needs_repair"
-                ):
-                    raise RuntimeError(f"easy qa failed on {skey}: {out_e2.status}")
-                qa_rep_p = br_e / "reports" / "qa-report.yaml"
-                if qa_rep_p.is_file():
-                    qa_rep_d = (
-                        yaml.safe_load(qa_rep_p.read_text(encoding="utf-8")) or {}
+                    wall_e2 = time.monotonic() - t0
+                    if out_e2.status not in ("completed", "paused") and not (
+                        out_e2.status == "blocked"
+                        and out_e2.error_code == "needs_repair"
+                    ):
+                        raise RuntimeError(f"easy qa failed on {skey}: {out_e2.status}")
+                    qa_err_count = 0
+                    qa_rep_p = br_e / "reports" / "qa-report.yaml"
+                    if qa_rep_p.is_file():
+                        qa_rep_d = (
+                            yaml.safe_load(qa_rep_p.read_text(encoding="utf-8")) or {}
+                        )
+                        slice_set = set(slice_cids)
+                        qa_err_count = sum(
+                            1
+                            for f in (qa_rep_d.get("findings") or [])
+                            if isinstance(f, dict)
+                            and str(f.get("severity") or "").lower() == "error"
+                            and int(f.get("chapter_id", -1)) in slice_set
+                        )
+                    tok_e2, unk_e2, sec_e2 = _read_orchestrator_run_telemetry(
+                        br_e, rid_e2, wall_fallback=wall_e2
                     )
-                    slice_set = set(slice_cids)
-                    qa_err_count = sum(
-                        1
-                        for f in (qa_rep_d.get("findings") or [])
-                        if isinstance(f, dict)
-                        and str(f.get("severity") or "").lower() == "error"
-                        and int(f.get("chapter_id", -1)) in slice_set
+                    h_texts = _load_branch_translations(br_e, slice_cids)
+                    for cid in slice_cids:
+                        _save_private(
+                            private_dir, f"{skey}/L/ch-{cid:04d}.txt", l_texts[cid]
+                        )
+                        _save_private(
+                            private_dir, f"{skey}/H/ch-{cid:04d}.txt", h_texts[cid]
+                        )
+                    s_state.update(
+                        easy_done=True,
+                        tok_e=tok_e1 + tok_e2,
+                        unk_e=unk_e1 + unk_e2,
+                        sec_e=sec_e1 + sec_e2,
+                        qa_errors=qa_err_count,
                     )
-                tok_e2, unk_e2, sec_e2 = _read_orchestrator_run_telemetry(
-                    br_e, rid_e2, wall_fallback=wall_e2
-                )
-                h_texts = _load_branch_translations(br_e, slice_cids)
-                tok_e = tok_e1 + tok_e2
-                unk_e = unk_e1 + unk_e2
-                sec_e = sec_e1 + sec_e2
+                    atomic_write_text(
+                        ckpt_path, json.dumps(per_slice, indent=2, sort_keys=True)
+                    )
             else:
-                for cid, raw in chapters:
-                    vi_a, u_a, el_a = agy_call(
-                        f"Dịch chương {cid}:\n\n{raw}",
-                        model=models["translation"],
-                        phase=f"A_ch{cid}",
+                if not a_texts or not l0_texts or not l_texts or not h_texts:
+                    tok_a = unk_a = tok_e = unk_e = 0
+                    sec_a = sec_l0 = sec_e = 0.0
+                    for cid, raw in chapters:
+                        vi_a, u_a, el_a = agy_call(
+                            f"Dịch chương {cid}:\n\n{raw}",
+                            model=models["translation"],
+                            phase=f"A_ch{cid}",
+                        )
+                        a_texts[cid] = vi_a
+                        t_a = inclusive_tokens(u_a)
+                        if t_a is None:
+                            unk_a += 1
+                        else:
+                            tok_a += t_a
+                        sec_a += el_a
+
+                        t0 = time.monotonic()
+                        r_l0 = local.translate_text(
+                            chapter_id=cid,
+                            style_data=style,
+                            glossary_context_text="",
+                            prev_tail_text="",
+                            raw_text=raw,
+                        )
+                        sec_l0 += max(0.01, time.monotonic() - t0)
+                        l0_texts[cid] = normalize_cjk_punctuation(r_l0.content)
+
+                        t0 = time.monotonic()
+                        r_e = local._chat_complete(  # noqa: SLF001
+                            [{"role": "user", "content": raw}]
+                        )
+                        sec_e += max(0.01, time.monotonic() - t0)
+                        l_texts[cid] = normalize_cjk_punctuation(r_e.content)
+                        h_texts[cid] = l_texts[cid]
+
+                    _, u_qa, el_qa = agy_call(
+                        f"QA batch {skey}",
+                        model=models["escalation"],
+                        phase=f"final_qa_batch_{skey}_1",
                     )
-                    a_texts[cid] = vi_a
-                    t_a = inclusive_tokens(u_a)
-                    if t_a is None:
-                        unk_a += 1
+                    t_q = inclusive_tokens(u_qa)
+                    if t_q is None:
+                        unk_e += 1
                     else:
-                        tok_a += t_a
-                    sec_a += el_a
+                        tok_e += t_q
+                    sec_e += el_qa
 
-                    t0 = time.monotonic()
-                    r_l0 = local.translate_text(
-                        chapter_id=cid,
-                        style_data=style,
-                        glossary_context_text="",
-                        prev_tail_text="",
-                        raw_text=raw,
+                    for cid in slice_cids:
+                        _save_private(
+                            private_dir, f"{skey}/A/ch-{cid:04d}.txt", a_texts[cid]
+                        )
+                        _save_private(
+                            private_dir, f"{skey}/L0/ch-{cid:04d}.txt", l0_texts[cid]
+                        )
+                        _save_private(
+                            private_dir, f"{skey}/L/ch-{cid:04d}.txt", l_texts[cid]
+                        )
+                        _save_private(
+                            private_dir, f"{skey}/H/ch-{cid:04d}.txt", h_texts[cid]
+                        )
+                    s_state.update(
+                        a_done=True,
+                        l0_done=True,
+                        easy_done=True,
+                        tok_a=tok_a,
+                        unk_a=unk_a,
+                        sec_a=sec_a,
+                        sec_l0=sec_l0,
+                        tok_e=tok_e,
+                        unk_e=unk_e,
+                        sec_e=sec_e,
+                        qa_errors=0,
                     )
-                    sec_l0 += max(0.01, time.monotonic() - t0)
-                    l0_texts[cid] = normalize_cjk_punctuation(r_l0.content)
-
-                    t0 = time.monotonic()
-                    r_e = local._chat_complete(  # noqa: SLF001
-                        [{"role": "user", "content": raw}]
+                    atomic_write_text(
+                        ckpt_path, json.dumps(per_slice, indent=2, sort_keys=True)
                     )
-                    sec_e += max(0.01, time.monotonic() - t0)
-                    l_texts[cid] = normalize_cjk_punctuation(r_e.content)
-                    h_texts[cid] = l_texts[cid]
 
-                # Single batched QA turn on mocked path
-                _, u_qa, el_qa = agy_call(
-                    f"QA batch {skey}",
-                    model=models["escalation"],
-                    phase=f"final_qa_batch_{skey}_1",
-                )
-                t_q = inclusive_tokens(u_qa)
-                if t_q is None:
-                    unk_e += 1
-                else:
-                    tok_e += t_q
-                sec_e += el_qa
-
-            for cid in slice_cids:
-                _save_private(private_dir, f"{skey}/A/ch-{cid:04d}.txt", a_texts[cid])
-                _save_private(private_dir, f"{skey}/L0/ch-{cid:04d}.txt", l0_texts[cid])
-                _save_private(private_dir, f"{skey}/L/ch-{cid:04d}.txt", l_texts[cid])
-                _save_private(private_dir, f"{skey}/H/ch-{cid:04d}.txt", h_texts[cid])
-
-            chapter_grades: dict[str, Any] = {}
+            chapter_grades: dict[str, Any] = dict(s_state.get("chapters") or {})
             for cid, raw in chapters:
+                if str(cid) in chapter_grades:
+                    continue
                 seed = int(
                     sha256(f"{seed_prefix}-{skey}-{cid}".encode()).hexdigest(), 16
                 ) % (2**31)
@@ -2239,22 +2420,12 @@ def _run_slices_stage(
                     "brackets_ok": _check_brackets_ok(raw, h_texts[cid]),
                     "grades": graded,
                 }
+                s_state["chapters"] = chapter_grades
+                atomic_write_text(
+                    ckpt_path, json.dumps(per_slice, indent=2, sort_keys=True)
+                )
 
-            per_slice[skey] = {
-                "book": spec["book"],
-                "group": spec["group"],
-                "complete": True,
-                "cjk": cjk_total,
-                "tok_a": tok_a,
-                "unk_a": unk_a,
-                "sec_a": sec_a,
-                "sec_l0": sec_l0,
-                "tok_e": tok_e,
-                "unk_e": unk_e,
-                "sec_e": sec_e,
-                "qa_errors": qa_err_count,
-                "chapters": chapter_grades,
-            }
+            s_state["complete"] = True
             atomic_write_text(
                 ckpt_path, json.dumps(per_slice, indent=2, sort_keys=True)
             )
