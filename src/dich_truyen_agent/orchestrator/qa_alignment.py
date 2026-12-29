@@ -95,7 +95,7 @@ def _input_hash(
 
 
 def dedup_leading_chapter_headers(raw: str) -> str:
-    """Collapse consecutive duplicate Chinese chapter header lines at the top of raw text."""
+    """Collapse consecutive duplicate leading chapter or notice header lines at the top of raw text."""
     if not raw:
         return raw
     lines = raw.splitlines(keepends=True)
@@ -107,7 +107,17 @@ def dedup_leading_chapter_headers(raw: str) -> str:
             first_idx = i
             first_stripped = s
             break
-    if first_idx is None or not _ZH_HEADER_RE.match(first_stripped):
+    if first_idx is None:
+        return raw
+
+    is_zh_header = bool(_ZH_HEADER_RE.match(first_stripped))
+    is_short_title = (
+        not is_zh_header
+        and len(first_stripped) <= 60
+        and not is_scene_divider_line(first_stripped)
+        and not first_stripped.startswith(("“", "「", "『", '"'))
+    )
+    if not is_zh_header and not is_short_title:
         return raw
 
     drop_indices: set[int] = set()
@@ -115,7 +125,10 @@ def dedup_leading_chapter_headers(raw: str) -> str:
         s = lines[j].strip()
         if not s:
             continue
-        if s == first_stripped or _ZH_HEADER_RE.match(s):
+        if is_zh_header and (s == first_stripped or _ZH_HEADER_RE.match(s)):
+            drop_indices.add(j)
+            continue
+        if is_short_title and s == first_stripped:
             drop_indices.add(j)
             continue
         break

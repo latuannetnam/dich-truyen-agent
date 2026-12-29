@@ -435,8 +435,8 @@ def test_format_interleaved_bilingual_chapter_and_concurrent_batched_qa(
         run_batched_bilingual_qa,
     )
 
-    assert DEFAULT_QA_BATCH_MAX_CHAPTERS == 2
-    assert DEFAULT_QA_BATCH_MAX_CJK == 5_800
+    assert DEFAULT_QA_BATCH_MAX_CHAPTERS == 3
+    assert DEFAULT_QA_BATCH_MAX_CJK == 6_500
     assert DEFAULT_QA_MAX_WORKERS == 4
 
     raw = "第一章 山门\n林青走进山门。\n【获得灵石100块】\n他微微点头。"
@@ -489,7 +489,7 @@ def test_format_interleaved_bilingual_chapter_and_concurrent_batched_qa(
         # Both batches MUST run concurrently to pass the barrier
         barrier.wait()
         time.sleep(0.05)
-        batch_chs = {"1": 1, "2": 2} if phase.endswith("_1") else {"3": 3, "4": 4}
+        batch_chs = {"1": 1, "2": 2, "3": 3} if phase.endswith("_1") else {"4": 4}
         return {
             "status": "ok",
             "result": {
@@ -522,6 +522,9 @@ def test_format_interleaved_bilingual_chapter_and_concurrent_batched_qa(
     assert "wall_seconds" in res and res["wall_seconds"] >= 0.0
     assert all("<aligned_bilingual>" in p for p in seen_prompts)
     assert all("L3:" in p for p in seen_prompts)
+    assert all("夫人者" in p and "trợ từ phát ngữ" in p for p in seen_prompts)
+    assert all("nhiều mệnh đề" in p for p in seen_prompts)
+    assert all("L1" in p and "# Chương" in p for p in seen_prompts)
 
 
 def test_graph_qa_node_preserves_batched_qa_repair_report_and_skips_note(

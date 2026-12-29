@@ -185,7 +185,7 @@ def test_run_dev_15_mocked_and_stops_owned_server(tmp_path: Path):
     mgr = FakeLlamaManager()
 
     def fake_agy(prompt: str, *, model: str, phase: str):
-        usage = {"input_tokens": 500, "cache_read_tokens": 0, "output_tokens": 250}
+        usage = {"input_tokens": 750, "cache_read_tokens": 0, "output_tokens": 250}
         if phase.startswith("A_ch"):
             return (
                 "# Chương 1: T\n\nLâm Thanh bước vào sơn môn.",
@@ -653,7 +653,7 @@ def test_unified_dev_15_runs_batched_final_qa_without_gemma_self_audit(tmp_path:
                 {"input_tokens": 8000, "cache_read_tokens": 0, "output_tokens": 2000},
                 0.1,
             )
-        usage = {"input_tokens": 1000, "cache_read_tokens": 0, "output_tokens": 500}
+        usage = {"input_tokens": 1500, "cache_read_tokens": 0, "output_tokens": 500}
         if phase.startswith("final_qa_batch_"):
             batch_qa_phases.append(phase)
             assert "<aligned_bilingual>" in prompt
@@ -723,8 +723,8 @@ def test_unified_dev_15_runs_batched_final_qa_without_gemma_self_audit(tmp_path:
         )
         # Gemma self-audit retired (0 calls!)
         assert gemma_audit_calls == 0
-        # Finer 2-ch batches across 3 slices (3 + 3 + 2 = 8 batches, < 15 per-chapter)
-        assert len(batch_qa_phases) == 8
+        # 3-ch / 6.5k batches across 3 slices (2 + 2 + 2 = 6 batches, < 15 per-chapter)
+        assert len(batch_qa_phases) == 6
         h4 = (bench_root / "dev" / "private" / "selective" / "ch-0004-H.txt").read_text(
             encoding="utf-8"
         )
@@ -1027,6 +1027,187 @@ def test_run_dev_15_reuse_baselines_preserves_a_and_l0_while_regenerating_easy_a
         ).read_text(encoding="utf-8")
         assert "(v2)" in (
             bench_root / "dev" / "private" / "selective" / "ch-0004-H.txt"
+        ).read_text(encoding="utf-8")
+    finally:
+        if bench_root.exists():
+            shutil.rmtree(bench_root, ignore_errors=True)
+
+
+def test_grade_single_blind_defines_note_checks_and_canonical_header_rule():
+    from tools.hybrid_benchmark.v2120.live_runner import _grade_single_blind
+
+    seen: list[str] = []
+
+    def spy_agy(prompt: str, *, model: str, phase: str):
+        seen.append(prompt)
+        usage = {"input_tokens": 100, "cache_read_tokens": 0, "output_tokens": 50}
+        if "thông báo/lời tác giả" in prompt:
+            note_ok = {k: True for k in NOTE_CHECKS}
+            return (
+                json.dumps({"ratings": {"text-0": note_ok}}),
+                usage,
+                0.05,
+            )
+        rating = {
+            "values": [8.5, 8.5, 8.5, 8.5, 8.5],
+            "errors": 0,
+            "findings": [],
+            "brackets_ok": True,
+        }
+        return json.dumps({"ratings": {"text-0": rating}}), usage, 0.05
+
+    _grade_single_blind(
+        1453,
+        "聊聊近况\n各位书友晚上好！\n祝大家新年快乐！",
+        "author_note",
+        {"A": "# Chương 1453: Trò Chuyện\n\nChào các đạo hữu!\nChúc năm mới vui vẻ!"},
+        agy_call=spy_agy,
+        first_model="m1",
+        second_model="m2",
+        judge_model="m3",
+        seed=1,
+    )
+    note_prompt = seen[0]
+    assert "no_tail" in note_prompt
+    assert "chương trước" in note_prompt
+    assert "# Chương 1453:" in note_prompt
+
+    seen.clear()
+    _grade_single_blind(
+        673,
+        "第六百三十二章 试炼\n林青走进山门。",
+        "prose",
+        {"A": "# Chương 673: Thí Luyện\n\nLâm Thanh bước vào sơn môn."},
+        agy_call=spy_agy,
+        first_model="m1",
+        second_model="m2",
+        judge_model="m3",
+        seed=2,
+    )
+    prose_prompt = seen[0]
+    assert "# Chương 673:" in prose_prompt
+    assert "number_unit_error" in prose_prompt
+    assert "catalog chapter_id" in prose_prompt
+
+
+def test_run_dev_15_reuse_baselines_refresh_l0_keeps_a_and_regenerates_l0_and_easy(
+    tmp_path: Path,
+):
+    books = _make_dev_books(tmp_path / "books")
+    bench_root = (
+        PROJECT_ROOT / ".tmp-bench" / "v2120" / f"_pytest-refresh-l0-{tmp_path.name}"
+    )
+    bench_root.mkdir(parents=True, exist_ok=True)
+    (bench_root / "calibration.json").write_text(
+        json.dumps(
+            {
+                "separates_anchors": True,
+                "digest": "cal-d",
+                "model_fingerprint": {"model": "mock"},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    class VersionedLocal(FakeLocalRunner):
+        def __init__(self, version: str) -> None:
+            self.version = version
+
+        def translate_text(self, *, chapter_id: int, **_kwargs):
+            return SimpleNamespace(
+                content=f"# Chương {chapter_id}: T\n\nL0 ({self.version})."
+            )
+
+        def _chat_complete(self, _messages, **_kwargs):
+            return SimpleNamespace(content=f"# Chương X: T\n\nEasy ({self.version}).")
+
+    def make_fake_agy(*, forbid_a: bool):
+        def _fn(prompt: str, *, model: str, phase: str):
+            if phase.startswith("A_ch"):
+                if forbid_a:
+                    raise AssertionError(f"A should be reused, not called: {phase}")
+                return (
+                    "# Chương 1: T\n\nBản A gốc.",
+                    {
+                        "input_tokens": 3000,
+                        "cache_read_tokens": 0,
+                        "output_tokens": 1000,
+                    },
+                    0.5,
+                )
+            usage = {"input_tokens": 750, "cache_read_tokens": 0, "output_tokens": 250}
+            if phase.startswith("label_ch"):
+                cid = int(phase.split("ch")[1])
+                lbl = "author_note" if cid == 1453 else "prose"
+                return json.dumps({"chapter_id": cid, "label": lbl}), usage, 0.1
+            if phase.startswith("final_qa_batch_"):
+                return json.dumps({"chapters": {}}), usage, 0.1
+            if phase.startswith("blind_"):
+                if "thông báo/lời tác giả" in prompt:
+                    note_ok = {k: True for k in NOTE_CHECKS}
+                    return (
+                        json.dumps(
+                            {"ratings": {f"text-{i}": note_ok for i in range(6)}}
+                        ),
+                        usage,
+                        0.1,
+                    )
+                rating = {
+                    "values": [8.5] * 5,
+                    "errors": 0,
+                    "findings": [],
+                    "brackets_ok": True,
+                }
+                return (
+                    json.dumps({"ratings": {f"text-{i}": rating for i in range(6)}}),
+                    usage,
+                    0.1,
+                )
+            return "# Chương 1: T\n\nFallback.", usage, 0.2
+
+        return _fn
+
+    try:
+        run_dev_15(
+            bench_root,
+            books,
+            llama_manager=FakeLlamaManager(),
+            llama_runner=VersionedLocal("v1"),
+            agy_call_override=make_fake_agy(forbid_a=False),
+            quota_guard=SimpleNamespace(
+                check=lambda _m: SimpleNamespace(action="proceed", reason="ok")
+            ),
+        )
+        a_ch4_before = (bench_root / "dev" / "private" / "A" / "ch-0004.txt").read_text(
+            encoding="utf-8"
+        )
+        assert "(v1)" in (
+            bench_root / "dev" / "private" / "L0" / "ch-0004.txt"
+        ).read_text(encoding="utf-8")
+
+        r2 = run_dev_15(
+            bench_root,
+            books,
+            llama_manager=FakeLlamaManager(),
+            llama_runner=VersionedLocal("v2"),
+            agy_call_override=make_fake_agy(forbid_a=True),
+            quota_guard=SimpleNamespace(
+                check=lambda _m: SimpleNamespace(action="proceed", reason="ok")
+            ),
+            reuse_baselines=True,
+            refresh_l0=True,
+        )
+        assert r2["selective"]["complete"] is True
+        assert r2["selective"]["agy_tokens"] == 60_000
+        # A preserved, L0 and D regenerated with v2
+        assert (bench_root / "dev" / "private" / "A" / "ch-0004.txt").read_text(
+            encoding="utf-8"
+        ) == a_ch4_before
+        assert "(v2)" in (
+            bench_root / "dev" / "private" / "L0" / "ch-0004.txt"
+        ).read_text(encoding="utf-8")
+        assert "(v2)" in (
+            bench_root / "dev" / "private" / "D" / "ch-0004.txt"
         ).read_text(encoding="utf-8")
     finally:
         if bench_root.exists():

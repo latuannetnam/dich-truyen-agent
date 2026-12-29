@@ -177,6 +177,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_dev.add_argument("--env-file", type=Path, default=None)
     p_dev.add_argument("--confirm-gpu", action="store_true", default=False)
     p_dev.add_argument("--reuse-baselines", action="store_true", default=False)
+    p_dev.add_argument("--refresh-l0", action="store_true", default=False)
     sub.add_parser("freeze")
     sub.add_parser("eval")
     sub.add_parser("continuous")
@@ -252,6 +253,7 @@ def main(argv: list[str] | None = None) -> int:
                 args.books,
                 env_file=args.env_file,
                 reuse_baselines=bool(getattr(args, "reuse_baselines", False)),
+                refresh_l0=bool(getattr(args, "refresh_l0", False)),
             )
             print(
                 json.dumps(

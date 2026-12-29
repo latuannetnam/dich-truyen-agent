@@ -89,7 +89,9 @@ def _parse_json_from_text(raw: str) -> dict[str, Any] | None:
 
 def _load_llama_settings(env_file: Path | None) -> dict[str, Any]:
     hybrid_cfg = OrchestratorConfig.resolve_hybrid_settings(
-        llama_only=True, env_file=env_file
+        explicit_engine="hybrid",
+        explicit_quality_profile="legacy",
+        env_file=env_file,
     )
     return {
         "base_url": hybrid_cfg["llama_url"],
@@ -98,6 +100,7 @@ def _load_llama_settings(env_file: Path | None) -> dict[str, Any]:
         "llama_mtp_model": hybrid_cfg["llama_mtp_model"],
         "llama_lora": hybrid_cfg["llama_lora"],
         "n_cpu_moe": hybrid_cfg["llama_n_cpu_moe"],
+        "hybrid_glossary_mode": hybrid_cfg["hybrid_glossary_mode"],
         "autostart": True,
     }
 
@@ -385,8 +388,18 @@ def _grade_single_blind(
     if label == "author_note":
         checks_str = ", ".join(NOTE_CHECKS)
         rubric = (
-            f"Đây là thông báo/lời tác giả. Với MỖI text-i trả JSON gồm các cờ boolean: "
-            f'{checks_str}. Trả JSON: {{"ratings": {{"text-0": {{...}}, ...}}}}.'
+            f"Đây là thông báo/lời tác giả (catalog chapter_id = {cid}). "
+            f"Với MỖI text-i trả JSON gồm đủ 7 cờ boolean ({checks_str}) theo đúng định nghĩa sau:\n"
+            "- `meaning`: dịch đúng và đủ ý chính của thông báo/lời tác giả.\n"
+            "- `numbers`: giữ nguyên chính xác mọi con số, mã số, mốc giờ, ngày tháng trong `<source>` "
+            "(chấp nhận cách ghi giờ tự nhiên tương đương như `8:00` hoặc `8 giờ` nếu đúng giờ).\n"
+            f"- `title`: có tiêu đề hợp lệ (chấp nhận dòng tiêu đề chuẩn hóa `# Chương {cid}: ...` ở đầu bản dịch).\n"
+            "- `scenes`: giữ hợp lý bố cục đoạn/danh sách/phân cảnh của thông báo.\n"
+            "- `no_tail`: KHÔNG bị rò rỉ hay kéo theo nội dung truyện/nhân vật/tình tiết của chương trước vào thông báo "
+            "(lưu ý: lời chào, tái bút hoặc chữ ký/lời chúc cuối có sẵn trong `<source>` là nội dung hợp lệ của thông báo, KHÔNG phải lỗi `no_tail`).\n"
+            "- `no_additions`: không bịa thêm tình tiết truyện hay lời bình ngoài `<source>`.\n"
+            "- `complete`: dịch trọn vẹn đến hết `<source>`, không bỏ dở.\n"
+            'Chỉ trả JSON: {"ratings": {"text-0": {...}, ...}}.'
         )
     else:
         codes_str = ", ".join(SEVERE_DEFECT_CODES)
@@ -394,6 +407,10 @@ def _grade_single_blind(
             "Chấm mù bản dịch văn học tiên hiệp Trung-Việt thang 0..10 theo 5 trục: "
             "[ngữ_nghĩa, độ_mượt, giọng_văn, xưng_hô, ngữ_pháp_và_ngoặc]. "
             "Kiểm tra kỹ bảo toàn nội dung trong 【…】 -> […] (brackets_ok=false nếu mất/sai payload). "
+            f"Quy chuẩn tiêu đề danh mục: mã chương danh mục (catalog chapter_id) của vị trí này là {cid}, "
+            f"nên dòng tiêu đề `# Chương {cid}: ...` ở đầu mỗi bản dịch là ĐÚNG hợp đồng hệ thống kể cả khi dòng `s1` nguyên tác "
+            "đánh số chương khác (do tác giả chèn thông báo làm lệch số chương); "
+            f"TUYỆT ĐỐI KHÔNG tính sự chênh lệch số thứ tự chương ở dòng tiêu đề `# Chương {cid}: ...` là `number_unit_error`. "
             f"CHỈ đếm `errors` là lỗi NGHIÊM TRỌNG thuộc đúng 7 mã [{codes_str}]; "
             "TUYỆT ĐỐI KHÔNG tính khác biệt chọn từ phong cách thành lỗi nghiêm trọng. "
             "Bắt buộc `len(findings) == errors`; mỗi mục trong `findings` ghi dạng `[CODE@sK] mô tả ngắn`. "
@@ -753,6 +770,7 @@ def run_dev_15(
     | None = None,
     quota_guard: UltraQuotaGuard | None = None,
     reuse_baselines: bool = False,
+    refresh_l0: bool = False,
 ) -> dict[str, Any]:
     """Run the 15-chapter dev acceptance suite on real GPU/agy with strict ownership cleanup."""
     out_root = Path(root)
@@ -839,6 +857,7 @@ def run_dev_15(
         ckpt = json.loads(ckpt_path.read_text(encoding="utf-8"))
         labels.update({int(k): v for k, v in (ckpt.get("labels") or {}).items()})
         if reuse_baselines:
+            kept_bases = ("A",) if refresh_l0 else ("A", "L0")
             raw_chapters = dict(ckpt.get("chapters") or {})
             for cid_s, c_obj in raw_chapters.items():
                 if not isinstance(c_obj, dict):
@@ -846,7 +865,7 @@ def run_dev_15(
                 kept: dict[str, Any] = {}
                 if "label" in c_obj:
                     kept["label"] = c_obj["label"]
-                for base_b in ("A", "L0"):
+                for base_b in kept_bases:
                     meta = c_obj.get(base_b)
                     if _load_verified_private(private_dir, meta) is not None:
                         kept[base_b] = dict(meta)
@@ -856,14 +875,23 @@ def run_dev_15(
                         unknown_tok[base_b] += int(meta.get("unk", 0))
                 if kept:
                     chapter_ckpt[str(cid_s)] = kept
-            for stale_rel in ("D", "selective", "full"):
+            stale_private = (
+                ("L0", "D", "selective", "full")
+                if refresh_l0
+                else ("D", "selective", "full")
+            )
+            for stale_rel in stale_private:
                 stale_dir = private_dir / stale_rel
                 if stale_dir.exists():
                     shutil.rmtree(stale_dir, ignore_errors=True)
             for spec in dev_specs:
-                stale_easy = clones_dir / spec["key"] / "branch-easy"
-                if stale_easy.exists():
-                    shutil.rmtree(stale_easy, ignore_errors=True)
+                stale_branches = (
+                    ("branch-L0", "branch-easy") if refresh_l0 else ("branch-easy",)
+                )
+                for br_name in stale_branches:
+                    stale_br = clones_dir / spec["key"] / br_name
+                    if stale_br.exists():
+                        shutil.rmtree(stale_br, ignore_errors=True)
         else:
             completed_slices = set(ckpt.get("completed_slices") or [])
             chapter_ckpt = dict(ckpt.get("chapters") or {})
@@ -1100,10 +1128,13 @@ def run_dev_15(
                         effective_engine="hybrid",
                         hybrid_quality_profile="legacy",
                         hybrid_quality_revision="legacy-v2112",
-                        hybrid_glossary_mode="local",
+                        hybrid_glossary_mode=llama_cfg["hybrid_glossary_mode"],
                         seed_chapters=0,
                         start_at="translate",
                         stop_after="translate",
+                        global_model=models["global"],
+                        translation_model=models["translation"],
+                        escalation_model=models["escalation"],
                         llama_url=llama_cfg["base_url"],
                         llama_model=llama_cfg["llama_model"],
                         llama_autostart=False,

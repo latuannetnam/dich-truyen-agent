@@ -35,8 +35,8 @@ from dich_truyen_agent.text_norm import (
 )
 
 MAX_FINAL_QA_ROUNDS = 2
-DEFAULT_QA_BATCH_MAX_CHAPTERS = 2
-DEFAULT_QA_BATCH_MAX_CJK = 5_800
+DEFAULT_QA_BATCH_MAX_CHAPTERS = 3
+DEFAULT_QA_BATCH_MAX_CJK = 6_500
 DEFAULT_QA_MAX_WORKERS = 4
 SEVERE_DEFECT_CODES: tuple[str, ...] = (
     "major_mistranslation",
@@ -830,16 +830,19 @@ def run_batched_bilingual_qa(
         prompt = (
             "Bạn là biên tập viên song ngữ Trung–Việt ĐỘC LẬP cho tiểu thuyết tiên hiệp. "
             "Mỗi đoạn nguyên tác `[rK | s...]` đặt ngay phía trên các dòng dịch tương ứng có đánh số 1-indexed `L<n>:`. "
-            "Đọc đối chiếu TỪNG ĐOẠN và CHỈ báo các lỗi NGHIÊM TRỌNG thuộc đúng 7 mã sau: "
+            "Suy nghĩ ngắn gọn, lướt nhanh các đoạn đã khớp nghĩa, CHỈ phân tích sâu đoạn có lỗi NGHIÊM TRỌNG thuộc đúng 7 mã sau: "
             f"[{codes_str}].\n"
             "Danh mục kiểm tra bắt buộc:\n"
-            "1. `major_mistranslation`: dịch sai nghĩa thành ngữ/điển cố/ẩn dụ/động từ/mệnh đề, dịch đoán chữ.\n"
+            "1. `major_mistranslation`: dịch sai nghĩa thành ngữ/điển cố/ẩn dụ/động từ/mệnh đề, dịch đoán chữ; "
+            "đặc biệt chú ý trợ từ phát ngữ cổ văn đầu câu như `夫...` = `Phàm/Ấy` (ví dụ `夫人者` = `Phàm con người`, tuyệt đối không dịch nhầm thành `Phu nhân`).\n"
             "2. `negation_flip`: đảo ngược phủ định/khẳng định.\n"
             "3. `role_reversal`: nhầm chủ-tân, nhầm vai nhân vật hoặc người nói.\n"
             "4. `wrong_canonical_name`: sai tên nhân vật, địa danh, tông môn, công pháp so với `<glossary>`.\n"
-            "5. `number_unit_error`: sai con số, thứ tự, đơn vị (vạn/nghìn/trăm, thời gian, số lượng, cảnh giới).\n"
+            "5. `number_unit_error`: sai con số, thứ tự, đơn vị (vạn/nghìn/trăm, thời gian, số lượng, cảnh giới); "
+            "KHÔNG coi số thứ tự chương ở dòng tiêu đề L1 `# Chương <id>:` là lỗi dù dòng s1 nguyên tác đánh số chương khác.\n"
             "6. `bracket_payload_error`: kiểm tra TỪNG cặp `【…】` → `[…]`, đảm bảo đủ cặp, dịch ĐÚNG nghĩa và ĐÚNG mọi con số bên trong `[…]`.\n"
-            "7. `major_omission_or_hallucination`: bỏ sót câu/ý quan trọng hoặc thêm tình tiết không có trong nguyên tác.\n"
+            "7. `major_omission_or_hallucination`: bỏ sót câu/ý quan trọng hoặc thêm tình tiết không có trong nguyên tác; "
+            "kiểm tra đủ mọi vế trong câu dài nhiều mệnh đề để phát hiện vế câu bị bỏ sót hoặc ghép nhầm chủ-vị giữa hai vế liền kề.\n"
             "TUYỆT ĐỐI KHÔNG sửa lỗi chọn từ phong cách nhỏ. "
             "Với mỗi chương có lỗi nghiêm trọng, trả về `patches` đúng số dòng 1-indexed `n` từ tiền tố `L<n>:` "
             "(KHÔNG kèm tiền tố `L<n>:` trong `text`; giữ nguyên định dạng, bảo toàn `[…]` và số liệu, không để sót chữ Hán, "

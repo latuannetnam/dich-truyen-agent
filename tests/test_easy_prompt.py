@@ -176,3 +176,23 @@ def test_is_runtime_author_note_detects_non_chapter_notice_and_ignores_prose(
     assert "mốc giờ" in sys_msg or "ngày tháng" in sys_msg
     assert "không sáng tác thêm" in sys_msg.lower()
     assert "<tail>" not in note_plan[0]["messages"][1]["content"]
+
+
+def test_dedup_leading_chapter_headers_collapses_duplicate_notice_title_only():
+    from dich_truyen_agent.orchestrator.qa_alignment import (
+        dedup_leading_chapter_headers,
+    )
+
+    # Identical consecutive short non-第N章 notice title is collapsed
+    dup_notice = "新年快乐，聊聊近况\n\n新年快乐，聊聊近况\n各位书友晚上好！"
+    deduped = dedup_leading_chapter_headers(dup_notice)
+    assert deduped.count("新年快乐，聊聊近况") == 1
+    assert "各位书友晚上好！" in deduped
+
+    # Identical leading dialogue lines are NOT collapsed
+    dup_dialogue = "“师兄！”\n“师兄！”\n林青急忙喊道。"
+    assert dedup_leading_chapter_headers(dup_dialogue) == dup_dialogue
+
+    # Non-identical normal lines are untouched
+    normal = "林青推开房门。\n屋外大雪纷飞。"
+    assert dedup_leading_chapter_headers(normal) == normal
