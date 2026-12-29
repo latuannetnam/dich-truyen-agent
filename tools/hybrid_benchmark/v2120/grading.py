@@ -3,9 +3,21 @@
 from __future__ import annotations
 
 import math
+import re
 from typing import Any
 
 from tools.hybrid_benchmark.score import NOTE_CHECKS, chapter_score
+
+_FINDING_CODE_RE = re.compile(r"^\s*\[([a-zA-Z0-9_-]+)(?:@[^\]]+)?\]")
+
+
+def extract_finding_code(item: Any) -> str:
+    """Extract canonical defect code from '[CODE@sK] ...' (falling back to stripped string)."""
+    text = str(item or "").strip()
+    m = _FINDING_CODE_RE.match(text)
+    if m:
+        return m.group(1).strip().lower()
+    return text.lower()
 
 
 def _score_values(rating: dict[str, Any]) -> float:
@@ -29,7 +41,9 @@ def needs_judge(a: dict[str, Any], b: dict[str, Any], *, is_note: bool = False) 
         return True
     if bool(a.get("brackets_ok", True)) != bool(b.get("brackets_ok", True)):
         return True
-    if sorted(a.get("findings") or []) != sorted(b.get("findings") or []):
+    codes_a = sorted(extract_finding_code(x) for x in (a.get("findings") or []))
+    codes_b = sorted(extract_finding_code(x) for x in (b.get("findings") or []))
+    if codes_a != codes_b:
         return True
     sa = _score_values(a)
     sb = _score_values(b)

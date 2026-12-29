@@ -14,21 +14,35 @@ import json
 from pathlib import Path
 import random
 import re
+import shutil
 from statistics import fmean
 import subprocess
 import time
 from typing import Any
+from uuid import uuid4
 
 import yaml
 
-from dich_truyen_agent.orchestrator.easy_prompt import EASY_SAMPLING, plan_easy
-from dich_truyen_agent.orchestrator.easy_repair import (
-    _apply_line_patch,
-    repair_candidate,
+from dich_truyen_agent.checkpoints import approve_checkpoint
+from dich_truyen_agent.models import CheckpointType, CrawlReport
+from dich_truyen_agent.orchestrator.easy_pipeline import _clean_continuation_piece
+from dich_truyen_agent.orchestrator.easy_prompt import (
+    EASY_SAMPLING,
+    plan_easy,
+    render_easy_span,
 )
 from dich_truyen_agent.orchestrator.easy_terms import prepare_terms
+from dich_truyen_agent.orchestrator.final_qa import (
+    SEVERE_DEFECT_CODES,
+    batch_easy_chapters_for_qa,
+    validate_bilingual_patch,
+)
 from dich_truyen_agent.orchestrator.models import OrchestratorConfig
-from dich_truyen_agent.orchestrator.qa_alignment import align
+from dich_truyen_agent.orchestrator.orchestrator import BookOrchestrator
+from dich_truyen_agent.orchestrator.qa_alignment import (
+    _parse_paragraphs,
+    dedup_leading_chapter_headers,
+)
 from dich_truyen_agent.orchestrator.quota import UltraQuotaGuard
 from dich_truyen_agent.orchestrator.runners.agy import AgyRunner
 from dich_truyen_agent.orchestrator.runners.llama_server import (
@@ -36,9 +50,8 @@ from dich_truyen_agent.orchestrator.runners.llama_server import (
     LlamaServerRunner,
     _extract_json_object,
 )
-from dich_truyen_agent.orchestrator.semantic_qa import audit_candidate
 from dich_truyen_agent.orchestrator.session_budget import count_cjk_chars
-from dich_truyen_agent.storage import atomic_write_text
+from dich_truyen_agent.storage import atomic_write_text, atomic_write_yaml, sha256_file
 from dich_truyen_agent.text_norm import normalize_cjk_punctuation
 from tools.hybrid_benchmark.score import NOTE_CHECKS
 from tools.hybrid_benchmark.v2120.detection import detection_metrics
@@ -372,16 +385,26 @@ def _grade_single_blind(
             f'{checks_str}. Trả JSON: {{"ratings": {{"text-0": {{...}}, ...}}}}.'
         )
     else:
+        codes_str = ", ".join(SEVERE_DEFECT_CODES)
         rubric = (
             "Chấm mù bản dịch văn học tiên hiệp Trung-Việt thang 0..10 theo 5 trục: "
             "[ngữ_nghĩa, độ_mượt, giọng_văn, xưng_hô, ngữ_pháp_và_ngoặc]. "
             "Kiểm tra kỹ bảo toàn nội dung trong 【…】 -> […] (brackets_ok=false nếu mất/sai payload). "
-            "Đếm errors là số lỗi nghiêm trọng (sai nghĩa lớn, sai vai, bịa, sót ý, hỏng cấu trúc). "
+            f"CHỈ đếm `errors` là lỗi NGHIÊM TRỌNG thuộc đúng 7 mã [{codes_str}]; "
+            "TUYỆT ĐỐI KHÔNG tính khác biệt chọn từ phong cách thành lỗi nghiêm trọng. "
+            "Bắt buộc `len(findings) == errors`; mỗi mục trong `findings` ghi dạng `[CODE@sK] mô tả ngắn`. "
             'Chỉ trả JSON: {"ratings": {"text-0": {"values": [a,b,c,d,e], "errors": int, '
-            '"findings": ["..."], "brackets_ok": true|false}, ...}}.'
+            '"findings": ["[CODE@sK] ..."], "brackets_ok": true|false}, ...}}.'
         )
 
-    prompt = f"{rubric}\n\n<source>\n{raw}\n</source>\n\n<candidates>\n{bundle_json}\n</candidates>"
+    dedup_raw = dedup_leading_chapter_headers(raw)
+    numbered_source = "\n".join(
+        f"{p['id']}: {p['text']}" for p in _parse_paragraphs(dedup_raw, "s")
+    )
+    prompt = (
+        f"{rubric}\n\n<source>\n{numbered_source or dedup_raw}\n</source>\n\n"
+        f"<candidates>\n{bundle_json}\n</candidates>"
+    )
 
     def _ask(reviewer_id: str, model_slug: str) -> dict[str, dict[str, Any]]:
         txt, _u, _e = agy_call(
@@ -404,11 +427,19 @@ def _grade_single_blind(
                     vals = r.get("values")
                     if not isinstance(vals, list) or len(vals) != 5:
                         vals = [7, 7, 7, 7, 7]
+                    err_n = max(0, int(r.get("errors", 0)))
+                    raw_findings = [
+                        str(x).strip()
+                        for x in (r.get("findings") or [])
+                        if str(x).strip()
+                    ]
+                    if len(raw_findings) > err_n:
+                        raw_findings = raw_findings[:err_n]
                     out[ok_id] = {
                         "reviewer": reviewer_id,
                         "values": [float(v) for v in vals],
-                        "errors": max(0, int(r.get("errors", 0))),
-                        "findings": [str(x) for x in (r.get("findings") or [])],
+                        "errors": err_n,
+                        "findings": raw_findings,
                         "brackets_ok": bool(r.get("brackets_ok", True)),
                     }
         return out
@@ -501,53 +532,98 @@ def _load_verified_private(
     return text if _sha256_text(text) == expected_hash else None
 
 
-def _surgical_region_snippet(
-    raw: str, lines: list[str], defs: list[dict[str, Any]]
-) -> tuple[str, list[int]]:
-    """Build a minimal defective-region snippet (+/- 1 neighbor line) for cloud repair."""
-    allowed_set: set[int] = set()
-    for d in defs:
-        for ln in d.get("allowed_lines") or []:
-            if (
-                isinstance(ln, int)
-                and not isinstance(ln, bool)
-                and 1 <= ln <= len(lines)
-            ):
-                allowed_set.add(ln)
-    if not allowed_set:
-        allowed_list = list(range(1, len(lines) + 1))
-        snippet = "\n".join(f"{i}: {lines[i - 1]}" for i in allowed_list)
-        return f"<source>\n{raw}\n</source>\n<lines>\n{snippet}\n</lines>", allowed_list
-
-    allowed_list = sorted(allowed_set)
-    context_set: set[int] = set()
-    for ln in allowed_list:
-        for cand in (ln - 1, ln, ln + 1):
-            if 1 <= cand <= len(lines):
-                context_set.add(cand)
-    rendered_lines = "\n".join(
-        f"{ln}{'*' if ln in allowed_set else ''}: {lines[ln - 1]}"
-        for ln in sorted(context_set)
+def _prepare_orchestrator_branch_clone(slice_clone: Path, branch_ws: Path) -> Path:
+    """Create a fresh crawl-approved branch workspace from a prepared slice clone."""
+    if branch_ws.exists():
+        shutil.rmtree(branch_ws, ignore_errors=True)
+    shutil.copytree(slice_clone, branch_ws)
+    book_yaml = branch_ws / "book.yaml"
+    if book_yaml.is_file():
+        bdata = yaml.safe_load(book_yaml.read_text(encoding="utf-8")) or {}
+        if isinstance(bdata, dict):
+            bdata["scope_managed"] = False
+            book_yaml.write_text(
+                yaml.safe_dump(bdata, allow_unicode=True, sort_keys=False),
+                encoding="utf-8",
+            )
+    cat = (
+        yaml.safe_load((branch_ws / "chapters.yaml").read_text(encoding="utf-8")) or {}
     )
-    # Match source excerpts from aligned regions when available
-    src_regs = align(raw, "\n".join(lines))
-    src_parts: list[str] = []
-    seen_rids: set[str] = set()
-    for d in defs:
-        rid = d.get("region_id")
-        reg = next((r for r in src_regs if r.get("id") == rid), None)
-        if reg is not None and reg["id"] not in seen_rids:
-            seen_rids.add(reg["id"])
-            if reg.get("prev_source"):
-                src_parts.append(str(reg["prev_source"]))
-            src_parts.append(str(reg.get("source_text") or ""))
-            if reg.get("next_source"):
-                src_parts.append(str(reg["next_source"]))
-    src_excerpt = "\n".join(src_parts) if src_parts else raw
-    return (
-        f"<source>\n{src_excerpt}\n</source>\n"
-        f"<lines> (chỉ sửa dòng có dấu *)\n{rendered_lines}\n</lines>"
-    ), allowed_list
+    raw_rels: list[str] = []
+    for entry in cat.get("chapters") or []:
+        rname = str(entry.get("raw_filename") or "").strip()
+        if rname and (branch_ws / "raw" / rname).is_file():
+            raw_rels.append(f"raw/{rname}")
+    crawl_rep = CrawlReport(
+        schema_version=1,
+        summary={
+            "chapters_count": len(raw_rels),
+            "error_count": 0,
+            "warning_count": 0,
+            "passed": True,
+        },
+        warnings=[],
+        errors=[],
+    )
+    atomic_write_yaml(branch_ws / "reports" / "crawl.yaml", crawl_rep)
+    approve_checkpoint(
+        branch_ws,
+        CheckpointType.CRAWL_APPROVED,
+        "reports/crawl.yaml",
+        ["chapters.yaml", *raw_rels],
+    )
+    return branch_ws
+
+
+def _read_orchestrator_run_telemetry(
+    branch_ws: Path, run_id: str, *, wall_fallback: float
+) -> tuple[int, int, float]:
+    """Return (inclusive_agy_tokens, unknown_usage_count, active_seconds) from run_summary.json."""
+    summary_path = branch_ws / "reports" / "runs" / run_id / "run_summary.json"
+    if not summary_path.is_file():
+        return 0, 1, wall_fallback
+    data = json.loads(summary_path.read_text(encoding="utf-8"))
+    invs = data.get("invocations") or []
+    agy_tok = 0
+    unk = 0
+    active_s = 0.0
+    saw_agy = False
+    for inv in invs:
+        if not isinstance(inv, dict):
+            continue
+        dur = inv.get("duration_seconds")
+        if isinstance(dur, (int, float)) and dur >= 0:
+            active_s += float(dur)
+        if inv.get("backend") == "llama_server":
+            continue
+        saw_agy = True
+        tok = inclusive_tokens(inv.get("usage"))
+        if tok is None:
+            unk += 1
+        else:
+            agy_tok += tok
+    if not saw_agy:
+        tu = data.get("total_usage")
+        if isinstance(tu, dict) and any(
+            isinstance(tu.get(k), int) and tu.get(k, 0) > 0
+            for k in ("input_tokens", "cache_read_tokens", "output_tokens")
+        ):
+            tok = inclusive_tokens(tu)
+            if tok is not None:
+                agy_tok = tok
+    return agy_tok, unk, (active_s if active_s > 0 else wall_fallback)
+
+
+def _load_branch_translations(branch_ws: Path, cids: list[int]) -> dict[int, str]:
+    cat = (
+        yaml.safe_load((branch_ws / "chapters.yaml").read_text(encoding="utf-8")) or {}
+    )
+    by_id = {int(r["chapter_id"]): r for r in (cat.get("chapters") or [])}
+    out: dict[int, str] = {}
+    for cid in cids:
+        tname = str(by_id[cid]["translation_filename"])
+        out[cid] = (branch_ws / "translations" / tname).read_text(encoding="utf-8")
+    return out
 
 
 def _write_checkpoint(
@@ -800,550 +876,594 @@ def run_dev_15(
                 private_dir, f"{spec['key']}-labels.json", json.dumps(labels, indent=2)
             )
 
+            slice_cids = [cid for cid, _ in chapters]
+            use_orchestrator = agy_call_override is None and llama_runner is None
+
             # 2. Pure agy reference (A)
-            a_tail = init_tail
-            for cid, raw in chapters:
-                c_entry = chapter_ckpt.get(str(cid), {})
-                cached_a = _load_verified_private(private_dir, c_entry.get("A"))
-                if cached_a is not None:
-                    branch_records["A"][cid] = {
-                        "final": cached_a,
-                        "hash": _sha256_text(cached_a),
-                    }
-                    if labels[cid] == "prose":
-                        a_tail = cached_a
-                    continue
-                cjk = count_cjk_chars(raw)
-                gloss_txt = _format_glossary_text(locked_terms, raw)
-                prompt = (
-                    "Dịch đầy đủ chương truyện Trung–Việt sau sang văn phong tiên hiệp mượt mà, "
-                    "giữ đúng thứ tự và nội dung 【…】 -> […], dòng 1 ghi `# Chương "
-                    f"{cid}: <Tiêu đề>`, dòng 2 để trống. Không thêm lời bình.\n\n"
-                    f"<glossary>\n{gloss_txt}\n</glossary>\n\n"
-                    + (
-                        f"<tail>\n{a_tail[-2500:]}\n</tail>\n\n"
-                        if labels[cid] == "prose" and a_tail
-                        else ""
+            all_a_cached = all(
+                _load_verified_private(
+                    private_dir, chapter_ckpt.get(str(cid), {}).get("A")
+                )
+                is not None
+                for cid in slice_cids
+            )
+            if use_orchestrator and not all_a_cached:
+                branch_a = _prepare_orchestrator_branch_clone(
+                    clone, clones_dir / spec["key"] / "branch-A"
+                )
+                run_id_a = str(uuid4())
+                t0_a = time.monotonic()
+                out_a = BookOrchestrator().start(
+                    OrchestratorConfig(
+                        run_id=run_id_a,
+                        workspace_root=branch_a,
+                        engine="agy",
+                        requested_engine="agy",
+                        effective_engine="agy",
+                        seed_chapters=0,
+                        start_at="translate",
+                        stop_after="translate",
+                        global_model=models["global"],
+                        translation_model=models["translation"],
+                        escalation_model=models["escalation"],
+                        llama_autostart=False,
                     )
-                    + f"<source>\n{raw}\n</source>"
                 )
-                vi, usage, elapsed = _agy_call(
-                    prompt, model=models["translation"], phase=f"A_ch{cid}"
+                wall_a = time.monotonic() - t0_a
+                if out_a.status != "completed":
+                    raise RuntimeError(
+                        f"BookOrchestrator branch A failed on {spec['key']}: {out_a.status} ({out_a.error_message})"
+                    )
+                tok_a, unk_a, sec_a = _read_orchestrator_run_telemetry(
+                    branch_a, run_id_a, wall_fallback=wall_a
                 )
-                rel_a = f"A/ch-{cid:04d}.txt"
-                _save_private(private_dir, rel_a, vi)
-                tok = inclusive_tokens(usage)
-                _record_branch_totals(
-                    cid,
-                    "A",
-                    cjk=cjk,
-                    sec=elapsed,
-                    tok=0 if tok is None else tok,
-                    unk=1 if tok is None else 0,
-                    rel_path=rel_a,
-                    text_hash=_sha256_text(vi),
-                )
-                branch_records["A"][cid] = {"final": vi, "hash": _sha256_text(vi)}
-                if labels[cid] == "prose":
-                    a_tail = vi
+                a_texts = _load_branch_translations(branch_a, slice_cids)
+                for idx_c, (cid, raw) in enumerate(chapters):
+                    vi = a_texts[cid]
+                    rel_a = f"A/ch-{cid:04d}.txt"
+                    _save_private(private_dir, rel_a, vi)
+                    _record_branch_totals(
+                        cid,
+                        "A",
+                        cjk=count_cjk_chars(raw),
+                        sec=sec_a if idx_c == 0 else 0.0,
+                        tok=tok_a if idx_c == 0 else 0,
+                        unk=unk_a if idx_c == 0 else 0,
+                        rel_path=rel_a,
+                        text_hash=_sha256_text(vi),
+                    )
+                    branch_records["A"][cid] = {"final": vi, "hash": _sha256_text(vi)}
                 _flush_ckpt()
+            else:
+                a_tail = init_tail
+                for cid, raw in chapters:
+                    c_entry = chapter_ckpt.get(str(cid), {})
+                    cached_a = _load_verified_private(private_dir, c_entry.get("A"))
+                    if cached_a is not None:
+                        branch_records["A"][cid] = {
+                            "final": cached_a,
+                            "hash": _sha256_text(cached_a),
+                        }
+                        if labels[cid] == "prose":
+                            a_tail = cached_a
+                        continue
+                    cjk = count_cjk_chars(raw)
+                    gloss_txt = _format_glossary_text(locked_terms, raw)
+                    prompt = (
+                        "Dịch đầy đủ chương truyện Trung–Việt sau sang văn phong tiên hiệp mượt mà, "
+                        "giữ đúng thứ tự và nội dung 【…】 -> […], dòng 1 ghi `# Chương "
+                        f"{cid}: <Tiêu đề>`, dòng 2 để trống. Không thêm lời bình.\n\n"
+                        f"<glossary>\n{gloss_txt}\n</glossary>\n\n"
+                        + (
+                            f"<tail>\n{a_tail[-2500:]}\n</tail>\n\n"
+                            if labels[cid] == "prose" and a_tail
+                            else ""
+                        )
+                        + f"<source>\n{dedup_leading_chapter_headers(raw)}\n</source>"
+                    )
+                    vi, usage, elapsed = _agy_call(
+                        prompt, model=models["translation"], phase=f"A_ch{cid}"
+                    )
+                    rel_a = f"A/ch-{cid:04d}.txt"
+                    _save_private(private_dir, rel_a, vi)
+                    tok = inclusive_tokens(usage)
+                    _record_branch_totals(
+                        cid,
+                        "A",
+                        cjk=cjk,
+                        sec=elapsed,
+                        tok=0 if tok is None else tok,
+                        unk=1 if tok is None else 0,
+                        rel_path=rel_a,
+                        text_hash=_sha256_text(vi),
+                    )
+                    branch_records["A"][cid] = {"final": vi, "hash": _sha256_text(vi)}
+                    if labels[cid] == "prose":
+                        a_tail = vi
+                    _flush_ckpt()
 
             # 3. Legacy hybrid baseline (L0)
-            l0_tail = init_tail
-            for cid, raw in chapters:
-                c_entry = chapter_ckpt.get(str(cid), {})
-                cached_l0 = _load_verified_private(private_dir, c_entry.get("L0"))
-                if cached_l0 is not None:
-                    branch_records["L0"][cid] = {
-                        "final": cached_l0,
-                        "hash": _sha256_text(cached_l0),
-                    }
-                    if labels[cid] == "prose":
-                        l0_tail = cached_l0
-                    continue
-                cjk = count_cjk_chars(raw)
-                t0 = time.monotonic()
-                res = local.translate_text(
-                    chapter_id=cid,
-                    style_data=style,
-                    glossary_context_text=_format_glossary_text(locked_terms, raw),
-                    prev_tail_text=""
-                    if labels[cid] == "author_note"
-                    else l0_tail[-2500:],
-                    raw_text=raw,
-                    max_tokens=min(8192, max(1024, int(cjk * 1.6) + 512)),
-                    **EASY_SAMPLING,
+            all_l0_cached = all(
+                _load_verified_private(
+                    private_dir, chapter_ckpt.get(str(cid), {}).get("L0")
                 )
-                elapsed = time.monotonic() - t0
-                vi = res.content
-                rel_l0 = f"L0/ch-{cid:04d}.txt"
-                _save_private(private_dir, rel_l0, vi)
-                _record_branch_totals(
-                    cid,
-                    "L0",
-                    cjk=cjk,
-                    sec=elapsed,
-                    tok=0,
-                    unk=0,
-                    rel_path=rel_l0,
-                    text_hash=_sha256_text(vi),
+                is not None
+                for cid in slice_cids
+            )
+            if use_orchestrator and not all_l0_cached:
+                branch_l0 = _prepare_orchestrator_branch_clone(
+                    clone, clones_dir / spec["key"] / "branch-L0"
                 )
-                branch_records["L0"][cid] = {"final": vi, "hash": _sha256_text(vi)}
-                if labels[cid] == "prose":
-                    l0_tail = vi
+                run_id_l0 = str(uuid4())
+                t0_l0 = time.monotonic()
+                out_l0 = BookOrchestrator().start(
+                    OrchestratorConfig(
+                        run_id=run_id_l0,
+                        workspace_root=branch_l0,
+                        engine="hybrid",
+                        requested_engine="hybrid",
+                        effective_engine="hybrid",
+                        hybrid_quality_profile="legacy",
+                        hybrid_quality_revision="legacy-v2112",
+                        hybrid_glossary_mode="local",
+                        seed_chapters=0,
+                        start_at="translate",
+                        stop_after="translate",
+                        llama_url=llama_cfg["base_url"],
+                        llama_model=llama_cfg["llama_model"],
+                        llama_autostart=False,
+                    )
+                )
+                wall_l0 = time.monotonic() - t0_l0
+                if out_l0.status != "completed":
+                    raise RuntimeError(
+                        f"BookOrchestrator branch L0 failed on {spec['key']}: {out_l0.status} ({out_l0.error_message})"
+                    )
+                tok_l0, unk_l0, sec_l0 = _read_orchestrator_run_telemetry(
+                    branch_l0, run_id_l0, wall_fallback=wall_l0
+                )
+                l0_texts = _load_branch_translations(branch_l0, slice_cids)
+                for idx_c, (cid, raw) in enumerate(chapters):
+                    vi = l0_texts[cid]
+                    rel_l0 = f"L0/ch-{cid:04d}.txt"
+                    _save_private(private_dir, rel_l0, vi)
+                    _record_branch_totals(
+                        cid,
+                        "L0",
+                        cjk=count_cjk_chars(raw),
+                        sec=sec_l0 if idx_c == 0 else 0.0,
+                        tok=tok_l0 if idx_c == 0 else 0,
+                        unk=unk_l0 if idx_c == 0 else 0,
+                        rel_path=rel_l0,
+                        text_hash=_sha256_text(vi),
+                    )
+                    branch_records["L0"][cid] = {"final": vi, "hash": _sha256_text(vi)}
                 _flush_ckpt()
-
-            # 4. Easy-v1 (selective & full) — share sealed draft D per chapter for paired detection!
-            easy_tail = init_tail
-            for idx, (cid, raw) in enumerate(chapters):
-                cjk = count_cjk_chars(raw)
-                ahead = [r for _, r in chapters[idx + 1 :]]
-                is_note = labels[cid] == "author_note"
-                c_entry = chapter_ckpt.setdefault(str(cid), {})
-
-                # Draft D generated once from clean easy-v1 prompt + pre-mining overlay
-                cached_d = _load_verified_private(private_dir, c_entry.get("D"))
-                if cached_d is not None:
-                    draft_d = cached_d
-                    d_elapsed = float((c_entry.get("D") or {}).get("sec", 0.0))
-                    preroute_tok = int((c_entry.get("D") or {}).get("preroute_tok", 0))
-                    preroute_unk = int((c_entry.get("D") or {}).get("preroute_unk", 0))
-                else:
-                    t_d = time.monotonic()
-                    overlay = prepare_terms(
-                        cid,
-                        raw,
-                        ahead,
-                        locked_terms,
-                        local=local,
-                        review=None,
+            else:
+                l0_tail = init_tail
+                for cid, raw in chapters:
+                    c_entry = chapter_ckpt.get(str(cid), {})
+                    cached_l0 = _load_verified_private(private_dir, c_entry.get("L0"))
+                    if cached_l0 is not None:
+                        branch_records["L0"][cid] = {
+                            "final": cached_l0,
+                            "hash": _sha256_text(cached_l0),
+                        }
+                        if labels[cid] == "prose":
+                            l0_tail = cached_l0
+                        continue
+                    cjk = count_cjk_chars(raw)
+                    t0 = time.monotonic()
+                    res = local.translate_text(
+                        chapter_id=cid,
+                        style_data=style,
+                        glossary_context_text=_format_glossary_text(locked_terms, raw),
+                        prev_tail_text=""
+                        if labels[cid] == "author_note"
+                        else l0_tail[-2500:],
+                        raw_text=raw,
+                        max_tokens=min(8192, max(1024, int(cjk * 1.6) + 512)),
+                        **EASY_SAMPLING,
                     )
-                    merged_gloss = {**locked_terms, **overlay.get("proposed", {})}
-                    plan_ctx = {
-                        "style": style,
-                        "tail": "" if is_note else easy_tail,
-                        "glossary": merged_gloss,
-                        "note": is_note,
-                        "observed_slot": 16384,
-                        "overrides": {},
-                    }
-                    plans = plan_easy(raw, cid, plan_ctx, 16384)
-                    draft_parts: list[str] = []
-                    preroute_tok = 0
-                    preroute_unk = 0
-                    for p_item in plans:
-                        if p_item["route"] == "local":
-                            r_loc = local._chat_complete(  # noqa: SLF001
-                                p_item["messages"],
-                                max_tokens=min(8192, max(512, p_item["max_tokens"])),
-                                temperature=EASY_SAMPLING["temperature"],
-                                top_p=EASY_SAMPLING["top_p"],
-                                top_k=EASY_SAMPLING["top_k"],
-                                min_p=EASY_SAMPLING["min_p"],
-                                cache_prompt=True,
-                                logit_bias=local._ensure_cjk_logit_bias(),  # noqa: SLF001
-                            )
-                            draft_parts.append(r_loc.content)
-                        else:
-                            vi_fb, usage_fb, _e = _agy_call(
-                                f"Dịch đầy đủ chương {cid}:\n\n{raw}",
-                                model=models["translation"],
-                                phase=f"easy_preroute_ch{cid}",
-                            )
-                            draft_parts.append(vi_fb)
-                            tok_fb = inclusive_tokens(usage_fb)
-                            if tok_fb is None:
-                                preroute_unk += 1
-                            else:
-                                preroute_tok += tok_fb
-                    # Apply deterministic mechanical normalization before sealing D (spec §7).
-                    draft_d = normalize_cjk_punctuation("\n".join(draft_parts))
-                    d_elapsed = time.monotonic() - t_d
+                    elapsed = time.monotonic() - t0
+                    vi = normalize_cjk_punctuation(res.content)
+                    rel_l0 = f"L0/ch-{cid:04d}.txt"
+                    _save_private(private_dir, rel_l0, vi)
+                    _record_branch_totals(
+                        cid,
+                        "L0",
+                        cjk=cjk,
+                        sec=elapsed,
+                        tok=0,
+                        unk=0,
+                        rel_path=rel_l0,
+                        text_hash=_sha256_text(vi),
+                    )
+                    branch_records["L0"][cid] = {"final": vi, "hash": _sha256_text(vi)}
+                    if labels[cid] == "prose":
+                        l0_tail = vi
+                    _flush_ckpt()
+
+            # 4. Unified Easy-v1 (L = H0 after local translate + CPU checks; H after batched agy final_qa)
+            all_easy_cached = all(
+                _load_verified_private(
+                    private_dir, chapter_ckpt.get(str(cid), {}).get("D")
+                )
+                is not None
+                and _load_verified_private(
+                    private_dir, chapter_ckpt.get(str(cid), {}).get("selective")
+                )
+                is not None
+                for cid in slice_cids
+            )
+            if use_orchestrator and not all_easy_cached:
+                branch_e = _prepare_orchestrator_branch_clone(
+                    clone, clones_dir / spec["key"] / "branch-easy"
+                )
+                run_id_e1 = str(uuid4())
+                t0_e1 = time.monotonic()
+                out_e1 = BookOrchestrator().start(
+                    OrchestratorConfig(
+                        run_id=run_id_e1,
+                        workspace_root=branch_e,
+                        engine="hybrid",
+                        requested_engine="hybrid",
+                        effective_engine="hybrid",
+                        hybrid_quality_profile="easy",
+                        hybrid_quality_revision="easy-v1",
+                        hybrid_glossary_mode="local",
+                        seed_chapters=0,
+                        start_at="translate",
+                        stop_after="translate",
+                        global_model=models["global"],
+                        translation_model=models["translation"],
+                        escalation_model=models["escalation"],
+                        llama_url=llama_cfg["base_url"],
+                        llama_model=llama_cfg["llama_model"],
+                        llama_autostart=False,
+                    )
+                )
+                wall_e1 = time.monotonic() - t0_e1
+                if out_e1.status != "completed":
+                    raise RuntimeError(
+                        f"BookOrchestrator easy translate failed on {spec['key']}: {out_e1.status} ({out_e1.error_message})"
+                    )
+                tok_e1, unk_e1, sec_e1 = _read_orchestrator_run_telemetry(
+                    branch_e, run_id_e1, wall_fallback=wall_e1
+                )
+                l_texts = _load_branch_translations(branch_e, slice_cids)
+                for cid in slice_cids:
                     rel_d = f"D/ch-{cid:04d}.txt"
-                    _save_private(private_dir, rel_d, draft_d)
-                    c_entry["D"] = {
+                    _save_private(private_dir, rel_d, l_texts[cid])
+                    chapter_ckpt.setdefault(str(cid), {})["D"] = {
                         "path": rel_d,
-                        "hash": _sha256_text(draft_d),
-                        "sec": float(d_elapsed),
-                        "preroute_tok": preroute_tok,
-                        "preroute_unk": preroute_unk,
+                        "hash": _sha256_text(l_texts[cid]),
+                        "sec": 0.0,
+                        "preroute_tok": 0,
+                        "preroute_unk": 0,
                     }
-                    _flush_ckpt()
 
-                # Blind gold defects on sealed D (strictly out-of-band, never fed into QA/repair)
-                if "gold_defects" not in c_entry:
-                    ch_gold = _blind_gold_defects_on_d(
-                        cid,
-                        raw,
-                        draft_d,
-                        agy_call=_agy_call,
-                        model=models["escalation"],
+                # Mark pure author_note chapters as already audited so batched prose QA skips them
+                prov_p = branch_e / "reports" / "easy-provenance.json"
+                if prov_p.is_file():
+                    prov_d = json.loads(prov_p.read_text(encoding="utf-8"))
+                    cat_e = (
+                        yaml.safe_load(
+                            (branch_e / "chapters.yaml").read_text(encoding="utf-8")
+                        )
+                        or {}
                     )
-                    c_entry["gold_defects"] = ch_gold
-                    gold_defects.extend(ch_gold)
-                    _flush_ckpt()
+                    by_id_e = {
+                        int(r["chapter_id"]): r for r in (cat_e.get("chapters") or [])
+                    }
+                    for cid in slice_cids:
+                        if labels.get(cid) == "author_note" and str(cid) in prov_d:
+                            tf_n = (
+                                branch_e
+                                / "translations"
+                                / str(by_id_e[cid]["translation_filename"])
+                            )
+                            if tf_n.is_file():
+                                prov_d[str(cid)]["qa_audited_sha256"] = sha256_file(
+                                    tf_n
+                                )
+                    atomic_write_text(
+                        prov_p, json.dumps(prov_d, indent=2, sort_keys=True)
+                    )
 
-                # Paired detection + independent repair for selective & full on identical sealed D
-                gloss_txt_repair = _format_glossary_text(locked_terms, raw)
-                for qa_mode in ("selective", "full"):
-                    cached_h = _load_verified_private(private_dir, c_entry.get(qa_mode))
-                    if cached_h is not None:
+                run_id_e2 = str(uuid4())
+                t0_e2 = time.monotonic()
+                out_e2 = BookOrchestrator().start(
+                    OrchestratorConfig(
+                        run_id=run_id_e2,
+                        workspace_root=branch_e,
+                        engine="hybrid",
+                        requested_engine="hybrid",
+                        effective_engine="hybrid",
+                        hybrid_quality_profile="easy",
+                        hybrid_quality_revision="easy-v1",
+                        qa_repair="auto",
+                        seed_chapters=0,
+                        start_at="qa",
+                        stop_after="qa",
+                        global_model=models["global"],
+                        translation_model=models["translation"],
+                        escalation_model=models["escalation"],
+                        llama_autostart=False,
+                    )
+                )
+                wall_e2 = time.monotonic() - t0_e2
+                if out_e2.status not in ("completed", "paused"):
+                    raise RuntimeError(
+                        f"BookOrchestrator easy qa failed on {spec['key']}: {out_e2.status} ({out_e2.error_message})"
+                    )
+                tok_e2, unk_e2, sec_e2 = _read_orchestrator_run_telemetry(
+                    branch_e, run_id_e2, wall_fallback=wall_e2
+                )
+                h_texts = _load_branch_translations(branch_e, slice_cids)
+                tot_sec_e = sec_e1 + sec_e2
+                tot_tok_e = tok_e1 + tok_e2
+                tot_unk_e = unk_e1 + unk_e2
+                for idx_c, (cid, raw) in enumerate(chapters):
+                    final_h = h_texts[cid]
+                    draft_d = l_texts[cid]
+                    brk_ok = _check_brackets_ok(raw, final_h)
+                    for qa_mode in ("selective", "full"):
+                        rel_h = f"{qa_mode}/ch-{cid:04d}-H.txt"
+                        _save_private(private_dir, rel_h, final_h)
+                        _record_branch_totals(
+                            cid,
+                            qa_mode,
+                            cjk=count_cjk_chars(raw),
+                            sec=tot_sec_e if idx_c == 0 else 0.0,
+                            tok=tot_tok_e if idx_c == 0 else 0,
+                            unk=tot_unk_e if idx_c == 0 else 0,
+                            rel_path=rel_h,
+                            text_hash=_sha256_text(final_h),
+                            extra={"brackets_ok": brk_ok, "detected": []},
+                        )
                         branch_records[qa_mode][cid] = {
                             "D": draft_d,
                             "L": draft_d,
-                            "H0": cached_h,
-                            "H": cached_h,
-                            "final": cached_h,
-                            "brackets_ok": bool(
-                                (c_entry.get(qa_mode) or {}).get(
-                                    "brackets_ok", _check_brackets_ok(raw, cached_h)
+                            "H0": draft_d,
+                            "H": final_h,
+                            "final": final_h,
+                            "brackets_ok": brk_ok,
+                        }
+                _flush_ckpt()
+            else:
+                # Injected/mocked unified easy-v1 path (0 Gemma audit_bilingual calls + batched agy final QA)
+                easy_tail = init_tail
+                slice_drafts: dict[int, str] = {}
+                slice_d_sec: dict[int, float] = {}
+                slice_preroute: dict[int, tuple[int, int]] = {}
+
+                # Single pre-window local glossary mining pass for the slice (preserves KV-cache)
+                window_overlay = prepare_terms(
+                    slice_cids[0],
+                    "\n".join(r for _, r in chapters),
+                    [],
+                    locked_terms,
+                    local=local,
+                    review=None,
+                )
+                merged_gloss = {**locked_terms, **window_overlay.get("proposed", {})}
+
+                for cid, raw in chapters:
+                    is_note = labels[cid] == "author_note"
+                    c_entry = chapter_ckpt.setdefault(str(cid), {})
+                    cached_d = _load_verified_private(private_dir, c_entry.get("D"))
+                    if cached_d is not None:
+                        draft_d = cached_d
+                        d_elapsed = float((c_entry.get("D") or {}).get("sec", 0.0))
+                        preroute_tok = int(
+                            (c_entry.get("D") or {}).get("preroute_tok", 0)
+                        )
+                        preroute_unk = int(
+                            (c_entry.get("D") or {}).get("preroute_unk", 0)
+                        )
+                    else:
+                        t_d = time.monotonic()
+                        plan_ctx = {
+                            "style": style,
+                            "tail": "" if is_note else easy_tail,
+                            "glossary": merged_gloss,
+                            "note": is_note,
+                            "observed_slot": 16384,
+                            "overrides": {},
+                        }
+                        plans = plan_easy(raw, cid, plan_ctx, 16384)
+                        draft_parts: list[str] = []
+                        preroute_tok = 0
+                        preroute_unk = 0
+                        for p_idx, p_item in enumerate(plans):
+                            active_plan = p_item
+                            if p_idx > 0 and draft_parts and p_item["route"] == "local":
+                                s_start, s_end = p_item["span"]
+                                active_plan = render_easy_span(
+                                    raw_span=raw[s_start:s_end],
+                                    chapter=cid,
+                                    context=plan_ctx,
+                                    continuation=True,
+                                    continuation_tail=draft_parts[-1],
+                                    slot=16384,
                                 )
-                            ),
-                        }
-                        continue
-
-                    t_m = time.monotonic()
-                    m_cloud_tok = preroute_tok
-                    m_tok_unk = preroute_unk
-                    verify_patches: list[dict[str, Any]] = []
-
-                    def _review_cb(
-                        payload: dict[str, Any], _m: str = qa_mode, _c: int = cid
-                    ) -> dict[str, Any]:
-                        nonlocal m_cloud_tok, m_tok_unk
-                        rp = (
-                            "Bạn là trọng tài song ngữ độc lập. Xác nhận hoặc bác bỏ từng nghi vấn sau. "
-                            "Mỗi mục confirmed/rejected giữ nguyên code, reason_code, source_ids, target_ids. "
-                            "Với lỗi đã xác nhận có thể sửa tại chỗ, có thể trả kèm `patches` theo số dòng 1-indexed "
-                            "(tối đa đúng dòng lỗi, không viết lại cả chương). "
-                            'Trả JSON: {"confirmed": [...], "rejected": [...], '
-                            '"patches": [{"line": <int>, "text": "..."}]}.\n\n'
-                            + json.dumps(payload, ensure_ascii=False)
-                        )
-                        txt, u, _e = _agy_call(
-                            rp, model=models["escalation"], phase=f"verify_{_m}_ch{_c}"
-                        )
-                        tok = inclusive_tokens(u)
-                        if tok is None:
-                            m_tok_unk += 1
-                        else:
-                            m_cloud_tok += tok
-                        parsed = _parse_json_from_text(txt) or {}
-                        return {
-                            "status": "ok",
-                            "result": {
-                                "confirmed": parsed.get("confirmed") or [],
-                                "rejected": parsed.get("rejected") or [],
-                                "patches": parsed.get("patches") or [],
-                            },
-                            "usage": u,
-                        }
-
-                    audit_out = audit_candidate(
-                        raw,
-                        draft_d,
-                        {"chapter_id": cid, "qa_mode": qa_mode, "slot": 16384},
-                        local=local,
-                        review=_review_cb,
-                    )
-                    verify_patches.extend(audit_out.get("review_patches") or [])
-                    mode_findings = audit_out.get("raw_findings") or []
-                    ch_detected: list[dict[str, Any]] = []
-                    for f_item in mode_findings:
-                        if f_item.get("severity") in ("error", "critical"):
-                            det_row = {
-                                "chapter_id": cid,
-                                "code": f_item["code"],
-                                "source_ids": f_item.get("source_ids") or ["s1"],
-                            }
-                            ch_detected.append(det_row)
-                            if qa_mode == "selective":
-                                sel_detected.append(det_row)
+                            if active_plan["route"] == "local":
+                                r_loc = local._chat_complete(  # noqa: SLF001
+                                    active_plan["messages"],
+                                    max_tokens=min(
+                                        8192, max(512, active_plan["max_tokens"])
+                                    ),
+                                    temperature=EASY_SAMPLING["temperature"],
+                                    top_p=EASY_SAMPLING["top_p"],
+                                    top_k=EASY_SAMPLING["top_k"],
+                                    min_p=EASY_SAMPLING["min_p"],
+                                    cache_prompt=True,
+                                    logit_bias=local._ensure_cjk_logit_bias(),  # noqa: SLF001
+                                )
+                                piece = (
+                                    _clean_continuation_piece(r_loc.content)
+                                    if p_idx > 0
+                                    else r_loc.content
+                                )
+                                draft_parts.append(piece)
                             else:
-                                full_detected.append(det_row)
+                                vi_fb, usage_fb, _e = _agy_call(
+                                    f"Dịch đầy đủ chương {cid}:\n\n{raw}",
+                                    model=models["translation"],
+                                    phase=f"easy_preroute_ch{cid}",
+                                )
+                                draft_parts.append(vi_fb)
+                                tok_fb = inclusive_tokens(usage_fb)
+                                if tok_fb is None:
+                                    preroute_unk += 1
+                                else:
+                                    preroute_tok += tok_fb
+                        draft_d = normalize_cjk_punctuation("\n".join(draft_parts))
+                        d_elapsed = time.monotonic() - t_d
+                        rel_d = f"D/ch-{cid:04d}.txt"
+                        _save_private(private_dir, rel_d, draft_d)
+                        c_entry["D"] = {
+                            "path": rel_d,
+                            "hash": _sha256_text(draft_d),
+                            "sec": float(d_elapsed),
+                            "preroute_tok": preroute_tok,
+                            "preroute_unk": preroute_unk,
+                        }
+                        _flush_ckpt()
+                    slice_drafts[cid] = draft_d
+                    slice_d_sec[cid] = d_elapsed
+                    slice_preroute[cid] = (preroute_tok, preroute_unk)
+                    if not is_note:
+                        easy_tail = draft_d
 
-                    def _run_local_patch(
-                        cur_t: str,
-                        defect: dict[str, Any],
-                        allowed_lines: list[int],
-                        c_id: int = cid,
-                        src_t: str = raw,
-                        g_txt: str = gloss_txt_repair,
-                    ) -> dict[int, str]:
-                        if not hasattr(local, "repair_lines") or not allowed_lines:
-                            return {}
-                        lines = cur_t.splitlines()
-                        bad_lines = [
-                            {
-                                "line": ln,
-                                "text": lines[ln - 1],
-                                "before": lines[ln - 2] if ln > 1 else "",
-                                "after": lines[ln] if ln < len(lines) else "",
-                                "reason": str(
-                                    defect.get("reason_code")
-                                    or defect.get("code")
-                                    or ""
+                # Batched agy final QA across slice (<= 5 chapters AND <= 10,000 CJK per batch)
+                if not all_easy_cached:
+                    final_h_map: dict[int, str] = dict(slice_drafts)
+                    batch_items = [
+                        {
+                            "chapter_id": cid,
+                            "raw": dedup_leading_chapter_headers(raw),
+                            "vi": slice_drafts[cid],
+                            "cjk": count_cjk_chars(dedup_leading_chapter_headers(raw)),
+                            "is_note": labels[cid] == "author_note",
+                        }
+                        for cid, raw in chapters
+                    ]
+                    qa_batches = batch_easy_chapters_for_qa(
+                        batch_items, max_chapters=5, max_cjk=10_000
+                    )
+                    qa_tok_total = 0
+                    qa_unk_total = 0
+                    qa_sec_total = 0.0
+                    style_tone = str(style.get("tone") or "")
+                    codes_str = ", ".join(SEVERE_DEFECT_CODES)
+
+                    for b_idx, batch in enumerate(qa_batches, start=1):
+                        ch_blocks = []
+                        for item in batch:
+                            numbered_vi = "\n".join(
+                                f"{i + 1}: {ln}"
+                                for i, ln in enumerate(item["vi"].splitlines())
+                            )
+                            ch_blocks.append(
+                                f"=== CHAPTER {item['chapter_id']} ===\n"
+                                f"<source>\n{item['raw']}\n</source>\n"
+                                f"<translation_lines>\n{numbered_vi}\n</translation_lines>"
+                            )
+                        b_prompt = (
+                            "Bạn là biên tập viên song ngữ Trung–Việt ĐỘC LẬP. "
+                            f"CHỈ báo các lỗi NGHIÊM TRỌNG thuộc 7 mã [{codes_str}] và trả `patches` 1-indexed. "
+                            'Chỉ trả JSON: {"chapters": {"<cid>": {"defects": [...], "patches": [{"line": <int>, "text": "..."}]}}}.\n\n'
+                            + "\n\n".join(ch_blocks)
+                        )
+                        txt_b, u_b, el_b = _agy_call(
+                            b_prompt,
+                            model=models["escalation"],
+                            phase=f"final_qa_batch_{spec['key']}_{b_idx}",
+                        )
+                        qa_sec_total += el_b
+                        tok_b = inclusive_tokens(u_b)
+                        if tok_b is None:
+                            qa_unk_total += 1
+                        else:
+                            qa_tok_total += tok_b
+                        parsed_b = _parse_json_from_text(txt_b) or {}
+                        ch_res_b = (
+                            parsed_b.get("chapters")
+                            if isinstance(parsed_b.get("chapters"), dict)
+                            else {}
+                        )
+                        for item in batch:
+                            cid_b = int(item["chapter_id"])
+                            ch_out = ch_res_b.get(str(cid_b)) or ch_res_b.get(cid_b)
+                            if isinstance(ch_out, dict) and isinstance(
+                                ch_out.get("patches"), list
+                            ):
+                                patched = validate_bilingual_patch(
+                                    item["raw"],
+                                    item["vi"],
+                                    ch_out["patches"],
+                                    tone=style_tone,
+                                )
+                                if patched is not None:
+                                    final_h_map[cid_b] = patched
+
+                    for idx_c, (cid, raw) in enumerate(chapters):
+                        cjk = count_cjk_chars(raw)
+                        draft_d = slice_drafts[cid]
+                        final_h = final_h_map[cid]
+                        brk_ok = _check_brackets_ok(raw, final_h)
+                        pr_tok, pr_unk = slice_preroute[cid]
+                        ch_tok = pr_tok + (qa_tok_total if idx_c == 0 else 0)
+                        ch_unk = pr_unk + (qa_unk_total if idx_c == 0 else 0)
+                        ch_sec = slice_d_sec[cid] + (
+                            qa_sec_total if idx_c == 0 else 0.0
+                        )
+                        for qa_mode in ("selective", "full"):
+                            rel_h = f"{qa_mode}/ch-{cid:04d}-H.txt"
+                            _save_private(private_dir, rel_h, final_h)
+                            _record_branch_totals(
+                                cid,
+                                qa_mode,
+                                cjk=cjk,
+                                sec=ch_sec,
+                                tok=ch_tok,
+                                unk=ch_unk,
+                                rel_path=rel_h,
+                                text_hash=_sha256_text(final_h),
+                                extra={"brackets_ok": brk_ok, "detected": []},
+                            )
+                            branch_records[qa_mode][cid] = {
+                                "D": draft_d,
+                                "L": draft_d,
+                                "H0": draft_d,
+                                "H": final_h,
+                                "final": final_h,
+                                "brackets_ok": brk_ok,
+                            }
+                    _flush_ckpt()
+                else:
+                    for cid, raw in chapters:
+                        c_entry = chapter_ckpt.get(str(cid), {})
+                        draft_d = slice_drafts[cid]
+                        for qa_mode in ("selective", "full"):
+                            cached_h = _load_verified_private(
+                                private_dir, c_entry.get(qa_mode)
+                            )
+                            assert cached_h is not None
+                            branch_records[qa_mode][cid] = {
+                                "D": draft_d,
+                                "L": draft_d,
+                                "H0": draft_d,
+                                "H": cached_h,
+                                "final": cached_h,
+                                "brackets_ok": bool(
+                                    (c_entry.get(qa_mode) or {}).get(
+                                        "brackets_ok", _check_brackets_ok(raw, cached_h)
+                                    )
                                 ),
                             }
-                            for ln in allowed_lines
-                            if 1 <= ln <= len(lines)
-                        ]
-                        if not bad_lines:
-                            return {}
-                        patches, _res = local.repair_lines(
-                            chapter_id=c_id,
-                            bad_lines=bad_lines,
-                            glossary_context_text=g_txt,
-                            style_data=style,
-                            translated_lines=lines,
-                            raw_text=src_t,
-                            balanced=False,
-                        )
-                        return {
-                            int(p["line"]): str(p["text"])
-                            for p in (patches or [])
-                            if isinstance(p, dict)
-                            and isinstance(p.get("line"), int)
-                            and isinstance(p.get("text"), str)
-                        }
-
-                    def _run_agy_patch(
-                        cur_t: str,
-                        src_t: str,
-                        defs: list[dict[str, Any]],
-                        _ids: list[str],
-                        c_id: int,
-                        mode_name: str,
-                        vp: list[dict[str, Any]] = verify_patches,
-                    ) -> dict[str, Any]:
-                        nonlocal m_cloud_tok, m_tok_unk
-                        lines = cur_t.splitlines()
-                        allowed_union: set[int] = set()
-                        for d in defs:
-                            for ln in d.get("allowed_lines") or []:
-                                if (
-                                    isinstance(ln, int)
-                                    and not isinstance(ln, bool)
-                                    and 1 <= ln <= len(lines)
-                                ):
-                                    allowed_union.add(ln)
-                        if not allowed_union:
-                            allowed_union = set(range(1, len(lines) + 1))
-
-                        # Try surgical patches returned during verification first (saves a full cloud call).
-                        if vp:
-                            patch_map = {
-                                int(p["line"]): str(p["text"])
-                                for p in vp
-                                if isinstance(p, dict)
-                                and isinstance(p.get("line"), int)
-                                and not isinstance(p.get("line"), bool)
-                                and int(p["line"]) in allowed_union
-                                and isinstance(p.get("text"), str)
-                                and p["text"].strip()
-                            }
-                            vp.clear()
-                            if patch_map:
-                                patched_lines, intact = _apply_line_patch(
-                                    lines, patch_map, allowed_union
-                                )
-                                if intact:
-                                    return {
-                                        "status": "ok",
-                                        "text": "\n".join(patched_lines),
-                                        "intact": True,
-                                    }
-
-                        snippet, allowed_list = _surgical_region_snippet(
-                            src_t, lines, defs
-                        )
-                        p = (
-                            "Sửa CHỈ các dòng đánh dấu `*` cho các lỗi đã xác nhận sau, "
-                            'KHÔNG viết lại cả chương. Trả JSON: {"patches": [{"line": <int>, "text": "..."}]}.\n\n'
-                            f"<defects>{json.dumps(defs, ensure_ascii=False)}</defects>\n"
-                            f"{snippet}"
-                        )
-                        txt, u, _e = _agy_call(
-                            p,
-                            model=models["escalation"],
-                            phase=f"repair_{mode_name}_ch{c_id}",
-                        )
-                        tok = inclusive_tokens(u)
-                        if tok is None:
-                            m_tok_unk += 1
-                        else:
-                            m_cloud_tok += tok
-                        parsed = _parse_json_from_text(txt) or {}
-                        raw_patches = parsed.get("patches")
-                        if isinstance(raw_patches, list):
-                            patch_map = {
-                                int(item["line"]): str(item["text"])
-                                for item in raw_patches
-                                if isinstance(item, dict)
-                                and isinstance(item.get("line"), int)
-                                and not isinstance(item.get("line"), bool)
-                                and isinstance(item.get("text"), str)
-                                and item["text"].strip()
-                            }
-                            patched_lines, intact = _apply_line_patch(
-                                lines, patch_map, set(allowed_list)
-                            )
-                            return {
-                                "status": "ok" if intact and patch_map else "blocked",
-                                "text": "\n".join(patched_lines) if intact else "",
-                                "intact": bool(intact and patch_map),
-                            }
-                        return {"status": "blocked", "text": "", "intact": False}
-
-                    base_lines = draft_d.splitlines()
-                    base_regions = audit_out.get("regions") or []
-
-                    def _reaudit_trial(
-                        trial_t: str,
-                        _c: dict[str, Any],
-                        _m: str = qa_mode,
-                        _cid: int = cid,
-                        _base_t: str = draft_d,
-                        _base_audit: dict[str, Any] = audit_out,
-                        _base_lines: list[str] = base_lines,
-                        _base_regs: list[dict[str, Any]] = base_regions,
-                    ) -> dict[str, Any]:
-                        if trial_t == _base_t:
-                            return _base_audit
-                        trial_lines = trial_t.splitlines()
-                        if len(trial_lines) == len(_base_lines) and _base_regs:
-                            changed = {
-                                i + 1
-                                for i, (a, b) in enumerate(
-                                    zip(_base_lines, trial_lines, strict=True)
-                                )
-                                if a != b
-                            }
-                            if changed:
-                                target_src_parts: list[str] = []
-                                target_tgt_parts: list[str] = []
-                                matched_indices: set[int] = set()
-                                for r_idx, reg in enumerate(_base_regs):
-                                    t_off = (reg.get("offsets") or {}).get(
-                                        "target"
-                                    ) or (
-                                        0,
-                                        0,
-                                    )
-                                    s_ln = _base_t[: int(t_off[0])].count("\n") + 1
-                                    e_ln = (
-                                        _base_t[
-                                            : max(int(t_off[0]), int(t_off[1]) - 1)
-                                        ].count("\n")
-                                        + 1
-                                    )
-                                    if any(
-                                        s_ln - 1 <= cl <= e_ln + 1 for cl in changed
-                                    ):
-                                        matched_indices.add(r_idx)
-                                if matched_indices:
-                                    for r_idx in sorted(matched_indices):
-                                        reg = _base_regs[r_idx]
-                                        if reg.get("source_text"):
-                                            target_src_parts.append(
-                                                str(reg["source_text"])
-                                            )
-                                        t_off = (reg.get("offsets") or {}).get(
-                                            "target"
-                                        ) or (0, 0)
-                                        s_ln = _base_t[: int(t_off[0])].count("\n") + 1
-                                        e_ln = (
-                                            _base_t[
-                                                : max(int(t_off[0]), int(t_off[1]) - 1)
-                                            ].count("\n")
-                                            + 1
-                                        )
-                                        target_tgt_parts.append(
-                                            "\n".join(trial_lines[s_ln - 1 : e_ln])
-                                        )
-                                    sub_audit = audit_candidate(
-                                        "\n".join(target_src_parts),
-                                        "\n".join(target_tgt_parts),
-                                        {
-                                            "chapter_id": _cid,
-                                            "qa_mode": "full",
-                                            "slot": 16384,
-                                        },
-                                        local=local,
-                                        review=None,
-                                    )
-                                    untouched_findings = [
-                                        f
-                                        for f in (_base_audit.get("findings") or [])
-                                        if not any(
-                                            f.get("region_id")
-                                            == _base_regs[r_idx].get("id")
-                                            for r_idx in matched_indices
-                                        )
-                                    ]
-                                    return {
-                                        **sub_audit,
-                                        "findings": untouched_findings
-                                        + list(sub_audit.get("findings") or []),
-                                    }
-                        return audit_candidate(
-                            raw,
-                            trial_t,
-                            {"chapter_id": _cid, "qa_mode": _m, "slot": 16384},
-                            local=local,
-                            review=None,
-                        )
-
-                    # Repair confirmed defects cleanly (Level 2 local patch + surgical agy patch)
-                    cand_obj = {
-                        "chapter_id": cid,
-                        "text": draft_d,
-                        "candidate_hash": _sha256_text(draft_d),
-                        "lineage": [],
-                    }
-                    rep_res = repair_candidate(
-                        cand_obj,
-                        audit_out.get("findings") or [],
-                        {
-                            "audit": _reaudit_trial,
-                            "local_patch": _run_local_patch,
-                            "agy_patch": lambda cur_t, defs, ids, _c=cid, _m=qa_mode: (
-                                _run_agy_patch(cur_t, raw, defs, ids, _c, _m)
-                            ),
-                            "verify": lambda trial_t, ids, _c=cid, _m=qa_mode: {
-                                "ok": True
-                            },
-                        },
-                    )
-                    final_h = str(rep_res["text"])
-                    rel_h = f"{qa_mode}/ch-{cid:04d}-H.txt"
-                    _save_private(private_dir, rel_h, final_h)
-                    brk_ok = _check_brackets_ok(raw, final_h)
-                    m_elapsed = d_elapsed + (time.monotonic() - t_m)
-                    _record_branch_totals(
-                        cid,
-                        qa_mode,
-                        cjk=cjk,
-                        sec=m_elapsed,
-                        tok=m_cloud_tok,
-                        unk=m_tok_unk,
-                        rel_path=rel_h,
-                        text_hash=_sha256_text(final_h),
-                        extra={"brackets_ok": brk_ok, "detected": ch_detected},
-                    )
-                    branch_records[qa_mode][cid] = {
-                        "D": draft_d,
-                        "L": draft_d,
-                        "H0": final_h,
-                        "H": final_h,
-                        "final": final_h,
-                        "brackets_ok": brk_ok,
-                    }
-                    _flush_ckpt()
-
-                # Chain easy_tail strictly across prose chapters (author notes never overwrite tail).
-                if not is_note:
-                    easy_tail = draft_d
 
             # 5. Isolated blind grading for each chapter in slice
             for cid, raw in chapters:

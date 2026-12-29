@@ -12,6 +12,7 @@ from dich_truyen_agent.orchestrator.hybrid_prompt import (
     accepted_tail,
     note_clause,
 )
+from dich_truyen_agent.orchestrator.qa_alignment import dedup_leading_chapter_headers
 from dich_truyen_agent.orchestrator.runners.llama_server import (
     _estimate_content_tokens,
     _format_style_block,
@@ -144,6 +145,9 @@ def _render_messages(
     glossary_lines: list[str],
     is_note: bool,
 ) -> list[dict[str, str]]:
+    effective_raw = (
+        raw_span if continuation else dedup_leading_chapter_headers(raw_span)
+    )
     if is_note:
         system = "\n\n".join(
             [
@@ -152,33 +156,49 @@ def _render_messages(
             ]
         )
     else:
-        system = "\n\n".join(
-            [
-                "Bạn là dịch giả văn học Trung–Việt chuyên nghiệp.",
-                _load_shared_craft_rules(),
-                _EASY_BRACKET_RULE,
-                _format_style_block(style, shared_craft=False),
-            ]
-        )
+        system_parts = [
+            "Bạn là dịch giả văn học Trung–Việt chuyên nghiệp.",
+            _load_shared_craft_rules(),
+            _format_style_block(style, shared_craft=False),
+            (
+                "YÊU CẦU ĐỊNH DẠNG:\n"
+                "1. CHỈ xuất văn bản dịch tiếng Việt thuần túy; KHÔNG xuất YAML, KHÔNG ghi chú, KHÔNG sót chữ Hán.\n"
+                "2. Dùng đúng mọi thuật ngữ trong bảng Glossary Context và cấm dùng `rejected_aliases`.\n"
+                "3. Tuân thủ đúng chỉ thị tiêu đề của từng đoạn ở phần người dùng.\n"
+                "4. Dịch ĐẦY ĐỦ từng đoạn, không tóm tắt hay bỏ sót câu; giữ nguyên các dòng phân cảnh (ví dụ `————`)."
+            ),
+            _EASY_BRACKET_RULE,
+        ]
+        # Place Glossary Context inside the system prompt (L0-anchored) so llama-server reuses KV-cache.
+        if glossary_lines:
+            system_parts.append(
+                "### Glossary Context\n" + _sanitize_data("\n".join(glossary_lines))
+            )
+        system = "\n\n".join(system_parts)
+
     if continuation:
-        header = f"Chương {chapter} — PHẦN TIẾP NỐI. Không lặp tiêu đề."
+        header = (
+            f"### chapter_id: {chapter} (PHẦN TIẾP NỐI)\n"
+            "KHÔNG ghi lại tiêu đề chương hay dòng PHẦN TIẾP NỐI; dịch nối tiếp ngay mạch văn đoạn trước."
+        )
     else:
         header = (
-            f"Dòng đầu ghi # Chương {chapter}: <Tiêu đề Hán-Việt>, dòng hai để trống."
+            f"### chapter_id: {chapter}\n"
+            f"Dòng đầu ghi `# Chương {chapter}: <Tiêu đề Hán-Việt>`, dòng hai để trống."
         )
 
     parts = [header]
     if not is_note and tail:
         parts.append(
-            "Ngữ cảnh tham khảo, không dịch lại:\n<tail>\n"
+            "### Ngữ cảnh liền trước (tham khảo, không dịch lại)\n<tail>\n"
             + _sanitize_data(tail)
             + "\n</tail>"
         )
-    parts.append("<source>\n" + _sanitize_data(raw_span) + "\n</source>")
-    if glossary_lines:
-        parts.append(
-            "<glossary>\n" + _sanitize_data("\n".join(glossary_lines)) + "\n</glossary>"
-        )
+    parts.append(
+        "### Nguyên tác tiếng Trung\n<source>\n"
+        + _sanitize_data(effective_raw)
+        + "\n</source>"
+    )
     parts.append("Chỉ xuất bản dịch tiếng Việt của vùng <source>.")
     return [
         {"role": "system", "content": system},
@@ -445,3 +465,70 @@ def plan_easy(
             }
         )
     return results
+
+
+def render_easy_span(
+    *,
+    raw_span: str,
+    chapter: int,
+    context: dict[str, Any],
+    continuation: bool,
+    continuation_tail: str,
+    slot: int,
+) -> dict[str, Any]:
+    """Dynamically render a single span with sequential intra-chapter continuation_tail."""
+    style = dict(context.get("style") or {"name": "general"})
+    glossary = dict(context.get("glossary") or {})
+    is_note = bool(context.get("note", False))
+    prev_is_note = bool(context.get("prev_is_note", False))
+    overrides = dict(context.get("overrides") or {})
+
+    observed = context.get("observed_slot")
+    effective_slot = (
+        min(int(slot), observed)
+        if isinstance(observed, int) and observed > 0
+        else int(slot)
+    )
+    soft_cap = int(overrides.get("soft_glossary_cap", DEFAULT_SOFT_GLOSSARY_CAP))
+    soft_cap = max(MIN_SOFT_GLOSSARY_CAP, min(MAX_SOFT_GLOSSARY_CAP, soft_cap))
+
+    if continuation:
+        tail = (
+            ""
+            if is_note
+            else accepted_tail(continuation_tail or "", chapter_boundary=False)
+        )
+    else:
+        raw_tail = "" if (is_note or prev_is_note) else str(context.get("tail") or "")
+        tail = accepted_tail(raw_tail, chapter_boundary=True) if raw_tail else ""
+
+    messages, planned, dropped = _fit_span(
+        raw_span=raw_span,
+        chapter=chapter,
+        continuation=continuation,
+        style=style,
+        tail=tail,
+        glossary=glossary,
+        is_note=is_note,
+        effective_slot=effective_slot,
+        soft_cap=soft_cap,
+    )
+    if not planned.fits:
+        return {
+            "span": (0, len(raw_span)),
+            "messages": [],
+            "max_tokens": 0,
+            "route": "agy",
+            "reason": "split_span_exceeds_slot",
+            "dropped_counts": dropped,
+            "sampling": dict(EASY_SAMPLING),
+        }
+    return {
+        "span": (0, len(raw_span)),
+        "messages": messages,
+        "max_tokens": planned.max_tokens,
+        "route": "local",
+        "reason": "continuation" if continuation else "whole_chapter",
+        "dropped_counts": dropped,
+        "sampling": dict(EASY_SAMPLING),
+    }

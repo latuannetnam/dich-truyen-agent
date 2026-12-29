@@ -162,3 +162,57 @@ def test_prepare_terms_supports_llama_server_runner_kwonly_signature():
     first_src = seen[0]["candidates"][0]["term"]
     assert res["proposed"][first_src]["translation"] == "Thanh Vân Tông"
     assert res["proposed"][first_src]["origin"] == "local_provisional"
+
+
+def test_sanitize_archaic_pronouns_and_expanded_qa_regex():
+    from dich_truyen_agent.models import GlossaryTerm
+    from dich_truyen_agent.orchestrator.easy_terms import (
+        sanitize_archaic_pronoun_fields,
+    )
+    from dich_truyen_agent.qa import _find_archaic_modern_pronoun_hits
+
+    terms = {
+        "林青": GlossaryTerm(
+            translation="Lâm Thanh",
+            category="character",
+            source="chapter_4_proposal",
+            narrator_pronoun="anh ta",
+            dialogue_pronouns="tôi/cậu",
+        ),
+        "长老": {
+            "translation": "Trưởng Lão",
+            "category": "character",
+            "narrator_pronoun": "ông ấy",
+            "dialogue_pronouns": "lão phu/tiểu bối",
+        },
+        "清风": {
+            "translation": "Thanh Phong",
+            "category": "character",
+            "narrator_pronoun": "hắn",
+            "dialogue_pronouns": "ta/ngươi",
+        },
+    }
+    cleaned = sanitize_archaic_pronoun_fields(terms, tone="archaic")
+    assert cleaned["林青"].narrator_pronoun is None
+    assert cleaned["林青"].dialogue_pronouns is None
+    assert cleaned["长老"]["narrator_pronoun"] is None
+    assert cleaned["长老"]["dialogue_pronouns"] == "lão phu/tiểu bối"
+    assert cleaned["清风"]["narrator_pronoun"] == "hắn"
+
+    # Non-archaic tone preserves modern pronouns untouched
+    modern = sanitize_archaic_pronoun_fields(terms, tone="modern")
+    assert modern["林青"].narrator_pronoun == "anh ta"
+
+    # Expanded qa.py regex catches lowercase mid-sentence tôi & ông ấy / bà ta, excludes tôi luyện
+    vi = (
+        "# Chương 4: T\n\n"
+        "Hắn mỉm cười nói: “Chuyện này tôi tự lo, ông ấy và bà ta không cần bận tâm.”\n"
+        "Hắn chăm chỉ tôi luyện đạo tâm, không chịu làm tôi tớ cho ai."
+    )
+    hits = _find_archaic_modern_pronoun_hits(vi)
+    matched_words = {h[1].lower() for h in hits}
+    assert "tôi" in matched_words
+    assert "ông ấy" in matched_words
+    assert "bà ta" in matched_words
+    # Line 4 (tôi luyện / tôi tớ) must NOT produce false positives
+    assert all(h[0] != 4 for h in hits)

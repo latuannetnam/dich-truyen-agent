@@ -88,3 +88,26 @@ def test_clean_split_not_uncertain_while_bad_split_is_uncertain():
     # Badly mismatched 1:2 split (very short ratio or anchor mismatch) -> uncertain=True
     regs_bad = align(src, "Quá ngắn.\nNgắn.")
     assert regs_bad[0]["uncertain"] is True
+
+
+def test_dedup_leading_chapter_headers_and_alignment_no_s2_shift():
+    from dich_truyen_agent.orchestrator.qa_alignment import (
+        dedup_leading_chapter_headers,
+    )
+
+    raw_dup = "第四章 山门\n第四章 山门\n林青走进山门。\n他停下脚步。"
+    assert (
+        dedup_leading_chapter_headers(raw_dup)
+        == "第四章 山门\n林青走进山门。\n他停下脚步。"
+    )
+    # Single header untouched
+    raw_single = "第四章 山门\n林青走进山门。"
+    assert dedup_leading_chapter_headers(raw_single) == raw_single
+
+    vi = "# Chương 4: Sơn Môn\n\nLâm Thanh bước vào sơn môn.\nHắn dừng bước lại."
+    regs = align(raw_dup, vi)
+    assert regs[0]["kind"] == "header"
+    assert regs[0]["source_ids"] == ["s1", "s2"]
+    assert "number_mismatch" not in regs[0]["risk"]
+    assert all("number_mismatch" not in r["risk"] for r in regs)
+    assert all(not r["uncertain"] for r in regs)

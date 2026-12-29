@@ -4,12 +4,14 @@ from __future__ import annotations
 
 from typing import Any
 
+from tools.hybrid_benchmark.v2120.grading import extract_finding_code
+
 
 def _item_key(
     item: dict[str, Any], fallback_idx: int
 ) -> tuple[int, str, tuple[str, ...], str]:
     cid = int(item.get("chapter_id", 0))
-    code = str(item.get("code") or item.get("reason_code") or "defect")
+    code = extract_finding_code(item.get("code") or item.get("reason_code") or "defect")
     s_ids = tuple(sorted({str(x) for x in (item.get("source_ids") or [])}))
     fid = str(item.get("id") or f"{cid}:{code}:{','.join(s_ids)}:{fallback_idx}")
     return cid, code, s_ids, fid

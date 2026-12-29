@@ -2475,15 +2475,183 @@ def build_orchestrator_graph(
         # Optional v2.12 bounded final QA repair (only for easy/auto or explicit manifest)
         qa_repair_mode = getattr(config, "qa_repair", None) if config else None
         qa_manifest = getattr(config, "qa_repair_manifest", None) if config else None
-        if qa_repair_mode == "auto" or qa_manifest:
-            from dich_truyen_agent.orchestrator.final_qa import run_final_qa
+        cur_book_state = (
+            load_yaml_model(paths.state, BookState) if paths.state.is_file() else None
+        )
+        is_easy_managed = bool(
+            (cur_book_state and cur_book_state.easy_revision_managed)
+            or (
+                config
+                and (
+                    getattr(config, "hybrid_quality_profile", None) == "easy"
+                    or getattr(config, "engine", None) == "auto"
+                )
+            )
+        )
+        effective_qa_repair = qa_repair_mode or (
+            "auto" if is_easy_managed and qa_manifest is None else None
+        )
+        if effective_qa_repair == "auto" or qa_manifest:
+            from dich_truyen_agent.orchestrator.final_qa import (
+                run_batched_bilingual_qa,
+                run_final_qa,
+            )
             from dich_truyen_agent.orchestrator.routing_store import RoutingStore
+            from dich_truyen_agent.orchestrator.runners.llama_server import (
+                _extract_json_object,
+            )
 
             run_dir = Path(state["run_dir"])
             store = RoutingStore(run_dir)
             scope_digest = (
                 sha256_file(paths.source_scope) if paths.source_scope.is_file() else ""
             )
+
+            # Run batched agy bilingual semantic QA + surgical line-patch on easy-v1 chapters
+            if (
+                effective_qa_repair == "auto"
+                and qa_manifest is None
+                and is_easy_managed
+                and runner is not None
+                and hasattr(runner, "open_translation_session")
+            ):
+                esc_model = (
+                    getattr(config, "escalation_model", None) or "gemini-4-neon-medium"
+                )
+                cat_for_qa = (
+                    load_yaml_model(paths.chapters, ChapterCatalog)
+                    if paths.chapters.is_file()
+                    else None
+                )
+                prov_path = paths.reports / "easy-provenance.json"
+                prov_map: dict[str, Any] = {}
+                if prov_path.is_file():
+                    try:
+                        loaded_p = json.loads(prov_path.read_text(encoding="utf-8"))
+                        if isinstance(loaded_p, dict):
+                            prov_map = loaded_p
+                    except Exception:
+                        prov_map = {}
+
+                easy_cids: list[int] = []
+                for ch in cat_for_qa.chapters if cat_for_qa else []:
+                    rf = paths.raw / ch.raw_filename
+                    tf = paths.translations / ch.translation_filename
+                    if not rf.is_file() or not tf.is_file():
+                        continue
+                    if prov_map:
+                        entry = prov_map.get(str(ch.chapter_id))
+                        if (
+                            not isinstance(entry, dict)
+                            or entry.get("revision") != "easy-v1"
+                        ):
+                            continue
+                        cur_sha = sha256_file(tf)
+                        if entry.get("qa_audited_sha256") == cur_sha:
+                            continue
+                    easy_cids.append(ch.chapter_id)
+                if easy_cids:
+
+                    def _agy_qa_batch(
+                        prompt: str, *, model: str, phase: str
+                    ) -> dict[str, Any]:
+                        if active_quota_guard is not None and hasattr(
+                            active_quota_guard, "check"
+                        ):
+                            q_dec = active_quota_guard.check(model)
+                            if getattr(q_dec, "action", "proceed") != "proceed":
+                                return {
+                                    "status": q_dec.action,
+                                    "error_code": q_dec.reason,
+                                }
+                        qa_settings = json.dumps(
+                            {
+                                "useG1Credits": False,
+                                "agentMode": "accept-edits",
+                                "toolPermission": "request-review",
+                                "allowNonWorkspaceAccess": False,
+                                "permissions": {
+                                    "allow": [],
+                                    "deny": [
+                                        "command(*)",
+                                        "mcp(*)",
+                                        "read_url(*)",
+                                        "execute_url(*)",
+                                        "write_file(*)",
+                                    ],
+                                },
+                            },
+                            separators=(",", ":"),
+                        )
+                        sess = runner.open_translation_session(
+                            workspace=workspace_root,
+                            model=model,
+                            run_id=state["run_id"],
+                            settings_json=qa_settings,
+                            timeout_seconds=600,
+                            log_dir=run_dir / "harness",
+                        )
+                        try:
+                            res = sess.send_turn(prompt, timeout_seconds=600)
+                        finally:
+                            try:
+                                sess.close()
+                            except Exception:
+                                pass
+                        if res.exit_code != 0:
+                            return {"status": "error", "error_code": res.failure_detail}
+                        data = res.data if isinstance(res.data, dict) else {}
+                        raw_txt = str(
+                            data.get("response")
+                            or data.get("result")
+                            or data.get("text")
+                            or ""
+                        )
+                        parsed = _extract_json_object(raw_txt) or {}
+                        dur = (
+                            (res.ended_at - res.started_at).total_seconds()
+                            if res.ended_at and res.started_at
+                            else 0.0
+                        )
+                        return {
+                            "status": "ok",
+                            "result": parsed,
+                            "usage": data.get("usage")
+                            if isinstance(data.get("usage"), dict)
+                            else {},
+                            "duration_seconds": max(0.0, dur),
+                        }
+
+                    bqa_res = run_batched_bilingual_qa(
+                        workspace_root,
+                        store=store,
+                        scope_digest=scope_digest,
+                        epoch=int(state.get("routing_epoch", 0)),
+                        chapter_ids=easy_cids,
+                        agy_batch_call=_agy_qa_batch,
+                        model=esc_model,
+                        tracer=tracer,
+                    )
+                    if bqa_res["status"] in ("paused", "quota_wait_5h"):
+                        return {
+                            "status": bqa_res["status"],
+                            "error_code": bqa_res.get("error_code"),
+                            "error_message": f"Batched bilingual QA paused ({bqa_res.get('error_code')})",
+                        }
+                    if bqa_res["status"] == "ok" and prov_map and cat_for_qa:
+                        by_cid = {c.chapter_id: c for c in cat_for_qa.chapters}
+                        for audited_cid in easy_cids:
+                            ch_ent = by_cid.get(audited_cid)
+                            if ch_ent:
+                                tf_a = paths.translations / ch_ent.translation_filename
+                                if tf_a.is_file() and str(audited_cid) in prov_map:
+                                    prov_map[str(audited_cid)]["qa_audited_sha256"] = (
+                                        sha256_file(tf_a)
+                                    )
+                        atomic_write_text(
+                            prov_path, json.dumps(prov_map, indent=2, sort_keys=True)
+                        )
+
             fqa_res = run_final_qa(
                 workspace_root,
                 {
@@ -2501,7 +2669,7 @@ def build_orchestrator_graph(
                         for f in run_qa_check(r).findings
                     ],
                 },
-                mode=qa_repair_mode or "report",
+                mode=effective_qa_repair or "report",
                 manifest=Path(qa_manifest) if qa_manifest else None,
             )
             if fqa_res["status"] in ("paused", "quota_wait_5h", "blocked"):

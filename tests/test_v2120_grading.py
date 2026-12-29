@@ -66,3 +66,37 @@ def test_brackets_false_same_reviewer_and_note_adjudication():
     assert artifact_key("book", 4, "easy", "D", "h1") != artifact_key(
         "book", 4, "easy", "H", "h2"
     )
+
+
+def test_extract_finding_code_and_needs_judge_compares_codes_not_free_text():
+    from tools.hybrid_benchmark.v2120.grading import extract_finding_code
+
+    assert (
+        extract_finding_code("[major_mistranslation@s5] Sai nghĩa thành ngữ")
+        == "major_mistranslation"
+    )
+    assert extract_finding_code("e1") == "e1"
+
+    r1 = {
+        "reviewer": "rev-1",
+        "values": [8, 8, 8, 8, 8],
+        "errors": 1,
+        "findings": ["[major_mistranslation@s5] Diễn giải khác của reviewer 1"],
+        "brackets_ok": True,
+    }
+    r2 = {
+        "reviewer": "rev-2",
+        "values": [8, 8, 8, 8, 8],
+        "errors": 1,
+        "findings": ["[major_mistranslation@s5] Cách mô tả khác của reviewer 2"],
+        "brackets_ok": True,
+    }
+    # Same error count, same canonical error code, same score -> NO unnecessary judge!
+    assert needs_judge(r1, r2) is False
+
+    # Different canonical error code -> MUST trigger judge!
+    r3 = {
+        **r2,
+        "findings": ["[negation_flip@s5] Đảo phủ định"],
+    }
+    assert needs_judge(r1, r3) is True

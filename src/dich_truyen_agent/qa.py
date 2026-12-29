@@ -32,12 +32,15 @@ logger = logging.getLogger(__name__)
 CJK_REGEX = re.compile(r"[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]")
 
 _MODERN_PRONOUN_MULTI_RE = re.compile(
-    r"(?<!\w)(?:anh ấy|cô ấy|chị ấy|cậu ấy|anh ta|cô ta|cậu ta|chúng tôi|bọn tôi|tụi tôi)(?!\w)",
+    r"(?<!\w)(?:anh ấy|cô ấy|chị ấy|cậu ấy|anh ta|cô ta|cậu ta|ông ấy|bà ấy|ông ta|bà ta|em ấy|chúng tôi|bọn tôi|tụi tôi|chúng mình|tụi mình)(?!\w)",
     re.IGNORECASE,
 )
-_MODERN_PRONOUN_INITIAL_TOI_RE = re.compile(
-    r"(?:^|[“\"‘'(\n—-])\s*(Tôi)\s+(?!(?:luyện|tớ|vôi|thép|đòi)(?!\w))"
+_MODERN_PRONOUN_TOI_RE = re.compile(
+    r"(?<!\w)(tôi)(?!\w)",
+    re.IGNORECASE,
 )
+_TOI_PREV_EXEMPT_RE = re.compile(r"(?:vôi|thép)\s+$", re.IGNORECASE)
+_TOI_NEXT_EXEMPT_RE = re.compile(r"^\s+(?:luyện|tớ|vôi|thép|đòi)(?!\w)", re.IGNORECASE)
 _INTRAWORD_CURLY_APOSTROPHE_RE = re.compile(r"(?<=\w)’(?=\w)")
 _TERMINAL_WRAPPERS = (
     '"',
@@ -72,13 +75,22 @@ def _find_archaic_modern_pronoun_hits(vi_text: str) -> list[tuple[int, str, str]
     """Detect unambiguous modern Vietnamese pronouns inside archaic chapter prose."""
     hits: list[tuple[int, str, str]] = []
     for line_idx, line in enumerate(vi_text.splitlines()[1:], start=2):
+        multi_spans: list[tuple[int, int]] = []
         for match in _MODERN_PRONOUN_MULTI_RE.finditer(line):
+            multi_spans.append((match.start(), match.end()))
             start = max(0, match.start() - 15)
             end = min(len(line), match.end() + 15)
             hits.append((line_idx, match.group(0), f"...{line[start:end]}..."))
-        for match in _MODERN_PRONOUN_INITIAL_TOI_RE.finditer(line):
-            start = max(0, match.start(1) - 15)
-            end = min(len(line), match.end(1) + 15)
+        for match in _MODERN_PRONOUN_TOI_RE.finditer(line):
+            m_start, m_end = match.start(1), match.end(1)
+            if any(ms <= m_start and m_end <= me for ms, me in multi_spans):
+                continue
+            if _TOI_PREV_EXEMPT_RE.search(line[:m_start]):
+                continue
+            if _TOI_NEXT_EXEMPT_RE.match(line[m_end:]):
+                continue
+            start = max(0, m_start - 15)
+            end = min(len(line), m_end + 15)
             hits.append((line_idx, match.group(1), f"...{line[start:end]}..."))
     return hits
 

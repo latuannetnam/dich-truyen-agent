@@ -7,6 +7,8 @@ from hashlib import sha256
 from uuid import uuid4
 
 from dich_truyen_agent.hybrid_warnings import QualityRecord
+from .easy_prompt import EASY_SAMPLING, plan_easy, render_easy_span
+from .easy_terms import sanitize_archaic_pronoun_fields
 from .hybrid_budget import is_cut
 from .hybrid_prompt import accepted_tail, select_glossary, plan_prompt
 from .hybrid_chunks import (
@@ -1136,6 +1138,9 @@ class HybridTranslationPipeline:
     def _maybe_mine_window(
         self, catalog: ChapterCatalog, bstate: BookState, current_cid: int
     ) -> dict[str, Any] | None:
+        if self.easy:
+            self._maybe_mine_local_window(catalog, bstate, current_cid)
+            return None
         if self.config.hybrid_glossary_mode != "agy":
             return None
         if is_chapter_in_mined_window(self.run_dir, current_cid):
@@ -1243,6 +1248,252 @@ class HybridTranslationPipeline:
         for key, value in stats.items():
             gm[key] = gm.get(key, 0) + value
         return None
+
+    def _maybe_mine_local_window(
+        self, catalog: ChapterCatalog, bstate: BookState, current_cid: int
+    ) -> None:
+        """Mine provisional glossary terms locally ONCE per window (0 cloud tokens, preserves KV-cache)."""
+        if is_chapter_in_mined_window(self.run_dir, current_cid):
+            return
+        state_by_id = {c.chapter_id: c for c in bstate.chapters}
+        window_ids: list[int] = []
+        window_texts: list[str] = []
+        for ch in catalog.chapters:
+            if ch.chapter_id < current_cid:
+                continue
+            if (
+                self.config.seed_chapters > 0
+                and ch.chapter_id <= self.config.seed_chapters
+            ):
+                continue
+            st = state_by_id.get(ch.chapter_id)
+            if st and st.translation.status is StageStatus.COMPLETED:
+                continue
+            raw_p = self.paths.raw / ch.raw_filename
+            if not raw_p.is_file():
+                break
+            try:
+                raw_content = raw_p.read_text(encoding="utf-8")
+            except OSError:
+                break
+            window_ids.append(ch.chapter_id)
+            window_texts.append(raw_content)
+            if len(window_ids) >= self.config.hybrid_glossary_window_chapters:
+                break
+        if not window_ids:
+            return
+        try:
+            start_stop = self._ensure_llama_started()
+            if start_stop is not None:
+                return
+            glossary = _load_glossary(self.paths)
+            rejected = load_rejected_candidates(self.workspace_root)
+            cands = extract_window_glossary_candidates(
+                window_texts,
+                existing_terms=set(glossary.terms.keys()),
+                rejected_terms=rejected,
+            )
+            batch = cands[: self.config.hybrid_glossary_batch_candidates]
+            stats = {
+                "candidates_sent": len(batch),
+                "terms_accepted": 0,
+                "candidates_rejected": 0,
+            }
+            if batch:
+                terms, new_rej, res = self.llama_runner.extract_glossary_local(
+                    chapter_id=current_cid,
+                    candidates=[c.to_dict() for c in batch],
+                    existing_glossary_text="",
+                    balanced=True,
+                )
+                self._record_local_invocation(
+                    chapter_id=current_cid, subphase="local_glossary", res=res
+                )
+                style_tone = str(self._load_style_data().get("tone") or "")
+                terms = sanitize_archaic_pronoun_fields(terms, tone=style_tone)
+                new_only = {k: v for k, v in terms.items() if k not in glossary.terms}
+                if new_only:
+                    merged, _ = prepare_glossary_merge(
+                        self.workspace_root, current_cid, new_only
+                    )
+                    atomic_write_yaml(self.paths.glossary, merged)
+                    clear_glossary_caches()
+                if new_rej:
+                    append_rejected_candidates(self.workspace_root, new_rej)
+                stats["terms_accepted"] = len(new_only)
+                stats["candidates_rejected"] = len(new_rej)
+            record_mined_window(self.run_dir, window_ids[0], window_ids[-1], stats)
+            gm = self.hs["glossary_windows_mined"]
+            gm["windows"] += 1
+            for key, value in stats.items():
+                gm[key] = gm.get(key, 0) + value
+        except Exception:
+            self.hs["glossary_windows_mined"]["warnings"] += 1
+
+    def _easy_ranges(
+        self,
+        *,
+        cid: int,
+        raw_text: str,
+        chapter_ctx: GlossaryContext,
+        prev_tail_chapter: str,
+        style_data: dict[str, Any],
+        style_tone: str,
+    ) -> tuple[list[str], int, list[dict[str, str]], bool, dict[str, Any] | None]:
+        """Execute unified easy-v1 local translation + CPU deterministic checks + 1 local JSON repair."""
+        import re as _re
+
+        cont_leak_re = _re.compile(
+            r"^\s*(?:#*\s*)?(?:Chương|Chuong)\s+\d+\s*[—–\-:]?\s*PHẦN TIẾP NỐI[^\n]*\r?\n*",
+            _re.IGNORECASE,
+        )
+        slot = self._slot_context()
+        gloss_dict = {
+            src: entry.model_dump(mode="json")
+            for src, entry in (chapter_ctx.terms or {}).items()
+        }
+        overrides: dict[str, Any] = {
+            "hybrid_max_local_cjk": self.config.hybrid_max_local_cjk,
+            "hybrid_chunk_threshold_explicit": self.config.hybrid_chunk_threshold_explicit,
+            "hybrid_chunk_threshold_cjk": self.config.hybrid_chunk_threshold_cjk,
+            "hybrid_chunk_target_explicit": self.config.hybrid_chunk_target_explicit,
+            "hybrid_chunk_target_cjk": self.config.hybrid_chunk_target_cjk,
+        }
+        prompt_ctx: dict[str, Any] = {
+            "style": style_data,
+            "tail": prev_tail_chapter,
+            "glossary": gloss_dict,
+            "note": False,
+            "observed_slot": slot,
+            "overrides": overrides,
+        }
+        plans = plan_easy(raw_text, cid, prompt_ctx, slot)
+        if any(p["route"] == "agy" for p in plans):
+            return [], 0, [], True, None
+
+        translated_chunks: list[str] = []
+        ch_repaired = 0
+        ch_warnings: list[dict[str, str]] = []
+        is_chunked = len(plans) > 1
+        prev_chunk_vi = ""
+
+        for idx, span_plan in enumerate(plans):
+            self.hs["local_chunks"]["total"] += 1
+            s_start, s_end = span_plan["span"]
+            chunk_raw = raw_text[s_start:s_end]
+            is_cont = idx > 0
+            active_plan = span_plan
+            if is_cont:
+                active_plan = render_easy_span(
+                    raw_span=chunk_raw,
+                    chapter=cid,
+                    context=prompt_ctx,
+                    continuation=True,
+                    continuation_tail=prev_chunk_vi,
+                    slot=slot,
+                )
+                if active_plan["route"] != "local":
+                    return [], ch_repaired, ch_warnings, True, None
+
+            res, stop = self._call_local_with_crash_breaker(
+                lambda msgs=active_plan["messages"], mt=active_plan["max_tokens"]: (
+                    self.llama_runner._chat_complete(  # noqa: SLF001
+                        msgs,
+                        max_tokens=min(12288, max(512, int(mt))),
+                        temperature=EASY_SAMPLING["temperature"],
+                        top_p=EASY_SAMPLING["top_p"],
+                        top_k=EASY_SAMPLING["top_k"],
+                        min_p=EASY_SAMPLING["min_p"],
+                        cache_prompt=True,
+                        logit_bias=self.llama_runner._ensure_cjk_logit_bias(),  # noqa: SLF001
+                    )
+                )
+            )
+            if stop is not None:
+                return [], ch_repaired, ch_warnings, False, stop
+            self._record_local_invocation(
+                chapter_id=cid,
+                subphase="chunk" if is_chunked else "translate",
+                res=res,
+            )
+            raw_piece = (
+                cont_leak_re.sub("", res.content or "") if is_cont else res.content
+            )
+            ctx_chunk = build_chapter_glossary_context(
+                self.workspace_root, cid, chunk_raw
+            )
+            text = self._postprocess_chunk_text(
+                raw_piece,
+                chapter_id=cid,
+                is_continuation=is_cont,
+                ctx=ctx_chunk,
+                raw_text=chunk_raw,
+            )
+            ver = verify_chunk_translation(
+                chunk_raw,
+                text,
+                ctx_chunk,
+                is_continuation=is_cont,
+                style_tone=style_tone,
+                chapter_id=None if is_cont else cid,
+            )
+            has_bad = 0 < len(ver.bad_lines) <= MAX_SURGICAL_BAD_LINES
+            if not ver.ok and ver.length_ratio_ok and has_bad:
+                self.hs["local_surgical_repairs"]["attempted"] += 1
+                rep_out, stop = self._call_local_with_crash_breaker(
+                    lambda bl=ver.bad_lines, cc=_format_local_glossary_compact(ctx_chunk), tl=text.splitlines(), rt=chunk_raw: (
+                        self.llama_runner.repair_lines(
+                            chapter_id=cid,
+                            bad_lines=bl,
+                            glossary_context_text=cc,
+                            style_data=style_data,
+                            translated_lines=tl,
+                            raw_text=rt,
+                            balanced=False,
+                        )
+                    )
+                )
+                if stop is not None:
+                    return [], ch_repaired, ch_warnings, False, stop
+                patches, rep_res = rep_out
+                self._record_local_invocation(
+                    chapter_id=cid, subphase="local_repair", res=rep_res
+                )
+                if patches:
+                    text = _apply_line_patches(text, patches)
+                    text = self._postprocess_chunk_text(
+                        text,
+                        chapter_id=cid,
+                        is_continuation=is_cont,
+                        ctx=ctx_chunk,
+                        raw_text=chunk_raw,
+                    )
+                    ver = verify_chunk_translation(
+                        chunk_raw,
+                        text,
+                        ctx_chunk,
+                        is_continuation=is_cont,
+                        style_tone=style_tone,
+                        chapter_id=None if is_cont else cid,
+                    )
+                    if ver.ok or _is_adherence_acceptable(ver, after_repair=True):
+                        self.hs["local_surgical_repairs"]["succeeded"] += 1
+                        self.hs["local_chunks"]["repaired"] += 1
+                        ch_repaired += 1
+
+            if not ver.length_ratio_ok or ver.cjk_char_count > 0:
+                return [], ch_repaired, ch_warnings, True, None
+            text, replaced = replace_residual_multiword_rejected_aliases(
+                text, ctx_chunk
+            )
+            if replaced > 0:
+                self.hs["residual_alias_replacements"] += replaced
+            if ver.missing_terms:
+                ch_warnings.extend(ver.missing_terms)
+            translated_chunks.append(text.strip())
+            prev_chunk_vi = text
+
+        return translated_chunks, ch_repaired, ch_warnings, False, None
 
     def _tag_invocation(self, inv: dict, res: Any):
         if not self.balanced or not self._state:
@@ -2048,7 +2299,29 @@ class HybridTranslationPipeline:
                     ch_escalated_chunks = self._state.escalated
                     ch_repaired_chunks = self._state.repaired
                     is_chunked = len(translated_chunks) > 1
-                for idx, chunk_raw in enumerate(() if self.balanced else chunks):
+                elif self.easy:
+                    (
+                        translated_chunks,
+                        ch_repaired_chunks,
+                        ch_adherence_warnings,
+                        need_full_agy,
+                        stop,
+                    ) = self._easy_ranges(
+                        cid=cid,
+                        raw_text=raw_text,
+                        chapter_ctx=chapter_ctx,
+                        prev_tail_chapter=prev_tail_chapter,
+                        style_data=style_data,
+                        style_tone=style_tone,
+                    )
+                    if stop is not None:
+                        if _is_pause_stop(stop):
+                            self._release_attempt(cid)
+                        return stop
+                    is_chunked = len(translated_chunks) > 1
+                for idx, chunk_raw in enumerate(
+                    () if (self.balanced or self.easy) else chunks
+                ):
                     self.hs["local_chunks"]["total"] += 1
                     ctx = build_chapter_glossary_context(
                         self.workspace_root, cid, chunk_raw
@@ -2293,7 +2566,88 @@ class HybridTranslationPipeline:
                                     else len(ch_adherence_warnings),
                                 }
                             )
-                            if self.config.hybrid_glossary_mode == "local":
+                            if self.easy:
+                                cur_state = load_yaml_model(self.paths.state, BookState)
+                                if not cur_state.easy_revision_managed:
+                                    cur_state = cur_state.model_copy(
+                                        update={"easy_revision_managed": True}
+                                    )
+                                    atomic_write_yaml(self.paths.state, cur_state)
+                                from dich_truyen_agent.orchestrator.routing_store import (
+                                    RoutingStore,
+                                    make_op_key,
+                                )
+
+                                r_store = RoutingStore(self.run_dir)
+                                sc_dig = (
+                                    sha256(
+                                        self.paths.source_scope.read_bytes()
+                                    ).hexdigest()
+                                    if self.paths.source_scope.is_file()
+                                    else ""
+                                )
+                                prom_hash = sha256(
+                                    canonical_chapter_text(joined, cid).encode("utf-8")
+                                ).hexdigest()
+                                op_k = make_op_key(
+                                    sc_dig,
+                                    0,
+                                    cid,
+                                    "easy_promote",
+                                    1,
+                                    sha256(raw_text.encode("utf-8")).hexdigest(),
+                                )
+                                r_store.reserve(
+                                    op_k,
+                                    {
+                                        "scope_digest": sc_dig,
+                                        "epoch": 0,
+                                        "chapter_id": cid,
+                                        "phase": "easy_promote",
+                                        "attempt": 1,
+                                        "input_hash": sha256(
+                                            raw_text.encode("utf-8")
+                                        ).hexdigest(),
+                                    },
+                                )
+                                r_store.finish(
+                                    op_k,
+                                    {
+                                        "promotion_hash": prom_hash,
+                                        "revision": "easy-v1",
+                                        "next_engine": "hybrid",
+                                    },
+                                )
+                                r_store.commit_chapter(
+                                    op_k,
+                                    {
+                                        "scope_digest": sc_dig,
+                                        "chapter_id": cid,
+                                        "epoch": 0,
+                                        "promotion_hash": prom_hash,
+                                        "effective_engine": "hybrid",
+                                    },
+                                )
+                                prov_path = self.paths.reports / "easy-provenance.json"
+                                prov_data: dict[str, Any] = {}
+                                if prov_path.is_file():
+                                    try:
+                                        loaded_prov = json.loads(
+                                            prov_path.read_text(encoding="utf-8")
+                                        )
+                                        if isinstance(loaded_prov, dict):
+                                            prov_data = loaded_prov
+                                    except Exception:
+                                        prov_data = {}
+                                prov_data[str(cid)] = {
+                                    "revision": "easy-v1",
+                                    "promoted_sha256": prom_hash,
+                                }
+                                atomic_write_text(
+                                    prov_path,
+                                    json.dumps(prov_data, indent=2, sort_keys=True),
+                                )
+                            elif self.config.hybrid_glossary_mode == "local":
                                 self._mine_local_chapter_glossary(cid, raw_text)
                             self.tracer.write_summary()
                             continue

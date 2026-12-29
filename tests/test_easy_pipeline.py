@@ -166,3 +166,208 @@ def test_missing_predecessor_agy_replacement_and_content_free_trace(tmp_path: Pa
     assert "Bản dịch" not in str(events)
     assert "林青" not in str(events)
     assert "promotion_hash" in events[0]
+
+
+def test_easy_pipeline_multi_span_chains_continuation_tail_and_strips_leaked_header(
+    tmp_path: Path,
+):
+    ws = tmp_path / "ws-multi"
+    run_dir = ws / "reports" / "runs" / "run-1"
+    store = RoutingStore(run_dir)
+    raw = (
+        ("林青走进山门，心中微动。\n" * 40)
+        + "————\n"
+        + ("他继续前行，望向远方。\n" * 40)
+    )
+    seen_spans: list[dict] = []
+    promoted_texts: list[str] = []
+
+    def fake_gen(span_plan: dict) -> str:
+        seen_spans.append(span_plan)
+        if len(seen_spans) == 1:
+            return "# Chương 10: Sơn Môn\n\nĐoạn một kết thúc ở ĐUÔI_ĐOẠN_MỘT."
+        return (
+            "Chương 10 — PHẦN TIẾP NỐI\n# Chương 10: Lặp\n\nĐoạn hai tiếp nối mượt mà."
+        )
+
+    res = run_easy_chapter(
+        10,
+        {
+            "workspace": ws,
+            "run_dir": run_dir,
+            "scope_digest": "s" * 64,
+            "epoch": 0,
+            "store": store,
+            "official_count": 0,
+            "streak": 0,
+            "raw": raw,
+            "ahead": [],
+            "locked": {},
+            "style": {"name": "tien_hiep", "tone": "archaic"},
+            "tail": "ĐUÔI_CHƯƠNG_9.",
+            "predecessor_ok": True,
+            "slot": 16384,
+            "qa_mode": "selective",
+            "overrides": {
+                "hybrid_chunk_threshold_explicit": True,
+                "hybrid_chunk_threshold_cjk": 200,
+                "hybrid_chunk_target_explicit": True,
+                "hybrid_chunk_target_cjk": 400,
+            },
+            "local_generate": fake_gen,
+            "audit": lambda _r, _v, _c: {
+                "status": "ok",
+                "findings": [],
+                "coverage": {"complete": True},
+                "public_findings": [],
+                "usage": {},
+            },
+            "promote": lambda _cid, txt, _d, _oh: (
+                promoted_texts.append(txt) or sha256(txt.encode("utf-8")).hexdigest()
+            ),
+        },
+    )
+    assert res["status"] == "ok"
+    assert len(seen_spans) >= 2
+    # Chunk 1 must receive Chunk 0's translated tail, NOT Chapter 9's tail!
+    chunk1_user = seen_spans[1]["messages"][1]["content"]
+    assert "ĐUÔI_ĐOẠN_MỘT." in chunk1_user
+    assert "ĐUÔI_CHƯƠNG_9." not in chunk1_user
+    # Promoted chapter must strip leaked PHẦN TIẾP NỐI / duplicate header!
+    assert promoted_texts
+    assert "PHẦN TIẾP NỐI" not in promoted_texts[0]
+    assert promoted_texts[0].count("# Chương 10") == 1
+
+
+def test_hybrid_translation_pipeline_executes_easy_profile_end_to_end(tmp_path: Path):
+    from types import SimpleNamespace
+    from uuid import uuid4
+
+    from dich_truyen_agent.models import BookState, ChapterCatalog
+    from dich_truyen_agent.orchestrator.attempts import AttemptJournal
+    from dich_truyen_agent.orchestrator.hybrid import HybridTranslationPipeline
+    from dich_truyen_agent.orchestrator.models import OrchestratorConfig, RunSummary
+    from dich_truyen_agent.orchestrator.tracer import ActivityTracer
+    from dich_truyen_agent.checkpoints import approve_full_crawl
+    from dich_truyen_agent.models import CrawlReport
+    from dich_truyen_agent.storage import (
+        atomic_write_yaml,
+        load_yaml_model,
+        sha256_file,
+    )
+    from orchestrator_support import build_crawl_approved_workspace
+
+    wf = build_crawl_approved_workspace(tmp_path / "easy-pipe-book", chapter_count=1)
+    cat = load_yaml_model(wf.catalog, ChapterCatalog)
+    raw_file = wf.root / "raw" / cat.chapters[0].raw_filename
+    raw_file.write_text(
+        "第一章 山门\n第一章 山门\n"
+        + ("林青走进山门，【获得灵石100块】，心中微动。\n" * 6),
+        encoding="utf-8",
+    )
+    st_init = load_yaml_model(wf.state, BookState)
+    st_init.chapters[0].raw.sha256 = sha256_file(raw_file)
+    atomic_write_yaml(wf.state, st_init)
+    approve_full_crawl(wf.root, load_yaml_model(wf.report, CrawlReport))
+    run_id = str(uuid4())
+    run_dir = wf.root / "reports" / "runs" / run_id
+    run_dir.mkdir(parents=True, exist_ok=True)
+    cfg = OrchestratorConfig(
+        workspace_root=wf.root,
+        engine="hybrid",
+        requested_engine="hybrid",
+        effective_engine="hybrid",
+        hybrid_quality_profile="easy",
+        hybrid_quality_revision="easy-v1",
+        hybrid_glossary_mode="local",
+        seed_chapters=0,
+        start_at="translate",
+        stop_after="translate",
+        run_id=run_id,
+    )
+    chat_calls: list[list[dict]] = []
+
+    class FakeMgr:
+        owned_process = False
+
+        def is_healthy(self):
+            return True
+
+        def start(self):
+            pass
+
+        def stop(self):
+            pass
+
+    class FakeRunner:
+        ctx_size = 16384
+
+        def observed_slot_context(self):
+            return 16384
+
+        def _ensure_cjk_logit_bias(self):
+            return None
+
+        def _chat_complete(self, messages, **_kwargs):
+            chat_calls.append(messages)
+            body = "\n".join(
+                "Lâm Thanh bước vào sơn môn, 【Nhận được linh thạch 100】, trong lòng khẽ động."
+                for _ in range(6)
+            )
+            return SimpleNamespace(
+                content=f"# Chương 1: Sơn Môn\n\n{body}",
+                wall_seconds=0.2,
+                prompt_tokens=100,
+                completion_tokens=40,
+                decode_tok_per_s=95.0,
+                cached_tokens=0,
+                finish_reason="stop",
+                truncated=False,
+                requested_max_tokens=1024,
+            )
+
+        def extract_glossary_local(self, **_kwargs):
+            return {}, [], SimpleNamespace(content="{}", wall_seconds=0.05)
+
+        def repair_lines(self, **_kwargs):
+            return [], SimpleNamespace(content="{}", wall_seconds=0.05)
+
+    summary = RunSummary(
+        run_id=run_id,
+        start_at="translate",
+        stop_after="translate",
+        selected_span=("translate", "translate"),
+        current_phase="translate",
+        requested_formats=["epub"],
+    )
+    pipe = HybridTranslationPipeline(
+        config=cfg,
+        workspace_root=wf.root,
+        run_dir=run_dir,
+        tracer=ActivityTracer(run_dir, summary),
+        journal=AttemptJournal(run_dir / "attempts.json"),
+        llama_manager=FakeMgr(),
+        llama_runner=FakeRunner(),
+    )
+    out = pipe.run_translation_loop()
+    assert out["status"] == "completed"
+    # Executed easy_prompt via _chat_complete (NOT legacy translate_text!)
+    assert len(chat_calls) == 1
+    assert (
+        "### Glossary Context" in chat_calls[0][0]["content"]
+        or "【…】" in chat_calls[0][0]["content"]
+    )
+    # Duplicate raw header collapsed in prompt
+    assert chat_calls[0][1]["content"].count("第一章 山门") == 1
+    # Promoted translation normalized 【…】 -> […] and marked easy_revision_managed
+    tr_file = wf.root / "translations" / cat.chapters[0].translation_filename
+    txt = tr_file.read_text(encoding="utf-8")
+    assert "[Nhận được linh thạch 100]" in txt and "【" not in txt
+    bstate = load_yaml_model(wf.state, BookState)
+    assert bstate.easy_revision_managed is True
+    import json as _json
+
+    prov = _json.loads(
+        (wf.root / "reports" / "easy-provenance.json").read_text(encoding="utf-8")
+    )
+    assert "1" in prov and prov["1"]["revision"] == "easy-v1"

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from hashlib import sha256
 import inspect
+import re
 from typing import Any
 
 from dich_truyen_agent.orchestrator.hybrid_glossary import (
@@ -12,6 +13,41 @@ from dich_truyen_agent.orchestrator.hybrid_glossary import (
 
 MAX_LOOKAHEAD_CHAPTERS = 10
 MAX_BATCH_CANDIDATES = 150
+_ARCHAIC_FORBIDDEN_PRONOUN_RE = re.compile(
+    r"(?<!\w)(?:tôi|chúng tôi|bọn tôi|tụi tôi|chúng mình|tụi mình|anh ấy|cô ấy|chị ấy|cậu ấy|anh ta|cô ta|cậu ta|ông ấy|bà ấy|ông ta|bà ta|em ấy|cậu)(?!\w)",
+    re.IGNORECASE,
+)
+
+
+def _has_modern_pronoun(value: str | None) -> bool:
+    return bool(value and _ARCHAIC_FORBIDDEN_PRONOUN_RE.search(str(value)))
+
+
+def sanitize_archaic_pronoun_fields(
+    terms: dict[str, Any], *, tone: str | None = None
+) -> dict[str, Any]:
+    """Strip modern Vietnamese pronouns from mined narrator/dialogue fields when tone is archaic."""
+    if str(tone or "").strip().lower() != "archaic":
+        return dict(terms or {})
+    cleaned: dict[str, Any] = {}
+    for src, entry in (terms or {}).items():
+        if isinstance(entry, dict):
+            updated = dict(entry)
+            if _has_modern_pronoun(updated.get("narrator_pronoun")):
+                updated["narrator_pronoun"] = None
+            if _has_modern_pronoun(updated.get("dialogue_pronouns")):
+                updated["dialogue_pronouns"] = None
+            cleaned[src] = updated
+        elif hasattr(entry, "model_copy"):
+            upd: dict[str, Any] = {}
+            if _has_modern_pronoun(getattr(entry, "narrator_pronoun", None)):
+                upd["narrator_pronoun"] = None
+            if _has_modern_pronoun(getattr(entry, "dialogue_pronouns", None)):
+                upd["dialogue_pronouns"] = None
+            cleaned[src] = entry.model_copy(update=upd) if upd else entry
+        else:
+            cleaned[src] = entry
+    return cleaned
 
 
 def _canonical_terms(locked: dict[str, Any]) -> tuple[set[str], set[str]]:

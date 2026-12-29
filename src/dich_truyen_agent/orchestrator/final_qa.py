@@ -2,14 +2,20 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from hashlib import sha256
 import json
 from pathlib import Path
+import re
 from typing import Any
 
 import yaml
 
 from dich_truyen_agent.models import QAFinding, QAFindingType, QAReport
+from dich_truyen_agent.orchestrator.easy_repair import _apply_line_patch
+from dich_truyen_agent.orchestrator.qa_alignment import dedup_leading_chapter_headers
+from dich_truyen_agent.orchestrator.session_budget import count_cjk_chars
+from dich_truyen_agent.qa import _find_archaic_modern_pronoun_hits
 from dich_truyen_agent.qa_queue import build_queue
 from dich_truyen_agent.qa_transaction import (
     begin_revision,
@@ -18,8 +24,24 @@ from dich_truyen_agent.qa_transaction import (
     repair_pending,
 )
 from dich_truyen_agent.storage import atomic_write_text, atomic_write_yaml, sha256_file
+from dich_truyen_agent.text_norm import (
+    EAST_ASIAN_SCRIPT_RE,
+    normalize_cjk_punctuation,
+)
 
 MAX_FINAL_QA_ROUNDS = 2
+SEVERE_DEFECT_CODES: tuple[str, ...] = (
+    "major_mistranslation",
+    "negation_flip",
+    "role_reversal",
+    "wrong_canonical_name",
+    "number_unit_error",
+    "bracket_payload_error",
+    "major_omission_or_hallucination",
+)
+_SRC_BK_RE = re.compile(r"【([^】]*)】")
+_TGT_BK_RE = re.compile(r"\[([^\]]*)\]")
+_NUM_RE = re.compile(r"\d+(?:[.,]\d+)?")
 
 
 def _repair_digest(payload: dict[str, Any]) -> str:
@@ -535,4 +557,350 @@ def run_final_qa(
         "error_code": err_code,
         "repair_digest": digest,
         "blocked_groups": blocked_groups,
+    }
+
+
+def batch_easy_chapters_for_qa(
+    chapters: list[dict[str, Any]],
+    *,
+    max_chapters: int = 5,
+    max_cjk: int = 10_000,
+) -> list[list[dict[str, Any]]]:
+    """Group prose easy-v1 chapters in ascending order respecting dual chapter & CJK caps."""
+    ordered = sorted(
+        (c for c in chapters if not c.get("is_note")),
+        key=lambda item: int(item["chapter_id"]),
+    )
+    batches: list[list[dict[str, Any]]] = []
+    cur: list[dict[str, Any]] = []
+    cur_cjk = 0
+    for ch in ordered:
+        ch_cjk = max(0, int(ch.get("cjk", 0)))
+        if cur and (len(cur) >= max_chapters or cur_cjk + ch_cjk > max_cjk):
+            batches.append(cur)
+            cur = [ch]
+            cur_cjk = ch_cjk
+        else:
+            cur.append(ch)
+            cur_cjk += ch_cjk
+    if cur:
+        batches.append(cur)
+    return batches
+
+
+def validate_bilingual_patch(
+    raw: str,
+    base_vi: str,
+    patches: list[dict[str, Any]],
+    *,
+    tone: str = "",
+    rejected_aliases: set[str] | None = None,
+) -> str | None:
+    """Validate and apply surgical 1-indexed line patches deterministically on CPU."""
+    if not patches:
+        return None
+    base_lines = base_vi.splitlines()
+    patch_map: dict[int, str] = {}
+    for item in patches:
+        if not isinstance(item, dict):
+            return None
+        ln = item.get("line")
+        txt = item.get("text")
+        if (
+            not isinstance(ln, int)
+            or isinstance(ln, bool)
+            or not (1 <= ln <= len(base_lines))
+            or not isinstance(txt, str)
+            or not txt.strip()
+            or "\n" in txt
+            or "\r" in txt
+        ):
+            return None
+        patch_map[ln] = normalize_cjk_punctuation(txt.strip())
+
+    allowed = set(patch_map)
+    patched_lines, intact = _apply_line_patch(base_lines, patch_map, allowed)
+    if not intact:
+        return None
+
+    # Validate each patched line deterministically
+    for ln in sorted(allowed):
+        new_ln = patched_lines[ln - 1]
+        if EAST_ASIAN_SCRIPT_RE.search(new_ln):
+            return None
+        if rejected_aliases:
+            for alias in rejected_aliases:
+                if alias and alias in new_ln:
+                    return None
+
+    trailing_nl = "\n" if base_vi.endswith("\n") else ""
+    candidate = "\n".join(patched_lines) + trailing_nl
+
+    if str(tone or "").strip().lower() == "archaic":
+        hits = _find_archaic_modern_pronoun_hits(candidate)
+        if any(hit_ln in allowed for hit_ln, _word, _ctx in hits):
+            return None
+
+    # Verify chapter-level bracket counts & internal numbers do not regress
+    src_bks = _SRC_BK_RE.findall(raw or "")
+    if src_bks:
+        tgt_bks = _TGT_BK_RE.findall(candidate)
+        if len(tgt_bks) < len(src_bks):
+            return None
+        if any(not b.strip() for b in tgt_bks):
+            return None
+        src_bk_nums = sorted(n for b in src_bks for n in _NUM_RE.findall(b))
+        tgt_bk_nums = sorted(n for b in tgt_bks for n in _NUM_RE.findall(b))
+        if src_bk_nums and src_bk_nums != tgt_bk_nums:
+            return None
+
+    return candidate if candidate != base_vi else None
+
+
+def _raw_path(root: Path, chapter_id: int) -> Path:
+    cat_path = Path(root) / "chapters.yaml"
+    if cat_path.is_file():
+        loaded = yaml.safe_load(cat_path.read_text(encoding="utf-8"))
+        if isinstance(loaded, dict) and isinstance(loaded.get("chapters"), list):
+            for entry in loaded["chapters"]:
+                if isinstance(entry, dict) and int(entry.get("chapter_id", -1)) == int(
+                    chapter_id
+                ):
+                    fname = str(entry.get("raw_filename") or "").strip()
+                    if fname:
+                        return Path(root) / "raw" / fname
+    for cand in (
+        f"raw/chuong-{int(chapter_id):04d}.txt",
+        f"raw/chapter-{int(chapter_id):04d}.txt",
+    ):
+        p = Path(root) / cand
+        if p.is_file():
+            return p
+    return Path(root) / f"raw/chapter-{int(chapter_id):04d}.txt"
+
+
+def _load_glossary_summary(root: Path, combined_raw: str) -> tuple[str, set[str]]:
+    g_path = Path(root) / "glossary.yaml"
+    if not g_path.is_file():
+        return "", set()
+    loaded = yaml.safe_load(g_path.read_text(encoding="utf-8")) or {}
+    terms = loaded.get("terms") if isinstance(loaded, dict) else None
+    if not isinstance(terms, dict):
+        return "", set()
+    lines: list[str] = []
+    rejected: set[str] = set()
+    for src, entry in terms.items():
+        if src not in combined_raw:
+            continue
+        if isinstance(entry, dict):
+            trans = str(entry.get("translation") or "").strip()
+            cat = str(entry.get("category") or "term").strip()
+            if trans:
+                lines.append(f"- {src} => {trans} ({cat})")
+            for a in entry.get("rejected_aliases") or []:
+                if str(a).strip():
+                    rejected.add(str(a).strip())
+        elif isinstance(entry, str) and entry.strip():
+            lines.append(f"- {src} => {entry.strip()}")
+    return "\n".join(lines[:200]), rejected
+
+
+def run_batched_bilingual_qa(
+    root: Path,
+    *,
+    store: Any,
+    scope_digest: str,
+    epoch: int,
+    chapter_ids: list[int],
+    agy_batch_call: Callable[..., dict[str, Any]],
+    model: str,
+    max_chapters: int = 5,
+    max_cjk: int = 10_000,
+    note_chapter_ids: set[int] | None = None,
+    tracer: Any = None,
+) -> dict[str, Any]:
+    """Run batched agy bilingual severe-error scan + deterministic surgical line-patch in final QA."""
+    root = Path(root)
+    style_path = root / "style.yaml"
+    tone = ""
+    if style_path.is_file():
+        st_data = yaml.safe_load(style_path.read_text(encoding="utf-8")) or {}
+        if isinstance(st_data, dict):
+            tone = str(st_data.get("tone") or "")
+
+    notes = set(note_chapter_ids or ())
+    items: list[dict[str, Any]] = []
+    for cid in sorted({int(c) for c in chapter_ids}):
+        rf = _raw_path(root, cid)
+        tf = _translation_path(root, cid)
+        if not rf.is_file() or not tf.is_file():
+            continue
+        raw_clean = dedup_leading_chapter_headers(rf.read_text(encoding="utf-8"))
+        vi_txt = tf.read_text(encoding="utf-8")
+        items.append(
+            {
+                "chapter_id": cid,
+                "raw": raw_clean,
+                "vi": vi_txt,
+                "cjk": count_cjk_chars(raw_clean),
+                "is_note": cid in notes,
+            }
+        )
+
+    batches = batch_easy_chapters_for_qa(
+        items, max_chapters=max_chapters, max_cjk=max_cjk
+    )
+    revisions: list[str] = []
+    patched_chapters: list[int] = []
+    rejected_patch_chapters: list[int] = []
+    total_usage: dict[str, int] = {
+        "input_tokens": 0,
+        "cache_read_tokens": 0,
+        "output_tokens": 0,
+    }
+    total_seconds = 0.0
+
+    codes_str = ", ".join(SEVERE_DEFECT_CODES)
+    for b_idx, batch in enumerate(batches, start=1):
+        combined_raw = "\n".join(ch["raw"] for ch in batch)
+        gloss_excerpt, rejected_aliases = _load_glossary_summary(root, combined_raw)
+        ch_blocks: list[str] = []
+        for ch in batch:
+            numbered_vi = "\n".join(
+                f"{i + 1}: {ln}" for i, ln in enumerate(ch["vi"].splitlines())
+            )
+            ch_blocks.append(
+                f"=== CHAPTER {ch['chapter_id']} ===\n"
+                f"<source>\n{ch['raw']}\n</source>\n"
+                f"<translation_lines>\n{numbered_vi}\n</translation_lines>"
+            )
+        prompt = (
+            "Bạn là biên tập viên song ngữ Trung–Việt ĐỘC LẬP cho tiểu thuyết tiên hiệp. "
+            "Quét từng chương trong lô sau và CHỈ báo các lỗi NGHIÊM TRỌNG thuộc đúng 7 mã sau: "
+            f"[{codes_str}]. "
+            "TUYỆT ĐỐI KHÔNG sửa lỗi chọn từ phong cách nhỏ. "
+            "Với mỗi chương có lỗi nghiêm trọng, trả về `patches` đúng số dòng 1-indexed cần sửa "
+            "(giữ nguyên định dạng, bảo toàn `[…]` và số liệu, không để sót chữ Hán, "
+            "không dùng đại từ hiện đại nếu tone cổ trang). Chương sạch trả `defects: [], patches: []`. "
+            'Chỉ trả JSON nghiêm ngặt: {"chapters": {"<chapter_id>": '
+            '{"defects": [{"code": "<1 trong 7 mã>", "line": <int>, "source_ids": ["s1"]}], '
+            '"patches": [{"line": <int>, "text": "<dòng đã sửa, 1 dòng duy nhất>"}]}}}.\n\n'
+            + (f"<glossary>\n{gloss_excerpt}\n</glossary>\n\n" if gloss_excerpt else "")
+            + "\n\n".join(ch_blocks)
+        )
+        resp = agy_batch_call(prompt, model=model, phase=f"final_qa_batch_{b_idx}")
+        if isinstance(resp, dict) and resp.get("status") in (
+            "paused",
+            "quota_wait_5h",
+        ):
+            rep_path, digest = _write_repair_report(
+                root,
+                status=resp["status"],
+                rounds=0,
+                revisions=revisions,
+                blocked_groups=[],
+                error_code=resp.get("error_code"),
+            )
+            return {
+                "status": resp["status"],
+                "error_code": resp.get("error_code"),
+                "revisions": revisions,
+                "patched_chapters": patched_chapters,
+                "usage": total_usage,
+                "duration_seconds": total_seconds,
+                "report_path": str(rep_path),
+                "repair_digest": digest,
+            }
+        if not isinstance(resp, dict) or resp.get("status") != "ok":
+            continue
+        usage = resp.get("usage")
+        if isinstance(usage, dict):
+            for k in ("input_tokens", "cache_read_tokens", "output_tokens"):
+                v = usage.get(k)
+                if isinstance(v, int) and not isinstance(v, bool) and v >= 0:
+                    total_usage[k] += v
+        dur = resp.get("duration_seconds")
+        if isinstance(dur, (int, float)) and dur >= 0:
+            total_seconds += float(dur)
+        if tracer is not None and hasattr(tracer, "record_invocation"):
+            try:
+                tracer.record_invocation(
+                    {
+                        "phase": "qa",
+                        "subphase": "final_qa_batched_bilingual",
+                        "backend": "agy",
+                        "model": model,
+                        "status": "ok",
+                        "duration_seconds": float(dur or 0.0),
+                        "usage": dict(usage) if isinstance(usage, dict) else {},
+                        "chapter_ids": [ch["chapter_id"] for ch in batch],
+                    }
+                )
+            except Exception:
+                pass
+
+        res_body = resp.get("result") or {}
+        ch_results = (
+            res_body.get("chapters")
+            if isinstance(res_body.get("chapters"), dict)
+            else {}
+        )
+        replacements: dict[int, str] = {}
+        for ch in batch:
+            cid = int(ch["chapter_id"])
+            ch_out = ch_results.get(str(cid)) or ch_results.get(cid)
+            if not isinstance(ch_out, dict):
+                continue
+            raw_patches = ch_out.get("patches")
+            if not isinstance(raw_patches, list) or not raw_patches:
+                continue
+            validated = validate_bilingual_patch(
+                ch["raw"],
+                ch["vi"],
+                raw_patches,
+                tone=tone,
+                rejected_aliases=rejected_aliases,
+            )
+            if validated is not None:
+                replacements[cid] = validated
+            else:
+                rejected_patch_chapters.append(cid)
+
+        if replacements:
+            rev = begin_revision(
+                root,
+                {
+                    "group_id": f"batched-qa-{b_idx}",
+                    "scope_digest": scope_digest,
+                    "epoch": epoch,
+                },
+                replacements,
+            )
+            commit_revision(root, rev)
+            revisions.append(rev)
+            patched_chapters.extend(sorted(replacements))
+
+    rep_path, digest = _write_repair_report(
+        root,
+        status="ok",
+        rounds=1 if revisions else 0,
+        revisions=revisions,
+        blocked_groups=[],
+        error_code=None,
+    )
+    if store is not None and scope_digest and revisions:
+        store.update_scope_state(
+            scope_digest,
+            {"final_qa_revisions": list(revisions)},
+        )
+    return {
+        "status": "ok",
+        "revisions": revisions,
+        "patched_chapters": sorted(patched_chapters),
+        "rejected_patch_chapters": sorted(rejected_patch_chapters),
+        "batches": len(batches),
+        "usage": total_usage,
+        "duration_seconds": total_seconds,
+        "report_path": str(rep_path),
+        "repair_digest": digest,
     }

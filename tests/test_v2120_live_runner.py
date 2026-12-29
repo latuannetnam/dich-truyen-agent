@@ -214,7 +214,7 @@ def test_run_dev_15_mocked_and_stops_owned_server(tmp_path: Path):
         assert res["selective"]["complete"] is True
         assert res["full"]["complete"] is True
         assert res["selective"]["hybrid"] == 8.5
-        assert res["selective"]["cost_ratio"] == 0.0
+        assert res["selective"]["cost_ratio"] == 0.2
         assert res["winning_mode"] in ("selective", "none")
         assert (bench_root / "dev_metrics.json").is_file()
         saved = json.loads(
@@ -385,6 +385,7 @@ def test_default_agy_call_timeout_and_retry():
 
 
 def test_verify_patches_avoid_second_cloud_repair_call(tmp_path: Path):
+    """Unified easy-v1 applies batched final_qa patches without per-chapter verify/repair calls."""
     books = _make_dev_books(tmp_path / "books")
     bench_root = (
         PROJECT_ROOT / ".tmp-bench" / "v2120" / f"_pytest-vpatch-{tmp_path.name}"
@@ -406,56 +407,27 @@ def test_verify_patches_avoid_second_cloud_repair_call(tmp_path: Path):
         def _chat_complete(self, _messages, **_kwargs):
             return SimpleNamespace(content="# Chương 4: T\n\nHắn đã đồng ý.")
 
-        def audit_bilingual(self, payload: dict, *, max_tokens: int):
-            regs = payload.get("regions") or []
-            bad = any("đã đồng ý" in (r.get("target_text") or "") for r in regs)
-            findings = []
-            if bad:
-                r_bad = next(
-                    r for r in regs if "đã đồng ý" in (r.get("target_text") or "")
-                )
-                findings.append(
-                    {
-                        "code": "negation_flip",
-                        "severity": "error",
-                        "source_ids": r_bad["source_ids"],
-                        "target_ids": r_bad["target_ids"],
-                        "reason_code": "negation_flip",
-                    }
-                )
-            return SimpleNamespace(
-                content=json.dumps(
-                    {
-                        "chapter_id": payload["chapter_id"],
-                        "candidate_hash": payload["candidate_hash"],
-                        "checked_ids": payload["checked_ids"],
-                        "findings": findings,
-                    }
-                ),
-                finish_reason="stop",
-                usage={"input_tokens": 20, "output_tokens": 10},
-            )
-
     def fake_agy(prompt: str, *, model: str, phase: str):
         usage = {"input_tokens": 100, "cache_read_tokens": 0, "output_tokens": 50}
-        if phase.startswith("repair_"):
+        if phase.startswith("repair_") or phase.startswith("verify_"):
             repair_calls.append(phase)
             return json.dumps({"text": ""}), usage, 0.1
-        if phase.startswith("verify_"):
-            # Extract suspicion from prompt JSON
+        if phase.startswith("final_qa_batch_"):
             return (
                 json.dumps(
                     {
-                        "confirmed": [
-                            {
-                                "code": "negation_flip",
-                                "reason_code": "negation_flip",
-                                "source_ids": ["s2"],
-                                "target_ids": ["t2"],
+                        "chapters": {
+                            "4": {
+                                "defects": [
+                                    {
+                                        "code": "negation_flip",
+                                        "line": 3,
+                                        "source_ids": ["s2"],
+                                    }
+                                ],
+                                "patches": [{"line": 3, "text": "Hắn không đồng ý."}],
                             }
-                        ],
-                        "rejected": [],
-                        "patches": [{"line": 3, "text": "Hắn không đồng ý."}],
+                        }
                     }
                 ),
                 usage,
@@ -473,8 +445,6 @@ def test_verify_patches_avoid_second_cloud_repair_call(tmp_path: Path):
                 usage,
                 0.05,
             )
-        if phase.startswith("gold_d_ch"):
-            return json.dumps({"defects": []}), usage, 0.05
         if phase.startswith("blind_"):
             if "thông báo/lời tác giả" in prompt:
                 note_ok = {k: True for k in NOTE_CHECKS}
@@ -508,16 +478,10 @@ def test_verify_patches_avoid_second_cloud_repair_call(tmp_path: Path):
             ),
         )
         assert repair_calls == []
-        # Full mode invokes audit_bilingual -> verify returns confirmed + patch -> patched in place
-        h4_full = (bench_root / "dev" / "private" / "full" / "ch-0004-H.txt").read_text(
+        h4 = (bench_root / "dev" / "private" / "selective" / "ch-0004-H.txt").read_text(
             encoding="utf-8"
         )
-        assert "Hắn không đồng ý." in h4_full
-        # Selective mode skips clean risk-free header/body regions (0 unnecessary audit calls)
-        h4_sel = (
-            bench_root / "dev" / "private" / "selective" / "ch-0004-H.txt"
-        ).read_text(encoding="utf-8")
-        assert h4_sel == "# Chương 4: T\n\nHắn đã đồng ý."
+        assert "Hắn không đồng ý." in h4
     finally:
         if bench_root.exists():
             shutil.rmtree(bench_root, ignore_errors=True)
@@ -625,6 +589,125 @@ def test_per_chapter_checkpoint_resumes_mid_slice(tmp_path: Path):
         assert "A_ch4" not in a_calls_run2
         assert "A_ch5" not in a_calls_run2
         assert "A_ch6" in a_calls_run2
+    finally:
+        if bench_root.exists():
+            shutil.rmtree(bench_root, ignore_errors=True)
+
+
+def test_unified_dev_15_runs_batched_final_qa_without_gemma_self_audit(tmp_path: Path):
+    books = _make_dev_books(tmp_path / "books")
+    bench_root = (
+        PROJECT_ROOT / ".tmp-bench" / "v2120" / f"_pytest-unified-{tmp_path.name}"
+    )
+    bench_root.mkdir(parents=True, exist_ok=True)
+    (bench_root / "calibration.json").write_text(
+        json.dumps(
+            {
+                "separates_anchors": True,
+                "digest": "cal-d",
+                "model_fingerprint": {"model": "mock"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    gemma_audit_calls = 0
+    batch_qa_phases: list[str] = []
+
+    class NoAuditLocal(FakeLocalRunner):
+        def _chat_complete(self, _messages, **_kwargs):
+            return SimpleNamespace(content="# Chương 4: T\n\nHắn đã đồng ý.")
+
+        def audit_bilingual(self, payload: dict, *, max_tokens: int):
+            nonlocal gemma_audit_calls
+            gemma_audit_calls += 1
+            return super().audit_bilingual(payload, max_tokens=max_tokens)
+
+    def fake_agy(prompt: str, *, model: str, phase: str):
+        if phase.startswith("A_ch"):
+            return (
+                "# Chương 1: T\n\nLâm Thanh bước vào.",
+                {"input_tokens": 8000, "cache_read_tokens": 0, "output_tokens": 2000},
+                0.1,
+            )
+        usage = {"input_tokens": 3000, "cache_read_tokens": 0, "output_tokens": 1000}
+        if phase.startswith("final_qa_batch_"):
+            batch_qa_phases.append(phase)
+            return (
+                json.dumps(
+                    {
+                        "chapters": {
+                            "4": {
+                                "defects": [
+                                    {
+                                        "code": "negation_flip",
+                                        "line": 3,
+                                        "source_ids": ["s2"],
+                                    }
+                                ],
+                                "patches": [{"line": 3, "text": "Hắn không đồng ý."}],
+                            }
+                        }
+                    }
+                ),
+                usage,
+                0.0,
+            )
+        if phase.startswith("label_ch"):
+            cid = int(phase.split("ch")[1])
+            return (
+                json.dumps(
+                    {
+                        "chapter_id": cid,
+                        "label": "author_note" if cid == 1453 else "prose",
+                    }
+                ),
+                usage,
+                0.05,
+            )
+        if phase.startswith("blind_"):
+            if "thông báo/lời tác giả" in prompt:
+                note_ok = {k: True for k in NOTE_CHECKS}
+                return (
+                    json.dumps({"ratings": {f"text-{i}": note_ok for i in range(6)}}),
+                    usage,
+                    0.05,
+                )
+            rating = {
+                "values": [8.5, 8.5, 8.5, 8.5, 8.5],
+                "errors": 0,
+                "findings": [],
+                "brackets_ok": True,
+            }
+            return (
+                json.dumps({"ratings": {f"text-{i}": rating for i in range(6)}}),
+                usage,
+                0.05,
+            )
+        return "# Chương 1: T\n\nLâm Thanh bước vào.", usage, 0.1
+
+    try:
+        res = run_dev_15(
+            bench_root,
+            books,
+            llama_manager=FakeLlamaManager(),
+            llama_runner=NoAuditLocal(),
+            agy_call_override=fake_agy,
+            quota_guard=SimpleNamespace(
+                check=lambda _m: SimpleNamespace(action="proceed", reason="ok")
+            ),
+        )
+        # Gemma self-audit retired (0 calls!)
+        assert gemma_audit_calls == 0
+        # Batched agy final QA ran once per slice (3 slices -> 3 batch calls, not 15 per-chapter!)
+        assert len(batch_qa_phases) == 3
+        h4 = (bench_root / "dev" / "private" / "selective" / "ch-0004-H.txt").read_text(
+            encoding="utf-8"
+        )
+        assert "Hắn không đồng ý." in h4
+        assert res["selective"]["complete"] is True
+        assert res["selective"]["cost_ratio"] == 0.08
+        assert res["selective"]["hybrid"] == 8.5
+        assert res["selective"]["errors"] == 0
     finally:
         if bench_root.exists():
             shutil.rmtree(bench_root, ignore_errors=True)

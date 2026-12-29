@@ -94,6 +94,36 @@ def _input_hash(
     ).hexdigest()
 
 
+def dedup_leading_chapter_headers(raw: str) -> str:
+    """Collapse consecutive duplicate Chinese chapter header lines at the top of raw text."""
+    if not raw:
+        return raw
+    lines = raw.splitlines(keepends=True)
+    first_idx: int | None = None
+    first_stripped = ""
+    for i, ln in enumerate(lines):
+        s = ln.strip()
+        if s:
+            first_idx = i
+            first_stripped = s
+            break
+    if first_idx is None or not _ZH_HEADER_RE.match(first_stripped):
+        return raw
+
+    drop_indices: set[int] = set()
+    for j in range(first_idx + 1, len(lines)):
+        s = lines[j].strip()
+        if not s:
+            continue
+        if s == first_stripped or _ZH_HEADER_RE.match(s):
+            drop_indices.add(j)
+            continue
+        break
+    if not drop_indices:
+        return raw
+    return "".join(ln for i, ln in enumerate(lines) if i not in drop_indices)
+
+
 def _parse_paragraphs(text: str, prefix: str) -> list[dict[str, Any]]:
     items: list[dict[str, Any]] = []
     offset = 0
@@ -418,25 +448,32 @@ def align(raw: str, vi: str) -> list[dict[str, Any]]:
 
     raw_groups: list[tuple[str, list[dict[str, Any]], list[dict[str, Any]]]] = []
 
-    # Separate headers first
+    # Separate headers first (grouping consecutive duplicate leading Chinese headers together)
     s_idx = 0
     t_idx = 0
-    src_header = (
-        src_items[0] if src_items and src_items[0]["kind"] == "header" else None
-    )
+    src_headers: list[dict[str, Any]] = []
+    if src_items and src_items[0]["kind"] == "header":
+        src_headers.append(src_items[0])
+        s_idx = 1
+        first_txt = src_items[0]["text"]
+        while s_idx < len(src_items) and (
+            src_items[s_idx]["text"] == first_txt
+            or _ZH_HEADER_RE.match(src_items[s_idx]["text"])
+        ):
+            src_items[s_idx]["kind"] = "header"
+            src_headers.append(src_items[s_idx])
+            s_idx += 1
     tgt_header = (
         tgt_items[0] if tgt_items and tgt_items[0]["kind"] == "header" else None
     )
-    if src_header or tgt_header:
+    if src_headers or tgt_header:
         raw_groups.append(
             (
                 "header",
-                [src_header] if src_header else [],
+                src_headers,
                 [tgt_header] if tgt_header else [],
             )
         )
-        if src_header:
-            s_idx = 1
         if tgt_header:
             t_idx = 1
 

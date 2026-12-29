@@ -4,19 +4,34 @@ from __future__ import annotations
 
 from hashlib import sha256
 from pathlib import Path
+import re
 from typing import Any
 
 import yaml
 
 from dich_truyen_agent.orchestrator.easy_monitor import monitor
-from dich_truyen_agent.orchestrator.easy_prompt import plan_easy
+from dich_truyen_agent.orchestrator.easy_prompt import plan_easy, render_easy_span
 from dich_truyen_agent.orchestrator.easy_repair import repair_candidate
 from dich_truyen_agent.orchestrator.easy_terms import prepare_terms, verified_delta
+from dich_truyen_agent.orchestrator.hybrid_quality import (
+    strip_duplicate_continuation_header,
+)
 from dich_truyen_agent.orchestrator.routing_store import RoutingStore, make_op_key
 from dich_truyen_agent.orchestrator.semantic_qa import audit_candidate
 from dich_truyen_agent.paths import workspace_paths
 from dich_truyen_agent.storage import sha256_file
 from dich_truyen_agent.text_norm import normalize_cjk_punctuation
+
+_CONT_LEAK_RE = re.compile(
+    r"^\s*(?:#*\s*)?(?:Chương|Chuong)\s+\d+\s*[—–\-:]?\s*PHẦN TIẾP NỐI[^\n]*\r?\n*",
+    re.IGNORECASE,
+)
+
+
+def _clean_continuation_piece(text: str) -> str:
+    cleaned = _CONT_LEAK_RE.sub("", text or "")
+    cleaned = strip_duplicate_continuation_header(cleaned)
+    return cleaned.strip()
 
 
 def _sha256(text: str) -> str:
@@ -260,8 +275,23 @@ def run_easy_chapter(chapter: int, ctx: dict[str, Any]) -> dict[str, Any]:
                 "artifacts": artifacts,
             }
         pieces: list[str] = []
-        for span_plan in plan:
-            pieces.append(str(gen_fn(span_plan)))
+        eff_slot = int(ctx.get("slot") or 16384)
+        for idx, span_plan in enumerate(plan):
+            active_plan = span_plan
+            if idx > 0 and pieces:
+                s_start, s_end = span_plan["span"]
+                active_plan = render_easy_span(
+                    raw_span=raw[s_start:s_end],
+                    chapter=int(chapter),
+                    context=prompt_ctx,
+                    continuation=True,
+                    continuation_tail=pieces[-1],
+                    slot=eff_slot,
+                )
+            piece = str(gen_fn(active_plan))
+            if idx > 0:
+                piece = _clean_continuation_piece(piece)
+            pieces.append(piece)
         gen_text = normalize_cjk_punctuation("\n".join(pieces))
         d_hash = _sha256(gen_text)
         artifacts["D"] = {"hash": d_hash, "origin": "local"}

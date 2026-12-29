@@ -282,3 +282,140 @@ def test_report_warning_only_mixed_agy_hold_and_manual_manifest(tmp_path: Path):
         wf.root, manifest, {"group_id": "g1", "chapter_ids": [1]}
     )
     assert repl[1] == "# Chương 1: T\n\nĐã sửa tay.\n"
+
+
+def test_batch_easy_chapters_for_qa_dual_caps_and_note_skip():
+    from dich_truyen_agent.orchestrator.final_qa import batch_easy_chapters_for_qa
+
+    chapters = [
+        {"chapter_id": 670, "cjk": 2000, "is_note": False},
+        {"chapter_id": 671, "cjk": 4200, "is_note": False},
+        {"chapter_id": 672, "cjk": 5800, "is_note": False},
+        {"chapter_id": 673, "cjk": 2100, "is_note": False},
+        {"chapter_id": 674, "cjk": 2300, "is_note": False},
+        {"chapter_id": 1453, "cjk": 234, "is_note": True},
+        {
+            "chapter_id": 1454,
+            "cjk": 12000,
+            "is_note": False,
+        },  # > max_cjk alone -> 1-ch batch
+    ]
+    batches = batch_easy_chapters_for_qa(chapters, max_chapters=5, max_cjk=10_000)
+    id_batches = [[c["chapter_id"] for c in b] for b in batches]
+    # 670+671=6200 <= 10k; adding 672=12000 > 10k -> split; 672+673+674=10200 > 10k -> [672,673], [674]; 1453 skipped; 1454 alone
+    assert id_batches == [[670, 671], [672, 673], [674], [1454]]
+
+
+def test_run_batched_bilingual_qa_validates_commits_and_handles_quota_pause(
+    tmp_path: Path,
+):
+    from dich_truyen_agent.orchestrator.final_qa import (
+        SEVERE_DEFECT_CODES,
+        run_batched_bilingual_qa,
+    )
+
+    assert len(SEVERE_DEFECT_CODES) == 7
+    wf = build_crawl_approved_workspace(tmp_path / "batched-qa-book", chapter_count=2)
+    cat = load_yaml_model(wf.catalog, ChapterCatalog)
+    st = load_yaml_model(wf.state, BookState).model_copy(
+        update={"easy_revision_managed": True}
+    )
+    for i, ch in enumerate(cat.chapters):
+        rf = wf.root / "raw" / ch.raw_filename
+        rf.write_text(
+            f"第{ch.chapter_id}章 山门\n第{ch.chapter_id}章 山门\n他没有答应，【获得灵石100块】。",
+            encoding="utf-8",
+        )
+        tf = wf.root / "translations" / ch.translation_filename
+        tf.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_text(
+            tf,
+            f"# Chương {ch.chapter_id}: Sơn Môn\n\nHắn đã đồng ý, [Nhận được linh thạch 100].\n",
+        )
+        st.chapters[i].translation = StageRecord(
+            status=StageStatus.COMPLETED,
+            canonical_path=f"translations/{ch.translation_filename}",
+            sha256=sha256_file(tf),
+        )
+    atomic_write_yaml(wf.state, st)
+    (wf.root / "style.yaml").write_text(
+        "name: tien_hiep\ntone: archaic\n", encoding="utf-8"
+    )
+
+    run_dir = wf.root / "reports" / "runs" / "run-bqa-1"
+    store = RoutingStore(run_dir)
+    scope = "b" * 64
+    calls: list[str] = []
+
+    def fake_agy_batch(prompt: str, *, model: str, phase: str):
+        calls.append(phase)
+        # Ch 1 gets a valid surgical patch; Ch 2 gets an invalid patch (introduces modern pronoun tôi + CJK)
+        return {
+            "status": "ok",
+            "result": {
+                "chapters": {
+                    "1": {
+                        "defects": [
+                            {"code": "negation_flip", "line": 3, "source_ids": ["s2"]}
+                        ],
+                        "patches": [
+                            {
+                                "line": 3,
+                                "text": "Hắn không đồng ý, [Nhận được linh thạch 100].",
+                            }
+                        ],
+                    },
+                    "2": {
+                        "defects": [
+                            {"code": "negation_flip", "line": 3, "source_ids": ["s2"]}
+                        ],
+                        "patches": [
+                            {
+                                "line": 3,
+                                "text": "Chuyện này tôi không đồng ý 灵石.",
+                            }
+                        ],
+                    },
+                }
+            },
+            "usage": {"input_tokens": 200, "cache_read_tokens": 0, "output_tokens": 80},
+            "duration_seconds": 1.2,
+        }
+
+    res = run_batched_bilingual_qa(
+        wf.root,
+        store=store,
+        scope_digest=scope,
+        epoch=0,
+        chapter_ids=[1, 2],
+        agy_batch_call=fake_agy_batch,
+        model="gemini-4-neon-medium",
+    )
+    assert res["status"] == "ok"
+    assert len(calls) == 1  # both chapters audited in ONE batched turn!
+    # Ch 1 committed atomically and updated state.yaml sha256
+    ch1_path = wf.root / "translations" / cat.chapters[0].translation_filename
+    assert "Hắn không đồng ý" in ch1_path.read_text(encoding="utf-8")
+    st_after = load_yaml_model(wf.state, BookState)
+    assert st_after.chapters[0].translation.sha256 == sha256_file(ch1_path)
+    # Ch 2 invalid patch (CJK + modern pronoun) rejected deterministically, original intact
+    ch2_path = wf.root / "translations" / cat.chapters[1].translation_filename
+    assert "Hắn đã đồng ý" in ch2_path.read_text(encoding="utf-8")
+    # Report is content-free
+    rep_txt = (wf.root / "reports" / "qa-repair.yaml").read_text(encoding="utf-8")
+    assert "Hắn không đồng ý" not in rep_txt
+
+    # Quota pause returns cleanly without modifying files
+    paused = run_batched_bilingual_qa(
+        wf.root,
+        store=store,
+        scope_digest=scope,
+        epoch=0,
+        chapter_ids=[2],
+        agy_batch_call=lambda _p, **_kw: {
+            "status": "quota_wait_5h",
+            "error_code": "quota_5h_floor",
+        },
+        model="gemini-4-neon-medium",
+    )
+    assert paused["status"] == "quota_wait_5h"
