@@ -416,23 +416,33 @@ def resolve_translation_route(
         anchors = cal_res
     else:
         from dich_truyen_agent.orchestrator.calibration import (
+            DEFAULT_MODEL_FINGERPRINT,
             load_calibration,
             resolve_calibration_from_env,
+            resolve_calibration_path,
         )
+        from dich_truyen_agent.paths import find_project_root
 
-        cal_path, cal_digest = resolve_calibration_from_env(
-            resume=bool(loaded.get("policy_digest")),
-            saved_policy={
-                "difficulty_calibration_path": getattr(
-                    config, "difficulty_calibration_path", None
-                ),
-                "difficulty_calibration_digest": getattr(
-                    config, "difficulty_calibration_digest", None
-                ),
-            },
-        )
+        cfg_path = getattr(config, "difficulty_calibration_path", None)
+        cfg_digest = getattr(config, "difficulty_calibration_digest", None)
+        if cfg_path and cfg_digest:
+            cal_path, cal_digest = str(cfg_path), str(cfg_digest)
+        else:
+            cal_path, cal_digest = resolve_calibration_from_env(
+                resume=bool(loaded.get("policy_digest")),
+                saved_policy={
+                    "difficulty_calibration_path": cfg_path,
+                    "difficulty_calibration_digest": cfg_digest,
+                },
+            )
         if cal_path and cal_digest:
-            loaded_cal = load_calibration(Path(cal_path), cal_digest)
+            proj_root = find_project_root(Path(ws)) if ws else None
+            resolved_p = resolve_calibration_path(cal_path, project_root=proj_root)
+            loaded_cal = load_calibration(
+                resolved_p,
+                cal_digest,
+                expected_fingerprint=DEFAULT_MODEL_FINGERPRINT,
+            )
             anchors = loaded_cal.get("anchors")
     if not anchors:
         return {
@@ -560,4 +570,342 @@ def resolve_translation_route(
         "streak": streak,
         "audit_count": audit_count,
         "start_llama": decision == "hybrid",
+    }
+
+
+def _load_workspace_raw_chapters(
+    workspace_root: Path,
+) -> tuple[list[int], dict[int, Path], dict[int, str]]:
+    """Load approved-scope chapter IDs, raw file paths, and expected SHA-256 digests."""
+    import yaml
+
+    from dich_truyen_agent.paths import workspace_paths
+
+    ws = Path(workspace_root)
+    paths = workspace_paths(ws.parent, ws.name)
+    cat_raw = (
+        yaml.safe_load(paths.chapters.read_text(encoding="utf-8"))
+        if paths.chapters.is_file()
+        else {}
+    ) or {}
+    st_raw = (
+        yaml.safe_load(paths.state.read_text(encoding="utf-8"))
+        if paths.state.is_file()
+        else {}
+    ) or {}
+    scope_limit: int | None = None
+    if paths.source_scope.is_file():
+        sc_raw = yaml.safe_load(paths.source_scope.read_text(encoding="utf-8")) or {}
+        if isinstance(sc_raw, dict) and sc_raw.get("chapter_limit") is not None:
+            scope_limit = int(sc_raw["chapter_limit"])
+
+    cat_by_id = {
+        int(e["chapter_id"]): e
+        for e in (cat_raw.get("chapters") or [])
+        if isinstance(e, dict) and e.get("chapter_id") is not None
+    }
+    st_by_id = {
+        int(e["chapter_id"]): e
+        for e in (st_raw.get("chapters") or [])
+        if isinstance(e, dict) and e.get("chapter_id") is not None
+    }
+
+    avail: list[int] = []
+    raw_paths: dict[int, Path] = {}
+    expected_shas: dict[int, str] = {}
+    for cid in sorted(cat_by_id):
+        if scope_limit is not None and cid > scope_limit:
+            continue
+        fname = str(cat_by_id[cid].get("raw_filename") or "")
+        if not fname:
+            continue
+        p_raw = paths.raw / fname
+        if p_raw.is_file():
+            avail.append(cid)
+            raw_paths[cid] = p_raw
+            expected_shas[cid] = ((st_by_id.get(cid) or {}).get("raw") or {}).get(
+                "sha256"
+            ) or ""
+    return avail, raw_paths, expected_shas
+
+
+def classify_workspace_source(
+    workspace_root: Path, anchors: dict[str, Any]
+) -> dict[str, Any]:
+    """Deterministically classify a crawl-approved workspace using calibrated anchors."""
+    from hashlib import sha256
+
+    from dich_truyen_agent.orchestrator.difficulty import classify
+    from dich_truyen_agent.orchestrator.difficulty_features import (
+        extract_windows,
+        read_allowed_chapters,
+    )
+
+    avail, raw_paths, expected_shas = _load_workspace_raw_chapters(workspace_root)
+    if len(avail) > 160:
+        step = max(1, (len(avail) - 30) // 3)
+        selected_set: set[int] = set()
+        for q in range(4):
+            q_start = min(len(avail) - 30, q * step)
+            selected_set.update(avail[q_start : q_start + 30])
+        allowed = sorted(selected_set)
+    else:
+        allowed = avail
+
+    def _reader(cid: int) -> tuple[str, str]:
+        p_raw = raw_paths[cid]
+        text = p_raw.read_text(encoding="utf-8")
+        actual = sha256(text.encode("utf-8")).hexdigest()
+        expected = expected_shas.get(cid) or ""
+        if expected and actual != expected:
+            if sha256(p_raw.read_bytes()).hexdigest() != expected:
+                raise ValueError(f"raw hash mismatch for chapter {cid}")
+            return text, actual
+        return text, expected or actual
+
+    rows, _dups = read_allowed_chapters(allowed, set(), _reader)
+    windows = extract_windows(rows)
+    return classify(windows, anchors)
+
+
+def build_auto_routing_context(
+    workspace_root: Path,
+    state: dict[str, Any],
+    config: Any,
+    *,
+    store: RoutingStore,
+    scope_digest: str,
+    runner: Any = None,
+    quota_guard: Any = None,
+    tracer: Any = None,
+) -> dict[str, Any]:
+    """Assemble production callbacks for ``resolve_translation_route`` in ``translate_node``."""
+    from hashlib import sha256
+    import json
+
+    from dich_truyen_agent.orchestrator.quality_agent import (
+        DEFAULT_REVIEW_MODEL,
+        request_review,
+    )
+    from dich_truyen_agent.orchestrator.routing_store import make_op_key
+
+    ws = Path(workspace_root)
+    avail, raw_paths, _ = _load_workspace_raw_chapters(ws)
+    esc_model = getattr(config, "escalation_model", None) or DEFAULT_REVIEW_MODEL
+    auto_wait_5h = bool(getattr(config, "quota_auto_wait_5h", True))
+
+    def _classify_source(anchors: dict[str, Any]) -> dict[str, Any]:
+        return classify_workspace_source(ws, anchors)
+
+    def _make_review_runner() -> Any | None:
+        if runner is None or not hasattr(runner, "open_translation_session"):
+            return None
+
+        def _invoke(
+            role: str, payload: dict[str, Any], *, model: str, use_g1_credits: bool
+        ) -> dict[str, Any]:
+            if role == "source":
+                prompt = (
+                    "Evaluate the literary difficulty of these Chinese novel excerpts for a "
+                    "local 26B QAT translation model. Return ONLY strict JSON: "
+                    '{"role":"source","label":"easy"|"hard"|"uncertain",'
+                    '"confidence":"high"|"medium"|"low","insufficient_data":false,"sample_ids":[...]}.\n\n'
+                    + json.dumps(payload, ensure_ascii=False)
+                )
+            else:
+                prompt = (
+                    "Score this local Vietnamese draft against the Chinese source (0..10). "
+                    "Return ONLY strict JSON: "
+                    '{"role":"probe","chapter_id":int,"local_score":float,"hybrid_score":float,'
+                    '"final_errors":int,"note_passed":true}.\n\n'
+                    + json.dumps(payload, ensure_ascii=False)
+                )
+            with runner.open_translation_session(
+                model=model,
+                workspace_root=ws,
+                phase=f"auto_{role}",
+            ) as sess:
+                turn = sess.send_turn(prompt)
+            return {
+                "text": getattr(turn, "response", "") or "",
+                "usage": getattr(turn, "usage", None),
+            }
+
+        return _invoke
+
+    def _run_source_review(summary: dict[str, Any]) -> dict[str, Any]:
+        review_runner = _make_review_runner()
+        if review_runner is None:
+            return {"status": "blocked", "reason": "no_streaming_runner"}
+        chapters = [
+            (cid, raw_paths[cid].read_text(encoding="utf-8"))
+            for cid in avail
+            if cid in raw_paths
+        ]
+        samples = select_source_samples(chapters)
+        if not samples:
+            return {"status": "ok", "result": {"insufficient_data": True}}
+        payload = {
+            "scope_digest": scope_digest,
+            "sample_ids": [s["sample_id"] for s in samples],
+            "samples": samples,
+            "summary": {
+                "label": summary.get("label"),
+                "score": summary.get("score"),
+                "prose_count": summary.get("prose_count"),
+            },
+        }
+        in_hash = sha256(
+            json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
+        ).hexdigest()
+        op_key = make_op_key(scope_digest, 0, 0, "source_review", 1, in_hash)
+        return request_review(
+            store,
+            op_key,
+            "source",
+            payload,
+            runner=review_runner,
+            guard=quota_guard,
+            model=esc_model,
+            auto_wait_5h=auto_wait_5h,
+            tracer=tracer,
+        )
+
+    def _run_probe(pids: list[int]) -> list[dict[str, Any]]:
+        review_runner = _make_review_runner()
+        if review_runner is None or len(pids) < MIN_PROBE_PROSE:
+            return []
+        import yaml
+
+        from dich_truyen_agent.orchestrator.easy_prompt import (
+            EASY_SAMPLING,
+            is_runtime_author_note,
+            plan_easy,
+        )
+        from dich_truyen_agent.orchestrator.runners.llama_server import (
+            LlamaServerClient,
+            LlamaServerManager,
+        )
+        from dich_truyen_agent.paths import workspace_paths
+        from dich_truyen_agent.text_norm import normalize_cjk_punctuation
+
+        paths = workspace_paths(ws.parent, ws.name)
+        style_data = (
+            yaml.safe_load(paths.style.read_text(encoding="utf-8"))
+            if paths.style.is_file()
+            else {"name": "general"}
+        ) or {"name": "general"}
+
+        mgr = LlamaServerManager(
+            base_url=str(getattr(config, "llama_url", "http://127.0.0.1:1235")),
+            bin_path=getattr(config, "llama_bin", None),
+            model_path=getattr(config, "llama_model", None),
+            mtp_model_path=getattr(config, "llama_mtp_model", None),
+            lora_path=getattr(config, "llama_lora", None),
+            n_cpu_moe=getattr(config, "llama_n_cpu_moe", None),
+            autostart=bool(getattr(config, "llama_autostart", True)),
+        )
+        started_by_probe = False
+        results: list[dict[str, Any]] = []
+        try:
+            if not mgr.is_healthy():
+                mgr.start()
+                started_by_probe = bool(getattr(mgr, "owned_process", True))
+            client = LlamaServerClient(base_url=mgr.base_url)
+            for cid in pids:
+                p_raw = raw_paths.get(cid)
+                if p_raw is None:
+                    continue
+                raw_text = p_raw.read_text(encoding="utf-8")
+                is_note = is_runtime_author_note(raw_text)
+                plans = plan_easy(
+                    raw_text,
+                    cid,
+                    {
+                        "style": style_data,
+                        "tail": "",
+                        "glossary": {},
+                        "note": is_note,
+                        "observed_slot": 16384,
+                        "overrides": {},
+                    },
+                    16384,
+                )
+                parts: list[str] = []
+                for item in plans:
+                    if item["route"] == "local":
+                        resp = client._chat_complete(  # noqa: SLF001
+                            item["messages"],
+                            max_tokens=min(8192, max(512, int(item["max_tokens"]))),
+                            temperature=EASY_SAMPLING["temperature"],
+                            top_p=EASY_SAMPLING["top_p"],
+                            top_k=EASY_SAMPLING["top_k"],
+                            min_p=EASY_SAMPLING["min_p"],
+                            cache_prompt=False,
+                            logit_bias=client._ensure_cjk_logit_bias(),  # noqa: SLF001
+                        )
+                        parts.append(normalize_cjk_punctuation(resp.content))
+                cand_vi = "\n\n".join(parts).strip()
+                payload = {
+                    "scope_digest": scope_digest,
+                    "chapter_id": cid,
+                    "is_note": is_note,
+                    "source": raw_text[:6000],
+                    "candidate": cand_vi[:12000],
+                }
+                in_hash = sha256(
+                    json.dumps(payload, sort_keys=True, ensure_ascii=False).encode(
+                        "utf-8"
+                    )
+                ).hexdigest()
+                op_key = make_op_key(scope_digest, 0, cid, "probe", 1, in_hash)
+                rev = request_review(
+                    store,
+                    op_key,
+                    "probe",
+                    payload,
+                    runner=review_runner,
+                    guard=quota_guard,
+                    model=esc_model,
+                    auto_wait_5h=auto_wait_5h,
+                    tracer=tracer,
+                )
+                if rev.get("status") in ("paused", "quota_wait_5h"):
+                    results.append({"chapter_id": cid, "status": rev["status"]})
+                    break
+                if rev.get("status") != "ok":
+                    results.append({"chapter_id": cid, "status": rev.get("status")})
+                    continue
+                body = rev.get("result") or {}
+                results.append(
+                    {
+                        "chapter_id": cid,
+                        "status": "ok",
+                        "is_note": is_note,
+                        "note_passed": bool(body.get("note_passed", False)),
+                        "local_score": body.get("local_score"),
+                        "hybrid_score": body.get("hybrid_score"),
+                        "final_errors": int(body.get("final_errors", 0)),
+                    }
+                )
+        except Exception:
+            return []
+        finally:
+            if started_by_probe:
+                verdict = evaluate_probe_results(results)
+                if not verdict.get("passed"):
+                    try:
+                        mgr.stop()
+                    except Exception:
+                        pass
+        return results
+
+    return {
+        "store": store,
+        "scope_digest": scope_digest,
+        "classify_source": _classify_source,
+        "run_source_review": _run_source_review,
+        "run_probe": _run_probe,
+        "next_chapter_id": avail[0] if avail else 1,
+        "last_chapter_id": avail[-1] if avail else 1,
     }

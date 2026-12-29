@@ -10,7 +10,7 @@ For setup and everyday usage, see [README.md](README.md).
 
 ## Architecture Versioning
 
-This document describes **Translation Orchestration Architecture v2.11**.
+This document describes **Translation Orchestration Architecture v2.12**.
 
 Architecture changes are versioned when they alter durable workspace contracts,
 CLI orchestration contracts, generated harness behavior, or recovery semantics.
@@ -146,6 +146,26 @@ Current versions:
     uses `--hybrid-quality-profile legacy` on new runs or valid `--resume`
     without downgrading promoted chapters. See
     [2026-12-26-v2113-hybrid-balanced-quality-design.md](docs/superpowers/specs/2026-12-26-v2113-hybrid-balanced-quality-design.md).
+- **v2.12 - Book difficulty classification, unified Easy-Hybrid (`easy-v1`) & transactional batched Final QA:**
+  Adds opt-in `--engine auto` (default `--engine agy` and `--hybrid-quality-profile legacy`
+  remain unchanged) and `--hybrid-quality-profile easy` (`easy-v1`), backed by a
+  canonical content-free calibration artifact (`templates/calibration/v2120-gemma4-26b-qat.json`,
+  configured via `DICH_TRUYEN_DIFFICULTY_CALIBRATION` and `DICH_TRUYEN_DIFFICULTY_DIGEST`).
+  Adds 7-group CPU difficulty classification (`difficulty_features.py`, `difficulty.py`,
+  `calibration.py`), deterministic 3-way routing (`easy` -> `hybrid easy-v1`, `hard` ->
+  `agy` without starting `llama-server`, `uncertain` -> isolated `source_review` +
+  disposable post-seed `probe` in `book_router.py` & `quality_agent.py`), SQLite-backed
+  routing ledger & cross-run lock persistence (`routing_store.py`, projecting
+  `reports/difficulty.yaml`, `reports/routing-pointer.json`, and
+  `reports/runs/<run_id>/routing.jsonl`), whole-chapter/continuation `easy-v1` planning
+  with runtime `author_note` isolation (`easy_terms.py`, `easy_prompt.py`,
+  `easy_repair.py`, `semantic_qa.py`, `easy_pipeline.py`, `reports/easy-provenance.json`),
+  periodic milestone 20/40 auditing with 2-strike 3-passage confirmation (`easy_monitor.py`),
+  and post-save concurrent interleaved batched bilingual `final_qa` (`final_qa.py`,
+  `qa_alignment.py`, `qa_transaction.py`, `reports/qa-repair.yaml`,
+  `reports/qa-revisions/`) with `--hybrid-qa-mode <selective|full>`,
+  `--qa-repair <report|auto>`, and `--qa-repair-manifest <path>`. See ADR-0013 and
+  [docs/runbooks/v212-easy-hybrid-and-auto-operations.md](docs/runbooks/v212-easy-hybrid-and-auto-operations.md).
 
 
 Versioned changes must update:
@@ -179,9 +199,14 @@ books/<book-slug>/
     ├── crawl.yaml          # Crawler verification statistics
     ├── catalog_intro.txt   # Extracted index metadata/intro for author discovery
     ├── source-scope.yaml   # Provenance-backed frozen prefix scope (when --limit is set)
+    ├── difficulty.yaml     # v2.12 projected book difficulty classification & routing decision
+    ├── routing-pointer.json # v2.12 cross-run routing lock & epoch pointer
+    ├── easy-provenance.json # v2.12 per-chapter easy-v1 provenance, is_note & qa_audited_sha256
     ├── qa-report.yaml      # Translation QA findings
+    ├── qa-repair.yaml      # v2.12 post-save batched bilingual final QA & repair report
+    ├── qa-revisions/       # v2.12 transactional QA revision backups & recovery state
     ├── glossary-conflicts.yaml # Glossary merge conflict log
-    └── runs/               # Orchestrator run summaries, SQLite checkpoints & attempt journals
+    └── runs/               # Orchestrator run summaries, SQLite checkpoints, routing.jsonl & attempt journals
 ```
 
 External runtime locks are stored outside the book workspace at
@@ -1317,4 +1342,45 @@ Benchmarking on `books/kiem-lai` established that local `Gemma-4-26B-A4B QAT-UD-
 - Zero regression to `--engine agy` standalone workflows and cloud-API guardrails.
 - Substantial `agy` quota reduction on long novels without compromising chapter atomicity or canonical glossary immutability.
 - Version drift between `pyproject.toml`, docs, and generated adapters fails CI/quality gates immediately.
+
+---
+
+### ADR-0013: Book Difficulty Classification, Unified Easy-Hybrid Pipeline (`easy-v1`) & Transactional Batched Final QA
+
+- **Status:** Accepted
+- **Date:** 2026-12-29
+- **Architecture version:** v2.12
+- **Design spec:** [2026-12-28-v2120-book-difficulty-and-easy-hybrid-design.md](docs/superpowers/specs/2026-12-28-v2120-book-difficulty-and-easy-hybrid-design.md)
+- **Benchmark report:** [2026-12-28-v2120-easy-hybrid-acceptance.md](docs/benchmarks/2026-12-28-v2120-easy-hybrid-acceptance.md)
+- **Operational runbook:** [v212-easy-hybrid-and-auto-operations.md](docs/runbooks/v212-easy-hybrid-and-auto-operations.md)
+
+#### Context
+
+Cross-book evaluation revealed that local `Gemma-4-26B-A4B QAT` excels on modern/straightforward webnovels when paired with whole-chapter planning and lightweight cloud post-save QA, whereas literary/classical novels (e.g., *Kiếm Lai*) require pure cloud `agy`. Running a single hybrid policy across all novels either wastes cloud quota on easy books or degrades literary quality on hard books. Furthermore, per-chapter cloud QA adds latency and token overhead, while unguarded post-save edits risk corrupting `translations/` or `state.yaml` hashes on crash.
+
+#### Decision
+
+1. **Calibrated 7-Group CPU Difficulty Classifier & `--engine auto` Router (`difficulty_features.py`, `difficulty.py`, `calibration.py`, `book_router.py`, `quality_agent.py`):**
+   - Ship a verified, content-free calibration artifact (`templates/calibration/v2120-gemma4-26b-qat.json`, digest `e108299c46236ff848ced61e8dcc1674bf7f962105fce6fa96be97274feecf0d`) configured via `DICH_TRUYEN_DIFFICULTY_CALIBRATION` and `DICH_TRUYEN_DIFFICULTY_DIGEST` (resolving relative paths against project root, pinned into `RunPolicy` across `--resume`). Missing or unverified calibration blocks `--engine auto` (`exit code 3`, `missing_calibration`).
+   - Score approved-scope chapters on CPU (`easy <= 30.0` with `peak < 70.0` -> `hybrid easy-v1`; `hard >= 70.0` -> `agy` without starting `llama-server`; `uncertain` -> isolated 3-excerpt `source_review` and optional disposable post-seed `probe`).
+   - Persist routing state, audit ledger, and cross-run locks in SQLite (`routing_store.py`), projecting `reports/difficulty.yaml`, `reports/routing-pointer.json`, and `reports/runs/<run_id>/routing.jsonl`.
+2. **Unified Easy-Hybrid Pipeline (`easy-v1`: `easy_terms.py`, `easy_prompt.py`, `semantic_qa.py`, `easy_repair.py`, `easy_monitor.py`, `easy_pipeline.py`):**
+   - Plan whole-chapter or minimal-continuation local drafts against real `llama-server` slot capacity, isolate runtime author notices (`is_runtime_author_note`, `prev_is_note`, `"is_note"` in `reports/easy-provenance.json`), and deduplicate leading short-notice headers (`qa_alignment.py`).
+   - Audit every 20th official `easy-v1` chapter via `easy_monitor.py`; 2 consecutive milestone failures trigger a 3-passage confirmation that persists sticky `locked_engine: agy` (clearable only by explicit `--resume --engine hybrid` in a new `routing_epoch`).
+3. **Concurrent Interleaved Batched `final_qa` & Transactional Revisions (`final_qa.py`, `qa_alignment.py`, `qa_transaction.py`, `graph.py`):**
+   - Run post-save bilingual semantic QA in `2 ch / 5,800 CJK` interleaved `[L<n>] <source> || <translation>` batches (`ThreadPoolExecutor(max_workers=4)`), skipping `is_note` chapters and unchanged `qa_audited_sha256` entries.
+   - Commit surgical line-patch repairs atomically via `qa_transaction` (`reports/qa-revisions/<rev_id>/` backups + `state.yaml` SHA updates + `reports/qa-repair.yaml`). Unresolved severe defects after 2 bounded rounds block cleanly (`needs_repair`, `exit code 3`), recoverable via `--start-at qa --stop-after qa --qa-repair-manifest <path>`.
+4. **Conservative Global Defaults Preserved:**
+   - Across 45 live benchmark chapters (`95,092` CJK across 4 novels), `easy-v1` achieved `41W/2T/0L` over `H0`, reduced severe errors by `-91.8%` (`98 -> 8`, below `A = 10`), beat `L0` `39/0/4` (`90.7%`), and cut cloud tokens by `-41.9%` vs `L0` (`14.68%` of `A`). Because `eval` and 2 of 3 `cross` slices missed strict individual gate thresholds (`main_45_pass = false`, sealed 40-chapter `continuous` unopened), `--engine agy` and `--hybrid-quality-profile legacy` remain the global defaults while `--engine auto` and `--hybrid-quality-profile easy` ship opt-in.
+
+#### Consequences
+
+- Easy novels achieve ~85% cloud token reduction with near-`agy` quality and zero regressions over local drafts, while hard literary novels automatically stay on pure `agy` without touching GPU VRAM.
+- Post-save QA repairs are crash-recoverable and hash-verified, preserving `state.yaml` and `qa-approved` gate integrity.
+- Operators can switch or roll back forward-only (`--resume --engine agy` or `--resume --hybrid-quality-profile legacy`) without mutating promoted chapters.
+
+#### Verification
+
+- Unit and integration tests cover calibration digest/fingerprint/env resolution, 7-group difficulty classification, 3-way `auto` routing and workspace projection, `easy-v1` prompt/note/monitor/confirmation flows, interleaved batched `final_qa`, `qa_transaction` crash recovery, CLI policy pinning, and harness adapter/version/privacy sync.
+- Full offline quality gate passes via `uv lock --check --offline`, `pytest -q`, `ruff check`, `ruff format --check`, `tools/sync_harness_adapters.py --check`, and `tools/check_privacy_hygiene.py`.
 

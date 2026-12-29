@@ -888,8 +888,8 @@ class BookOrchestrator:
                 config_kwargs.update(normalized_overrides)
                 applied_overrides.update(normalized_overrides)
 
-            if config_kwargs.get("engine") == "hybrid" and (
-                prev_engine != "hybrid"
+            if config_kwargs.get("engine") in ("hybrid", "auto") and (
+                prev_engine not in ("hybrid", "auto")
                 or any(
                     not config_kwargs.get(k)
                     and not (
@@ -916,7 +916,7 @@ class BookOrchestrator:
                             hybrid_overrides and "llama_url" in hybrid_overrides
                         )
                         is_default_on_switch = (
-                            prev_engine != "hybrid"
+                            prev_engine not in ("hybrid", "auto")
                             and not url_explicit
                             and config_kwargs.get("llama_url")
                             in (None, "", "http://127.0.0.1:1235")
@@ -930,7 +930,7 @@ class BookOrchestrator:
                             hybrid_overrides and "llama_n_cpu_moe" in hybrid_overrides
                         )
                         if (
-                            prev_engine != "hybrid"
+                            prev_engine not in ("hybrid", "auto")
                             and not ncmoe_explicit
                             and config_kwargs.get("llama_n_cpu_moe") is None
                             and env_hybrid.get("llama_n_cpu_moe") is not None
@@ -954,6 +954,24 @@ class BookOrchestrator:
                             config_kwargs[k] = env_hybrid[k]
                     elif not config_kwargs.get(k) and env_hybrid.get(k):
                         config_kwargs[k] = env_hybrid[k]
+
+            if (
+                applied_overrides.get("engine") == "auto"
+                and prev_engine != "auto"
+                and policy.get("requested_engine") != "auto"
+                and not config_kwargs.get("difficulty_calibration_path")
+            ):
+                from dich_truyen_agent.orchestrator.calibration import (
+                    resolve_calibration_from_env,
+                )
+
+                cal_p, cal_d = resolve_calibration_from_env(
+                    resume=False, env_file=find_project_root(workspace_root) / ".env"
+                )
+                if cal_p:
+                    config_kwargs["difficulty_calibration_path"] = cal_p
+                if cal_d:
+                    config_kwargs["difficulty_calibration_digest"] = cal_d
 
             try:
                 if (

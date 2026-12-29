@@ -121,3 +121,71 @@ def test_load_calibration_verifies_digest_fingerprint_and_resume_env(
     books = tmp_path / "books-normal"
     with pytest.raises(PermissionError, match="cross book"):
         calibrate(books, tmp_path / "bad-out", easy_book=KHAI_CUC, hard_book=KIEM_LAI)
+
+
+def test_shipped_canonical_calibration_artifact_loads():
+    from dich_truyen_agent.orchestrator.calibration import (
+        DEFAULT_MODEL_FINGERPRINT,
+        load_calibration,
+    )
+    from dich_truyen_agent.paths import PROJECT_ROOT
+
+    cal_path = PROJECT_ROOT / "templates" / "calibration" / "v2120-gemma4-26b-qat.json"
+    expected_digest = "e108299c46236ff848ced61e8dcc1674bf7f962105fce6fa96be97274feecf0d"
+    loaded = load_calibration(
+        cal_path,
+        expected_digest,
+        expected_fingerprint=DEFAULT_MODEL_FINGERPRINT,
+    )
+    assert loaded["digest"] == expected_digest
+    assert loaded["separates_anchors"] is True
+
+
+def test_resolve_calibration_from_env_file_and_relative_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from dich_truyen_agent.orchestrator.calibration import (
+        resolve_calibration_from_env,
+        resolve_calibration_path,
+    )
+
+    monkeypatch.delenv("DICH_TRUYEN_DIFFICULTY_CALIBRATION", raising=False)
+    monkeypatch.delenv("DICH_TRUYEN_DIFFICULTY_DIGEST", raising=False)
+
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "DICH_TRUYEN_DIFFICULTY_CALIBRATION=templates/calibration/v2120-gemma4-26b-qat.json\n"
+        "DICH_TRUYEN_DIFFICULTY_DIGEST=e108299c46236ff848ced61e8dcc1674bf7f962105fce6fa96be97274feecf0d\n",
+        encoding="utf-8",
+    )
+
+    # Reads from env_file on new runs when OS env is unset
+    assert resolve_calibration_from_env(resume=False, env_file=env_file) == (
+        "templates/calibration/v2120-gemma4-26b-qat.json",
+        "e108299c46236ff848ced61e8dcc1674bf7f962105fce6fa96be97274feecf0d",
+    )
+    # OS env takes precedence over env_file
+    monkeypatch.setenv("DICH_TRUYEN_DIFFICULTY_CALIBRATION", "override.json")
+    assert resolve_calibration_from_env(resume=False, env_file=env_file)[0] == (
+        "override.json"
+    )
+    # Resume ignores both OS env and env_file, using pinned saved_policy only
+    assert resolve_calibration_from_env(
+        resume=True, saved_policy={}, env_file=env_file
+    ) == (None, None)
+    assert resolve_calibration_from_env(
+        resume=True,
+        saved_policy={
+            "difficulty_calibration_path": "pinned.json",
+            "difficulty_calibration_digest": "abc",
+        },
+        env_file=env_file,
+    ) == ("pinned.json", "abc")
+
+    # Relative path resolution against project_root
+    rel = resolve_calibration_path(
+        "templates/calibration/v2120-gemma4-26b-qat.json", project_root=tmp_path
+    )
+    assert rel == tmp_path / "templates" / "calibration" / "v2120-gemma4-26b-qat.json"
+    abs_p = (tmp_path / "custom.json").resolve()
+    assert resolve_calibration_path(abs_p, project_root=tmp_path / "other") == abs_p

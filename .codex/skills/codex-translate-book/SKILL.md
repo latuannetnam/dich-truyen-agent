@@ -15,10 +15,10 @@ Thin compatibility entrypoint for the chapter translation phase of the novel tra
    Run chapter translation through the orchestrator:
    ```powershell
    $env:PYTHONUTF8=1
-   uv run python main.py orchestrate --workspace books/<book-slug> --start-at translate --stop-after translate [--batch-size 5] [--agy-translation-model <model-slug>]
+   uv run python main.py orchestrate --workspace books/<book-slug> --start-at translate --stop-after translate [--engine <agy|hybrid|auto>] [--hybrid-quality-profile <legacy|balanced|easy>] [--agy-translation-model <model-slug>]
    ```
    - Automatically translates book metadata if not already translated.
-   - Dispatches one isolated fresh agent process per chapter.
+   - Uses Zero-Config Adaptive warm sessions on `agy` or opt-in calibrated difficulty routing / `easy-v1` hybrid (see `docs/runbooks/v212-easy-hybrid-and-auto-operations.md`).
    - Enforces strict narrative predecessor context and attempt-scoped staging verification.
    - Atomically promotes completed chapters and records progress in checkpoints.
 

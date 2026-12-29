@@ -29,6 +29,6 @@ Thin compatibility entrypoint for the quality assurance phase of the novel trans
      $env:PYTHONUTF8=1
      uv run python main.py orchestrate --workspace books/<book-slug> --resume --decision approve
      ```
-   - If critical errors are found, the run blocks (exit code 3). Fix reported issues in translation files, then rerun. For easy-v1 content-blocked groups, `--qa-repair auto` runs up to 2 bounded post-save repair rounds, and `--qa-repair-manifest <staging/file.json>` accepts verified operator fixes only with `--start-at qa --stop-after qa`.
+   - If critical errors are found, the run blocks (exit code 3). Fix reported issues in translation files, then rerun. For `easy-v1` content-blocked groups, `--qa-repair auto` runs up to 2 bounded post-save interleaved bilingual repair rounds (`reports/qa-repair.yaml`, `reports/qa-revisions/`), and `--qa-repair-manifest <staging/file.json>` accepts verified operator fixes only with `--start-at qa --stop-after qa` (see `docs/runbooks/v212-easy-hybrid-and-auto-operations.md`).
 
 See the orchestrate-book skill for full parameter reference and resume workflows.

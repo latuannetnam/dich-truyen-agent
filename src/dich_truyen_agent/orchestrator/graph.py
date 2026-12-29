@@ -1451,21 +1451,33 @@ def build_orchestrator_graph(
         run_id = state["run_id"]
         run_dir = Path(state["run_dir"])
 
-        if config is not None and config.engine == "auto":
+        effective_config = config
+        if effective_config is not None and effective_config.engine == "auto":
             from dich_truyen_agent.orchestrator.book_router import (
+                build_auto_routing_context,
                 resolve_translation_route,
             )
             from dich_truyen_agent.orchestrator.routing_store import RoutingStore
 
             store = RoutingStore(run_dir)
             scope_digest = (
-                sha256_file(paths.source_scope) if paths.source_scope.is_file() else ""
+                sha256_file(paths.source_scope)
+                if paths.source_scope.is_file()
+                else (sha256_file(paths.chapters) if paths.chapters.is_file() else "")
             )
-            route_res = resolve_translation_route(
+            auto_ctx = build_auto_routing_context(
+                workspace_root,
                 state,
-                config,
-                {"store": store, "scope_digest": scope_digest},
+                effective_config,
+                store=store,
+                scope_digest=scope_digest,
+                runner=runner,
+                quota_guard=active_quota_guard,
+                tracer=tracer,
             )
+            route_res = resolve_translation_route(state, effective_config, auto_ctx)
+            if scope_digest and store.load(scope_digest).get("effective_engine"):
+                store.write_projections(workspace_root, scope_digest)
             if route_res["status"] != "ok":
                 return {
                     "status": route_res["status"],
@@ -1477,15 +1489,34 @@ def build_orchestrator_graph(
                     "routing_phase": route_res.get("routing_phase"),
                 }
             chosen_engine = route_res["effective_engine"]
+            if chosen_engine == "hybrid":
+                target_profile = route_res.get("hybrid_quality_profile") or "easy"
+                target_revision = (
+                    "easy-v1"
+                    if target_profile == "easy"
+                    else effective_config.hybrid_quality_revision
+                )
+                if (
+                    effective_config.hybrid_quality_profile != target_profile
+                    or effective_config.hybrid_quality_revision != target_revision
+                ):
+                    effective_config = effective_config.model_copy(
+                        update={
+                            "hybrid_quality_profile": target_profile,
+                            "hybrid_quality_revision": target_revision,
+                        }
+                    )
         else:
-            chosen_engine = config.engine if config is not None else "agy"
+            chosen_engine = (
+                effective_config.engine if effective_config is not None else "agy"
+            )
 
-        if config is not None and chosen_engine == "hybrid":
+        if effective_config is not None and chosen_engine == "hybrid":
             from dich_truyen_agent.orchestrator.hybrid import HybridTranslationPipeline
 
             active_j = journal or AttemptJournal(run_dir / "attempts.json")
             hybrid_pipe = HybridTranslationPipeline(
-                config=config,
+                config=effective_config,
                 workspace_root=workspace_root,
                 run_dir=run_dir,
                 tracer=tracer
@@ -2504,7 +2535,9 @@ def build_orchestrator_graph(
             run_dir = Path(state["run_dir"])
             store = RoutingStore(run_dir)
             scope_digest = (
-                sha256_file(paths.source_scope) if paths.source_scope.is_file() else ""
+                sha256_file(paths.source_scope)
+                if paths.source_scope.is_file()
+                else (sha256_file(paths.chapters) if paths.chapters.is_file() else "")
             )
 
             # Run batched agy bilingual semantic QA + surgical line-patch on easy-v1 chapters

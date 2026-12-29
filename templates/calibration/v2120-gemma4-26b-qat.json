@@ -1,0 +1,155 @@
+{
+  "anchor_eval": {
+    "easy": {
+      "drift": -7.081952612537789,
+      "label": "easy",
+      "prose_count": 1401,
+      "score": 15.591833960721168
+    },
+    "hard": {
+      "drift": -0.7335281514761647,
+      "label": "hard",
+      "prose_count": 1225,
+      "score": 83.97960878112909
+    }
+  },
+  "anchors": {
+    "digest": "a742a2f7741036ded948bf6b68f0e2861d7aef9627437c8d17d36180ae831a98",
+    "dropped_groups": [
+      "dialogue",
+      "special_structure"
+    ],
+    "dropped_signals": {
+      "dialogue_titles_per_1k": "non_monotonic_overall",
+      "novel_entities_per_1k": "quartile_agreement_2_of_4",
+      "speaker_turns_per_1k": "non_monotonic_overall",
+      "special_structure_per_1k": "non_monotonic_overall"
+    },
+    "feature_version": "v2120-features-v2",
+    "group_weights": {
+      "classical": 25,
+      "dialogue": 15,
+      "entities": 15,
+      "length": 10,
+      "sentence_structure": 20,
+      "special_structure": 5,
+      "subject_omission": 10
+    },
+    "signals": {
+      "avg_clauses_per_sentence": {
+        "easy": 2.6542455711667685,
+        "group": "sentence_structure",
+        "hard": 3.831964152352502,
+        "quartile_agreements": 4,
+        "quartile_comparable": 4
+      },
+      "classical_cues_per_1k": {
+        "easy": 6.630255302934079,
+        "group": "classical",
+        "hard": 8.76243523946197,
+        "quartile_agreements": 4,
+        "quartile_comparable": 4
+      },
+      "distinct_entities_per_1k": {
+        "easy": 7.202847766839089,
+        "group": "entities",
+        "hard": 7.567135254852502,
+        "quartile_agreements": 3,
+        "quartile_comparable": 4
+      },
+      "iqr_over_median": {
+        "easy": 0.08479611126113962,
+        "group": "length",
+        "hard": 0.4188861985472155,
+        "quartile_agreements": 4,
+        "quartile_comparable": 4
+      },
+      "median_cjk_per_chapter": {
+        "easy": 1976.0,
+        "group": "length",
+        "hard": 8686.0,
+        "quartile_agreements": 4,
+        "quartile_comparable": 4
+      },
+      "omitted_subject_rate": {
+        "easy": 0.48169014084507045,
+        "group": "subject_omission",
+        "hard": 0.5407508872423884,
+        "quartile_agreements": 4,
+        "quartile_comparable": 4
+      },
+      "p90_cjk_per_sentence": {
+        "easy": 41.0,
+        "group": "sentence_structure",
+        "hard": 66.0,
+        "quartile_agreements": 4,
+        "quartile_comparable": 4
+      }
+    },
+    "thresholds": {
+      "easy": 30.0,
+      "hard": 70.0,
+      "min_coverage": 0.7,
+      "min_prose_chapters": 20
+    }
+  },
+  "cross_reads": 0,
+  "digest": "e108299c46236ff848ced61e8dcc1674bf7f962105fce6fa96be97274feecf0d",
+  "duplicate_counts": {
+    "easy": 0,
+    "hard": 0
+  },
+  "excluded_counts": {
+    "easy": 120,
+    "hard": 73
+  },
+  "exclusions_digest": "874dded0302a65c0d30b88d55ae3dee5e2c48a773180d419e4b48448b076b1c2",
+  "feature_version": "v2120-features-v2",
+  "folds": [
+    {
+      "easy_score": 40.82575528848534,
+      "hard_score": 81.946500059987,
+      "quartile": 0,
+      "separated": true,
+      "status": "ok"
+    },
+    {
+      "easy_score": 22.08026827442409,
+      "hard_score": 73.8651865477864,
+      "quartile": 1,
+      "separated": true,
+      "status": "ok"
+    },
+    {
+      "easy_score": 3.0910146529728464,
+      "hard_score": 76.64402261238682,
+      "quartile": 2,
+      "separated": true,
+      "status": "ok"
+    },
+    {
+      "easy_score": 14.0057809414565,
+      "hard_score": 90.37159724890518,
+      "quartile": 3,
+      "separated": true,
+      "status": "ok"
+    }
+  ],
+  "model_fingerprint": {
+    "lora": null,
+    "model": "gemma-4-26b-a4b-qat",
+    "quant": "qat",
+    "tokenizer": "jieba-0.42.1"
+  },
+  "schema_version": 1,
+  "separates_anchors": true,
+  "weights": {
+    "classical": 25,
+    "dialogue": 15,
+    "entities": 15,
+    "length": 10,
+    "sentence_structure": 20,
+    "special_structure": 5,
+    "subject_omission": 10
+  }
+}

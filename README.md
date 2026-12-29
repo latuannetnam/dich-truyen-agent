@@ -1,28 +1,26 @@
-# Dich Truyen Agent (v2.10.0)
+# Dich Truyen Agent (v2.12.0)
 
 Dich Truyen Agent is a coding-agent native workflow for crawling Chinese web
 novels, translating them sequentially into literary Vietnamese, checking
 translation quality through deterministic gates, and exporting EPUB 3.3 ebooks
 plus optional Calibre derivatives.
 
-Version `2.10.0` introduces **Surgical In-Session Repair** (auto-normalizing
-recoverable headers/blank lines and patching minor CJK/glossary line defects
-inside the active warm `AgyStreamSession` via JSON line-patches without closing
-the session or expanding the translator tool allowlist), **Uncapped Opening-Chapter
-Glossaries & Side-Effect-Free Conflict Validation**, **Dynamic `150,000`-Token
-Long-Chapter Context Ceiling** (`>= 10,000` CJK chars), **`O(1)` Stat-Cached YAML
-& `os.scandir` Protection**, **`tien_hiep` Place-Suffix & Pronoun Guardrails**,
-and **`retry_summary` / `failure_reason` Telemetry**, building on `v2.9.0`'s
-**Zero-Config Adaptive Session Engine**, **Kindle/EPUB Typography Polish**, and
-**Unattended `-y` Gate Refinements**.
+Version `2.12.0` adds opt-in **Book Difficulty Classification & `--engine auto`
+Routing**, the unified **Easy-Hybrid (`easy-v1`)** local+cloud translation
+pipeline (`--hybrid-quality-profile easy`), periodic milestone quality
+monitoring with 2-strike confirmation, and **Transactional Interleaved Batched
+Bilingual `final_qa`** (`--qa-repair auto`), building on `v2.11`'s loopback
+`llama-server` hybrid engine and `v2.10`'s **Zero-Config Adaptive Session
+Engine** and **Surgical In-Session Repair**. Global defaults remain conservative
+(`--engine agy` and `--hybrid-quality-profile legacy`).
 
 The project is operated through lightweight Python CLI helpers and generated
 agent harness adapters. It avoids a long-running UI or centralized server, so
 the workspace stays local, resumable, and inspectable.
 
-For internal pipeline design, workspace artifacts, checkpoint logic, glossary
-consistency gates, and harness adapter generation, see
-[ARCHITECTURE.md](ARCHITECTURE.md).
+- **Architecture & ADRs:** [ARCHITECTURE.md](ARCHITECTURE.md) (`v2.12` / `ADR-0001..ADR-0013`)
+- **v2.12 Operational Runbook (Hybrid & Auto Routing):** [docs/runbooks/v212-easy-hybrid-and-auto-operations.md](docs/runbooks/v212-easy-hybrid-and-auto-operations.md)
+- **v2.12 45-Chapter Benchmark Report:** [docs/benchmarks/2026-12-28-v2120-easy-hybrid-acceptance.md](docs/benchmarks/2026-12-28-v2120-easy-hybrid-acceptance.md)
 
 ---
 
@@ -69,11 +67,14 @@ needed in `.env` unless you want a fixed chapter count override (`--batch-size`)
 DICH_TRUYEN_GLOBAL_MODEL=gemini-4-neon-high
 DICH_TRUYEN_SEED_MODEL=gemini-4-neon-medium
 DICH_TRUYEN_SEED_CHAPTERS=3
-DICH_TRUYEN_TRANSLATION_MODEL=gemini-4-hydrogen-medium
+DICH_TRUYEN_TRANSLATION_MODEL=gemini-helium-medium
+DICH_TRUYEN_FALLBACK_MODEL=claude-sonnet-5-5-medium
 DICH_TRUYEN_QUOTA_FLOOR_5H=0.10
 DICH_TRUYEN_QUOTA_FLOOR_WEEKLY=0.10
 DICH_TRUYEN_QUOTA_AUTO_WAIT_5H=true
 DICH_TRUYEN_GLOSSARY_SNAPSHOT_INTERVAL=50
+DICH_TRUYEN_DIFFICULTY_CALIBRATION=templates/calibration/v2120-gemma4-26b-qat.json
+DICH_TRUYEN_DIFFICULTY_DIGEST=e108299c46236ff848ced61e8dcc1674bf7f962105fce6fa96be97274feecf0d
 ```
 
 Explicit CLI flags override `.env` / OS environment variables, which override
@@ -107,7 +108,8 @@ $env:PYTHONUTF8=1
 uv run python main.py orchestrate --url "<source-url>" --slug <book-slug> --style <style> `
   --agy-model gemini-4-neon-high `
   --agy-escalation-model gemini-4-neon-medium `
-  --agy-translation-model gemini-4-hydrogen-medium `
+  --agy-translation-model gemini-helium-medium `
+  --agy-fallback-model claude-sonnet-5-5-medium `
   --seed-chapters 3 `
   --quota-floor-5h 0.10 `
   --quota-floor-weekly 0.10 `
@@ -119,12 +121,28 @@ uv run python main.py orchestrate --url "<source-url>" --slug <book-slug> --styl
 - `--batch-size <int>`: Optional fixed chapter count override per warm session checkpoint (default unset: Zero-Config Adaptive mode auto-scales each warm session up to `120,000` tokens, or `150,000` tokens when chapters reach `>= 10,000` CJK chars).
 - `--agy-model <slug>`: Global / profile-repair model (default `gemini-4-neon-high`).
 - `--agy-escalation-model <slug>`: Model for metadata translation, seed chapters, and retry escalations (default `gemini-4-neon-medium`).
-- `--agy-translation-model <slug>`: Bulk chapter translation model (default `gemini-4-hydrogen-medium`).
+- `--agy-translation-model <slug>`: Bulk chapter translation model (default `gemini-helium-medium`).
+- `--agy-fallback-model <slug>`: Cross-family fallback model for Attempt 3 and recitation/copyright content blocks (default `claude-sonnet-5-5-medium`; pass `none` to disable).
 - `--seed-chapters <int>`: Leading chapters routed to `--agy-escalation-model` before switching to `--agy-translation-model` (default `3`; `0` disables seed routing).
 - `--quota-floor-5h <float>` / `--quota-floor-weekly <float>`: Minimum remaining Ultra quota fractions (default `0.10`). Reaching the 5-hour floor releases locks and sleeps outside the graph until reset unless `--no-quota-wait` is passed; reaching the weekly floor pauses safely (`exit code 2`). Every `agy` session locks `"useG1Credits": false`.
 - `-y`, `--yes`: Clean-only auto-approval policy (auto-approves gates only when there are zero warnings and zero errors; non-blocking catalog ordinal quirks and clean short chapters are recorded under `catalog_notes`, and terminal punctuation QA checks the Chinese source ending).
 
-### 2. Existing Workspace Execution
+### 2. Hybrid & Auto Difficulty Routing (Opt-In)
+
+When a local loopback `llama-server` (`Gemma-4-26B-A4B QAT` + optional MTP) is configured in `.env`, you can opt into calibrated difficulty routing (`--engine auto`) or force the `easy-v1` hybrid pipeline (`--engine hybrid --hybrid-quality-profile easy`):
+
+```powershell
+$env:PYTHONUTF8=1
+# Calibrated auto routing (uses templates/calibration/v2120-gemma4-26b-qat.json)
+uv run python main.py orchestrate --workspace books/<book-slug> --engine auto --hybrid-qa-mode selective --qa-repair auto --start-at translate --stop-after qa
+
+# Direct easy-v1 hybrid run
+uv run python main.py orchestrate --workspace books/<book-slug> --engine hybrid --hybrid-quality-profile easy --start-at translate --stop-after qa
+```
+
+See [docs/runbooks/v212-easy-hybrid-and-auto-operations.md](docs/runbooks/v212-easy-hybrid-and-auto-operations.md) for GPU/VRAM preflight, `reports/difficulty.yaml` inspection, milestone 20/40 monitoring, `needs_repair` recovery (`--qa-repair-manifest`), and safe rollback.
+
+### 3. Existing Workspace Execution
 
 Run the remaining pipeline or explicit phase bounds on an existing workspace:
 
@@ -220,9 +238,10 @@ uv run python main.py lock-term --workspace books/<book-slug> --term "<Chinese t
 ```powershell
 $env:UV_CACHE_DIR="$PWD\.uv-cache"
 $env:PYTHONUTF8=1
-uv lock --check
-uv run ruff format --check src tests main.py tools/sync_harness_adapters.py .agents/hooks/check_external_llm.py .claude/hooks/check_external_llm.py
-uv run ruff check src tests main.py tools/sync_harness_adapters.py .agents/hooks/check_external_llm.py .claude/hooks/check_external_llm.py
+uv lock --check --offline
+uv run ruff format --check src tests main.py tools/sync_harness_adapters.py tools/check_privacy_hygiene.py .agents/hooks/check_external_llm.py .claude/hooks/check_external_llm.py
+uv run ruff check src tests main.py tools/sync_harness_adapters.py tools/check_privacy_hygiene.py .agents/hooks/check_external_llm.py .claude/hooks/check_external_llm.py
 uv run python tools/sync_harness_adapters.py --check
+uv run python tools/check_privacy_hygiene.py
 uv run python -m pytest -q
 ```

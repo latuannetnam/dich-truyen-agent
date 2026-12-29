@@ -108,6 +108,7 @@ def resolve_easy_policy(
     overrides: dict[str, Any],
     *,
     resume: bool,
+    env_file: Path | None = None,
 ) -> dict[str, Any]:
     """Resolve v2.12 routing/easy/QA policy with strict provenance and resume pinning.
 
@@ -138,7 +139,9 @@ def resolve_easy_policy(
     # Reject conflicting env profile only on new auto/easy runs
     env_profile_raw: str | None = None
     if not resume:
-        env_profile_raw = _read_env_value("DICH_TRUYEN_HYBRID_QUALITY_PROFILE")
+        env_profile_raw = _read_env_value(
+            "DICH_TRUYEN_HYBRID_QUALITY_PROFILE", env_file
+        )
         if env_profile_raw is not None:
             env_profile_raw = env_profile_raw.strip().lower()
 
@@ -844,7 +847,6 @@ class RunPolicy(BaseModel):
     qa_repair_explicit: bool = False
     difficulty_calibration_path: str | None = None
     difficulty_calibration_digest: str | None = None
-    policy_digest: str | None = None
     policy_digest: str | None = None
 
     @model_validator(mode="before")

@@ -196,3 +196,138 @@ def test_missing_calibration_hard_no_llama_probe_quota_and_epoch_override(
     )
     assert repeated["routing_epoch"] == 1
     assert repeated["streak"] == 1 and repeated["audit_count"] == 20
+
+
+def test_graph_translate_node_auto_classifies_workspace_and_projects_difficulty(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from dich_truyen_agent.models import BookState, ChapterCatalog
+    from dich_truyen_agent.orchestrator.hybrid import HybridTranslationPipeline
+    from dich_truyen_agent.orchestrator.orchestrator import BookOrchestrator
+    from dich_truyen_agent.orchestrator.runners.mock import MockRunner
+    from dich_truyen_agent.storage import (
+        atomic_write_yaml,
+        load_yaml_model,
+        sha256_file,
+    )
+
+    cal_rel = "templates/calibration/v2120-gemma4-26b-qat.json"
+    cal_dig = "e108299c46236ff848ced61e8dcc1674bf7f962105fce6fa96be97274feecf0d"
+
+    def _seed_prose(ws_path: Path, bodies: list[str]) -> None:
+        from dich_truyen_agent.checkpoints import approve_full_crawl
+        from dich_truyen_agent.models import BookMetadata
+
+        meta = load_yaml_model(ws_path / "book.yaml", BookMetadata).model_copy(
+            update={"translated_title": "Truyện Thử Nghiệm"}
+        )
+        atomic_write_yaml(ws_path / "book.yaml", meta)
+        cat = load_yaml_model(ws_path / "chapters.yaml", ChapterCatalog)
+        st = load_yaml_model(ws_path / "state.yaml", BookState)
+        by_id = {c.chapter_id: c for c in st.chapters}
+        for idx, ch in enumerate(cat.chapters):
+            rf = ws_path / "raw" / ch.raw_filename
+            rf.write_text(f"第{ch.chapter_id}章\n{bodies[idx]}\n", encoding="utf-8")
+            by_id[ch.chapter_id].raw.sha256 = sha256_file(rf)
+        atomic_write_yaml(ws_path / "state.yaml", st)
+        approve_full_crawl(ws_path)
+
+    # 1. Hard classical book -> routes directly to agy without starting llama-server
+    hard_ws = build_crawl_approved_workspace(tmp_path / "hard-auto", chapter_count=20)
+    hard_surnames = "赵钱孙李周吴郑王冯陈褚卫蒋沈韩杨朱秦尤许"
+    hard_places = "青云紫霄太华天枢玉衡璇玑瑶光灵台"
+    hard_bodies = []
+    for idx in range(20):
+        s1 = hard_surnames[idx % len(hard_surnames)]
+        s2 = hard_surnames[(idx + 7) % len(hard_surnames)]
+        pl = hard_places[idx % len(hard_places)]
+        para = (
+            f"然则夫君子之学，是以吾辈未尝轻言之乎者也，况且盖闻{s1}平安携{s2}玄机于{pl}宗问剑，"
+            f"长老道友诸位皆叹其蔚为大观、不可胜数，殊不知诚然纵使纵横天下亦须知天道酬勤，"
+            f"若非老夫贫道在下阁下本座诸位列位共商大计，安能焉能孰能一言以蔽之、水落石出。\n"
+        )
+        hard_bodies.append(para * (28 if idx % 2 == 0 else 72))
+    _seed_prose(hard_ws.root, hard_bodies)
+
+    hard_cfg = OrchestratorConfig(
+        workspace_root=hard_ws.root,
+        start_at="translate",
+        stop_after="translate",
+        engine="auto",
+        requested_engine="auto",
+        hybrid_quality_profile="easy",
+        hybrid_quality_revision="easy-v1",
+        difficulty_calibration_path=cal_rel,
+        difficulty_calibration_digest=cal_dig,
+        seed_chapters=0,
+    )
+    hybrid_invoked: list[dict] = []
+
+    def _fake_hybrid_loop(self):
+        hybrid_invoked.append(
+            {
+                "workspace": self.workspace_root.name,
+                "profile": self.config.hybrid_quality_profile,
+                "revision": self.config.hybrid_quality_revision,
+            }
+        )
+        return {"status": "completed", "phase": "translate"}
+
+    monkeypatch.setattr(
+        HybridTranslationPipeline, "run_translation_loop", _fake_hybrid_loop
+    )
+
+    import yaml
+
+    hard_runner = MockRunner()
+    hard_out = BookOrchestrator(runner=hard_runner).start(hard_cfg)
+    assert hard_out.error_code != "missing_difficulty_summary"
+    assert (hard_ws.root / "reports" / "difficulty.yaml").is_file()
+    assert (hard_ws.root / "reports" / "routing-pointer.json").is_file()
+    assert (
+        hard_ws.root / "reports" / "runs" / hard_out.run_id / "routing.jsonl"
+    ).is_file()
+    hard_diff = yaml.safe_load(
+        (hard_ws.root / "reports" / "difficulty.yaml").read_text(encoding="utf-8")
+    )
+    assert hard_diff["effective_engine"] == "agy"
+    assert hard_diff["summary"]["label"] == "hard"
+    assert hybrid_invoked == []
+    assert any(c.phase == "chapter_translation" for c in hard_runner.calls)
+
+    # 2. Easy modern book -> routes directly to hybrid (easy-v1)
+    easy_ws = build_crawl_approved_workspace(tmp_path / "easy-auto", chapter_count=20)
+    easy_sent = (
+        "他推开门走进房间。他坐在椅子上喝水。他打开电脑看新闻。他拿起杯子放回桌上。\n"
+        "我看着窗外的蓝天。我们一起吃早饭。大家都很高兴。你今天感觉怎么样。\n"
+    )
+    easy_bodies = [f"{easy_sent * 28}我记下第{idx + 1}天。\n" for idx in range(20)]
+    _seed_prose(easy_ws.root, easy_bodies)
+
+    easy_cfg = OrchestratorConfig(
+        workspace_root=easy_ws.root,
+        start_at="translate",
+        stop_after="translate",
+        engine="auto",
+        requested_engine="auto",
+        difficulty_calibration_path=cal_rel,
+        difficulty_calibration_digest=cal_dig,
+        seed_chapters=0,
+    )
+    easy_out = BookOrchestrator(runner=MockRunner()).start(easy_cfg)
+    assert easy_out.error_code != "missing_difficulty_summary"
+    assert easy_out.status == "completed", (easy_out.error_code, easy_out.error_message)
+    assert (easy_ws.root / "reports" / "difficulty.yaml").is_file()
+    assert (easy_ws.root / "reports" / "routing-pointer.json").is_file()
+    assert (
+        easy_ws.root / "reports" / "runs" / easy_out.run_id / "routing.jsonl"
+    ).is_file()
+    easy_diff = yaml.safe_load(
+        (easy_ws.root / "reports" / "difficulty.yaml").read_text(encoding="utf-8")
+    )
+    assert easy_diff["effective_engine"] == "hybrid"
+    assert easy_diff["summary"]["label"] == "easy"
+    assert len(hybrid_invoked) == 1
+    assert hybrid_invoked[0]["workspace"] == easy_ws.root.name
+    assert hybrid_invoked[0]["profile"] == "easy"
+    assert hybrid_invoked[0]["revision"] == "easy-v1"

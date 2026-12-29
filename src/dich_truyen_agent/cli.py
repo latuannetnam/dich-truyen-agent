@@ -1208,30 +1208,6 @@ def run_orchestrate(args: argparse.Namespace) -> Any:
                 raise ValueError(
                     "--qa-repair-manifest is only allowed with --start-at qa --stop-after qa"
                 )
-            easy_overrides: dict[str, Any] = {}
-            if getattr(args, "engine", None) is not None:
-                easy_overrides["engine"] = args.engine
-            if getattr(args, "hybrid_quality_profile", None) is not None:
-                easy_overrides["hybrid_quality_profile"] = args.hybrid_quality_profile
-            if getattr(args, "hybrid_qa_mode", None) is not None:
-                easy_overrides["qa_mode"] = args.hybrid_qa_mode
-            if getattr(args, "qa_repair", None) is not None:
-                easy_overrides["qa_repair"] = args.qa_repair
-            if getattr(args, "hybrid_glossary_mode", None) is not None:
-                easy_overrides["hybrid_glossary_mode"] = args.hybrid_glossary_mode
-            easy_overrides["start_at"] = start_at
-            easy_overrides["stop_after"] = stop_after
-            resolved_easy: dict[str, Any] | None = None
-            if (
-                easy_overrides.get("engine") == "auto"
-                or easy_overrides.get("hybrid_quality_profile") == "easy"
-                or easy_overrides.get("qa_mode") is not None
-                or easy_overrides.get("qa_repair") is not None
-            ):
-                from dich_truyen_agent.orchestrator.models import resolve_easy_policy
-
-                resolved_easy = resolve_easy_policy({}, easy_overrides, resume=False)
-
             hybrid_cfg = OrchestratorConfig.resolve_hybrid_settings(
                 explicit_engine=getattr(args, "engine", None),
                 explicit_llama_url=getattr(args, "llama_url", None),
@@ -1256,6 +1232,46 @@ def run_orchestrate(args: argparse.Namespace) -> Any:
                 ),
                 env_file=PROJECT_ROOT / ".env",
             )
+            easy_overrides: dict[str, Any] = {}
+            if getattr(args, "engine", None) is not None:
+                easy_overrides["engine"] = args.engine
+            elif hybrid_cfg.get("engine") == "auto":
+                easy_overrides["engine"] = "auto"
+            if getattr(args, "hybrid_quality_profile", None) is not None:
+                easy_overrides["hybrid_quality_profile"] = args.hybrid_quality_profile
+            elif hybrid_cfg.get("hybrid_quality_profile") == "easy":
+                easy_overrides["hybrid_quality_profile"] = "easy"
+            if getattr(args, "hybrid_qa_mode", None) is not None:
+                easy_overrides["qa_mode"] = args.hybrid_qa_mode
+            if getattr(args, "qa_repair", None) is not None:
+                easy_overrides["qa_repair"] = args.qa_repair
+            if getattr(args, "hybrid_glossary_mode", None) is not None:
+                easy_overrides["hybrid_glossary_mode"] = args.hybrid_glossary_mode
+            easy_overrides["start_at"] = start_at
+            easy_overrides["stop_after"] = stop_after
+            resolved_easy: dict[str, Any] | None = None
+            if (
+                easy_overrides.get("engine") == "auto"
+                or easy_overrides.get("hybrid_quality_profile") == "easy"
+                or easy_overrides.get("qa_mode") is not None
+                or easy_overrides.get("qa_repair") is not None
+            ):
+                from dich_truyen_agent.orchestrator.models import resolve_easy_policy
+
+                resolved_easy = resolve_easy_policy(
+                    {}, easy_overrides, resume=False, env_file=PROJECT_ROOT / ".env"
+                )
+            from dich_truyen_agent.orchestrator.calibration import (
+                resolve_calibration_from_env,
+            )
+
+            cal_path, cal_digest = resolve_calibration_from_env(
+                resume=False, env_file=PROJECT_ROOT / ".env"
+            )
+            if cal_path:
+                hybrid_cfg["difficulty_calibration_path"] = cal_path
+            if cal_digest:
+                hybrid_cfg["difficulty_calibration_digest"] = cal_digest
         except Exception as e:
             return RunOutcome(
                 status="blocked",
