@@ -207,6 +207,12 @@ def _render_messages(
             f"### chapter_id: {chapter} (PHẦN TIẾP NỐI)\n"
             "KHÔNG ghi lại tiêu đề chương hay dòng PHẦN TIẾP NỐI; dịch nối tiếp ngay mạch văn đoạn trước."
         )
+    elif is_note:
+        header = (
+            f"### chapter_id: {chapter}\n"
+            f"Dòng đầu BẮT BUỘC ghi `# Chương {chapter}: <Dịch đầy đủ dòng tiêu đề đầu tiên của thông báo>` "
+            f"(TUYỆT ĐỐI KHÔNG chỉ ghi `# Chương {chapter}` trống không có tiêu đề sau dấu hai chấm), dòng hai để trống."
+        )
     else:
         header = (
             f"### chapter_id: {chapter}\n"

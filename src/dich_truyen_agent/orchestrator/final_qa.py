@@ -35,8 +35,8 @@ from dich_truyen_agent.text_norm import (
 )
 
 MAX_FINAL_QA_ROUNDS = 2
-DEFAULT_QA_BATCH_MAX_CHAPTERS = 3
-DEFAULT_QA_BATCH_MAX_CJK = 6_500
+DEFAULT_QA_BATCH_MAX_CHAPTERS = 2
+DEFAULT_QA_BATCH_MAX_CJK = 5_800
 DEFAULT_QA_MAX_WORKERS = 4
 SEVERE_DEFECT_CODES: tuple[str, ...] = (
     "major_mistranslation",
@@ -830,14 +830,18 @@ def run_batched_bilingual_qa(
         prompt = (
             "Bạn là biên tập viên song ngữ Trung–Việt ĐỘC LẬP cho tiểu thuyết tiên hiệp. "
             "Mỗi đoạn nguyên tác `[rK | s...]` đặt ngay phía trên các dòng dịch tương ứng có đánh số 1-indexed `L<n>:`. "
-            "Suy nghĩ ngắn gọn, lướt nhanh các đoạn đã khớp nghĩa, CHỈ phân tích sâu đoạn có lỗi NGHIÊM TRỌNG thuộc đúng 7 mã sau: "
+            "Kiểm tra ĐẦY ĐỦ, KỸ LƯỠNG từ đoạn đầu đến đoạn cuối của MỌI chương trong lô "
+            "(tuyệt đối không bỏ sót chương thứ hai trong lô hay các đoạn đầu/giữa/cuối chương); "
+            "diễn đạt suy nghĩ nội bộ cô đọng, không viết thuyết minh dài cho đoạn đã đúng, "
+            "tập trung toàn bộ sự chú ý vào việc phát hiện đủ mọi lỗi NGHIÊM TRỌNG thuộc đúng 7 mã sau: "
             f"[{codes_str}].\n"
             "Danh mục kiểm tra bắt buộc:\n"
             "1. `major_mistranslation`: dịch sai nghĩa thành ngữ/điển cố/ẩn dụ/động từ/mệnh đề, dịch đoán chữ; "
             "đặc biệt chú ý trợ từ phát ngữ cổ văn đầu câu như `夫...` = `Phàm/Ấy` (ví dụ `夫人者` = `Phàm con người`, tuyệt đối không dịch nhầm thành `Phu nhân`).\n"
             "2. `negation_flip`: đảo ngược phủ định/khẳng định.\n"
             "3. `role_reversal`: nhầm chủ-tân, nhầm vai nhân vật hoặc người nói.\n"
-            "4. `wrong_canonical_name`: sai tên nhân vật, địa danh, tông môn, công pháp so với `<glossary>`.\n"
+            "4. `wrong_canonical_name`: sai tên nhân vật, địa danh, tông môn, công pháp so với `<glossary>`, "
+            "dịch bất nhất cùng một tên riêng thành hai cách gọi khác nhau trong chương, hoặc dịch nhầm tên riêng thành danh từ thường / danh từ thường thành tên riêng.\n"
             "5. `number_unit_error`: sai con số, thứ tự, đơn vị (vạn/nghìn/trăm, thời gian, số lượng, cảnh giới); "
             "KHÔNG coi số thứ tự chương ở dòng tiêu đề L1 `# Chương <id>:` là lỗi dù dòng s1 nguyên tác đánh số chương khác.\n"
             "6. `bracket_payload_error`: kiểm tra TỪNG cặp `【…】` → `[…]`, đảm bảo đủ cặp, dịch ĐÚNG nghĩa và ĐÚNG mọi con số bên trong `[…]`.\n"

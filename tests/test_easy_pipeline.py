@@ -286,6 +286,7 @@ def test_hybrid_translation_pipeline_executes_easy_profile_end_to_end(tmp_path: 
         run_id=run_id,
     )
     chat_calls: list[list[dict]] = []
+    repair_calls: list[tuple[int, list[dict]]] = []
 
     class FakeMgr:
         owned_process = False
@@ -329,7 +330,23 @@ def test_hybrid_translation_pipeline_executes_easy_profile_end_to_end(tmp_path: 
         def extract_glossary_local(self, **_kwargs):
             return {}, [], SimpleNamespace(content="{}", wall_seconds=0.05)
 
-        def repair_lines(self, **_kwargs):
+        def repair_lines(self, *, chapter_id: int, bad_lines, **_kwargs):
+            repair_calls.append((chapter_id, list(bad_lines)))
+            if chapter_id == 2 and any(b.get("line") == 1 for b in bad_lines):
+                return (
+                    [{"line": 1, "text": "# Chương 2: Trò Chuyện Tình Hình Gần Đây"}],
+                    SimpleNamespace(
+                        content="{}",
+                        wall_seconds=0.05,
+                        prompt_tokens=20,
+                        completion_tokens=10,
+                        decode_tok_per_s=90.0,
+                        cached_tokens=0,
+                        finish_reason="stop",
+                        truncated=False,
+                        requested_max_tokens=128,
+                    ),
+                )
             return [], SimpleNamespace(content="{}", wall_seconds=0.05)
 
     summary = RunSummary(
@@ -424,6 +441,7 @@ def test_hybrid_easy_pipeline_isolates_author_note_and_following_prose(tmp_path:
         run_id=run_id,
     )
     chat_calls: list[list[dict]] = []
+    repair_calls: list[tuple[int, list[dict]]] = []
 
     class FakeMgr:
         owned_process = False
@@ -457,7 +475,7 @@ def test_hybrid_easy_pipeline_isolates_author_note_and_following_prose(tmp_path:
                 txt = f"# Chương 1: Sơn Môn\n\n{body}"
             elif idx == 2:
                 txt = (
-                    "# Chương 2: Trò Chuyện Tình Hình Gần Đây\n\n"
+                    "# Chương 2\n\n"
                     "Chào buổi tối các đạo hữu! Hôm nay cập nhật lùi sang mười giờ tối, "
                     "nhân tiện xin nguyệt phiếu và phiếu đề cử, cảm ơn mọi người ủng hộ bộ sách này!"
                 )
@@ -482,7 +500,23 @@ def test_hybrid_easy_pipeline_isolates_author_note_and_following_prose(tmp_path:
         def extract_glossary_local(self, **_kwargs):
             return {}, [], SimpleNamespace(content="{}", wall_seconds=0.05)
 
-        def repair_lines(self, **_kwargs):
+        def repair_lines(self, *, chapter_id: int, bad_lines, **_kwargs):
+            repair_calls.append((chapter_id, list(bad_lines)))
+            if chapter_id == 2 and any(b.get("line") == 1 for b in bad_lines):
+                return (
+                    [{"line": 1, "text": "# Chương 2: Trò Chuyện Tình Hình Gần Đây"}],
+                    SimpleNamespace(
+                        content="{}",
+                        wall_seconds=0.05,
+                        prompt_tokens=20,
+                        completion_tokens=10,
+                        decode_tok_per_s=90.0,
+                        cached_tokens=0,
+                        finish_reason="stop",
+                        truncated=False,
+                        requested_max_tokens=128,
+                    ),
+                )
             return [], SimpleNamespace(content="{}", wall_seconds=0.05)
 
     summary = RunSummary(
@@ -517,3 +551,11 @@ def test_hybrid_easy_pipeline_isolates_author_note_and_following_prose(tmp_path:
     assert prov["1"]["is_note"] is False
     assert prov["2"]["is_note"] is True
     assert prov["3"]["is_note"] is False
+    # Missing subtitle on bare '# Chương 2' triggered line-1 repair and restored full notice title
+    assert any(
+        cid == 2 and any(b.get("line") == 1 for b in bl) for cid, bl in repair_calls
+    )
+    ch2_txt = (
+        wf.root / "translations" / cat.chapters[1].translation_filename
+    ).read_text(encoding="utf-8")
+    assert ch2_txt.splitlines()[0] == "# Chương 2: Trò Chuyện Tình Hình Gần Đây"

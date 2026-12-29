@@ -368,6 +368,7 @@ def _grade_single_blind(
     second_model: str,
     judge_model: str,
     seed: int,
+    glossary_text: str = "",
 ) -> dict[str, dict[str, Any]]:
     # Deduplicate identical candidate text hashes per §7 so each unique text is graded once.
     hash_to_names: dict[str, list[str]] = {}
@@ -412,6 +413,9 @@ def _grade_single_blind(
             "đánh số chương khác (do tác giả chèn thông báo làm lệch số chương); "
             f"TUYỆT ĐỐI KHÔNG tính sự chênh lệch số thứ tự chương ở dòng tiêu đề `# Chương {cid}: ...` là `number_unit_error`. "
             f"CHỈ đếm `errors` là lỗi NGHIÊM TRỌNG thuộc đúng 7 mã [{codes_str}]; "
+            "Với mã `wrong_canonical_name`, đối chiếu theo `<canonical_glossary>` được khóa đầu lát cắt (nếu có), "
+            "hoặc bắt lỗi dịch bất nhất cùng một tên riêng trong chương / nhầm tên riêng với danh từ thường; "
+            "thuật ngữ mới chưa có trong `<canonical_glossary>` nếu dịch nhất quán và hợp ngữ cảnh thì KHÔNG tính là `wrong_canonical_name`. "
             "TUYỆT ĐỐI KHÔNG tính khác biệt chọn từ phong cách thành lỗi nghiêm trọng. "
             "Bắt buộc `len(findings) == errors`; mỗi mục trong `findings` ghi dạng `[CODE@sK] mô tả ngắn`. "
             'Chỉ trả JSON: {"ratings": {"text-0": {"values": [a,b,c,d,e], "errors": int, '
@@ -422,8 +426,13 @@ def _grade_single_blind(
     numbered_source = "\n".join(
         f"{p['id']}: {p['text']}" for p in _parse_paragraphs(dedup_raw, "s")
     )
+    gloss_block = (
+        f"<canonical_glossary>\n{glossary_text.strip()}\n</canonical_glossary>\n\n"
+        if label != "author_note" and glossary_text and glossary_text.strip()
+        else ""
+    )
     prompt = (
-        f"{rubric}\n\n<source>\n{numbered_source or dedup_raw}\n</source>\n\n"
+        f"{rubric}\n\n{gloss_block}<source>\n{numbered_source or dedup_raw}\n</source>\n\n"
         f"<candidates>\n{bundle_json}\n</candidates>"
     )
 
@@ -1661,6 +1670,7 @@ def run_dev_15(
                     second_model=models["global"],
                     judge_model=models["global"],
                     seed=seed,
+                    glossary_text=_format_glossary_text(locked_terms, raw),
                 )
                 for b_name, g_res in graded.items():
                     if b_name in branch_records:

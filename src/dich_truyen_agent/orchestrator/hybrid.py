@@ -74,6 +74,7 @@ from dich_truyen_agent.orchestrator.hybrid_quality import (
     canonicalize_glossary_orthography,
     check_glossary_adherence,
     clear_adherence_warning,
+    is_scene_divider_line,
     normalize_chunk_quotes,
     normalize_hybrid_chunk0_header,
     normalize_scene_dividers,
@@ -1446,11 +1447,44 @@ class HybridTranslationPipeline:
                 style_tone=style_tone,
                 chapter_id=None if is_cont else cid,
             )
-            has_bad = 0 < len(ver.bad_lines) <= MAX_SURGICAL_BAD_LINES
-            if not ver.ok and ver.length_ratio_ok and has_bad:
+            bad_lines = list(ver.bad_lines)
+            if not is_cont:
+                raw_first = next(
+                    (ln.strip() for ln in chunk_raw.splitlines() if ln.strip()), ""
+                )
+                vi_lines = text.splitlines()
+                vi_first = vi_lines[0].strip() if vi_lines else ""
+                if (
+                    raw_first
+                    and len(raw_first) <= 60
+                    and not is_scene_divider_line(raw_first)
+                    and _re.fullmatch(
+                        rf"#\s*(?:Chương|Chuong)\s+{cid}\s*:?\s*",
+                        vi_first,
+                        flags=_re.IGNORECASE,
+                    )
+                    and not any(b.get("line") == 1 for b in bad_lines)
+                ):
+                    bad_lines.insert(
+                        0,
+                        {
+                            "line": 1,
+                            "reason": (
+                                f"missing_chapter_subtitle: dòng 1 đang thiếu tiêu đề sau dấu hai chấm; "
+                                f"phải dịch tiêu đề gốc '{raw_first}' thành '# Chương {cid}: <Tiêu đề tiếng Việt>'"
+                            ),
+                            "text": vi_first,
+                        },
+                    )
+            has_bad = 0 < len(bad_lines) <= MAX_SURGICAL_BAD_LINES
+            if (
+                (not ver.ok or len(bad_lines) > len(ver.bad_lines))
+                and ver.length_ratio_ok
+                and has_bad
+            ):
                 self.hs["local_surgical_repairs"]["attempted"] += 1
                 rep_out, stop = self._call_local_with_crash_breaker(
-                    lambda bl=ver.bad_lines, cc=_format_local_glossary_compact(ctx_chunk), tl=text.splitlines(), rt=chunk_raw: (
+                    lambda bl=bad_lines, cc=_format_local_glossary_compact(ctx_chunk), tl=text.splitlines(), rt=chunk_raw: (
                         self.llama_runner.repair_lines(
                             chapter_id=cid,
                             bad_lines=bl,

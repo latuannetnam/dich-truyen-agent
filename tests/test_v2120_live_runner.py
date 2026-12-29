@@ -185,7 +185,7 @@ def test_run_dev_15_mocked_and_stops_owned_server(tmp_path: Path):
     mgr = FakeLlamaManager()
 
     def fake_agy(prompt: str, *, model: str, phase: str):
-        usage = {"input_tokens": 750, "cache_read_tokens": 0, "output_tokens": 250}
+        usage = {"input_tokens": 500, "cache_read_tokens": 0, "output_tokens": 250}
         if phase.startswith("A_ch"):
             return (
                 "# Chương 1: T\n\nLâm Thanh bước vào sơn môn.",
@@ -653,7 +653,7 @@ def test_unified_dev_15_runs_batched_final_qa_without_gemma_self_audit(tmp_path:
                 {"input_tokens": 8000, "cache_read_tokens": 0, "output_tokens": 2000},
                 0.1,
             )
-        usage = {"input_tokens": 1500, "cache_read_tokens": 0, "output_tokens": 500}
+        usage = {"input_tokens": 1000, "cache_read_tokens": 0, "output_tokens": 500}
         if phase.startswith("final_qa_batch_"):
             batch_qa_phases.append(phase)
             assert "<aligned_bilingual>" in prompt
@@ -723,8 +723,8 @@ def test_unified_dev_15_runs_batched_final_qa_without_gemma_self_audit(tmp_path:
         )
         # Gemma self-audit retired (0 calls!)
         assert gemma_audit_calls == 0
-        # 3-ch / 6.5k batches across 3 slices (2 + 2 + 2 = 6 batches, < 15 per-chapter)
-        assert len(batch_qa_phases) == 6
+        # 2-ch / 5.8k batches across 3 slices (3 + 3 + 2 = 8 batches, < 15 per-chapter)
+        assert len(batch_qa_phases) == 8
         h4 = (bench_root / "dev" / "private" / "selective" / "ch-0004-H.txt").read_text(
             encoding="utf-8"
         )
@@ -1075,19 +1075,23 @@ def test_grade_single_blind_defines_note_checks_and_canonical_header_rule():
     seen.clear()
     _grade_single_blind(
         673,
-        "第六百三十二章 试炼\n林青走进山门。",
+        "第六百三十二章 试炼\n林青走进青云宗山门。",
         "prose",
-        {"A": "# Chương 673: Thí Luyện\n\nLâm Thanh bước vào sơn môn."},
+        {"A": "# Chương 673: Thí Luyện\n\nLâm Thanh bước vào sơn môn Thanh Vân Tông."},
         agy_call=spy_agy,
         first_model="m1",
         second_model="m2",
         judge_model="m3",
         seed=2,
+        glossary_text="- 青云宗 => Thanh Vân Tông (sect)",
     )
     prose_prompt = seen[0]
     assert "# Chương 673:" in prose_prompt
     assert "number_unit_error" in prose_prompt
     assert "catalog chapter_id" in prose_prompt
+    assert "<canonical_glossary>" in prose_prompt
+    assert "Thanh Vân Tông" in prose_prompt
+    assert "wrong_canonical_name" in prose_prompt
 
 
 def test_run_dev_15_reuse_baselines_refresh_l0_keeps_a_and_regenerates_l0_and_easy(

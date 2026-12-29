@@ -173,9 +173,14 @@ def test_is_runtime_author_note_detects_non_chapter_notice_and_ignores_prose(
         notice_raw, 1453, {**easy_context, "tail": "OLD_TAIL", "note": True}, 16384
     )
     sys_msg = note_plan[0]["messages"][0]["content"]
+    user_msg = note_plan[0]["messages"][1]["content"]
     assert "mốc giờ" in sys_msg or "ngày tháng" in sys_msg
     assert "không sáng tác thêm" in sys_msg.lower()
-    assert "<tail>" not in note_plan[0]["messages"][1]["content"]
+    assert "<tail>" not in user_msg
+    assert (
+        "# Chương 1453: <Dịch đầy đủ dòng tiêu đề đầu tiên của thông báo>" in user_msg
+    )
+    assert "TUYỆT ĐỐI KHÔNG chỉ ghi `# Chương 1453`" in user_msg
 
 
 def test_dedup_leading_chapter_headers_collapses_duplicate_notice_title_only():
