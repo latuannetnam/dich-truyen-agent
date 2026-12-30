@@ -2741,7 +2741,12 @@ def build_orchestrator_graph(
                         }
                     if bqa_res["status"] == "ok" and prov_map and cat_for_qa:
                         by_cid = {c.chapter_id: c for c in cat_for_qa.chapters}
-                        for audited_cid in easy_cids:
+                        audited_target = (
+                            bqa_res["audited_chapters"]
+                            if "audited_chapters" in bqa_res
+                            else easy_cids
+                        )
+                        for audited_cid in audited_target:
                             ch_ent = by_cid.get(audited_cid)
                             if ch_ent:
                                 tf_a = paths.translations / ch_ent.translation_filename

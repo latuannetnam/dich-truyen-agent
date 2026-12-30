@@ -877,7 +877,7 @@ def run_batched_bilingual_qa(
                     pronoun_block = (
                         "<archaic_pronoun_fixes_required>\n"
                         "Bắt buộc đưa các dòng sau vào patches để thay đại từ hiện đại "
-                        f"sang đại từ cổ trang phù hợp ngữ cảnh (hắn/y/lão/ông ấy/người/nàng/ta...): {refs}\n"
+                        f"sang đại từ cổ trang phù hợp ngữ cảnh (hắn/y/lão/ông/lão giả/người/nàng/ta...): {refs}\n"
                         "</archaic_pronoun_fixes_required>\n"
                     )
                 if rev_map.get(ch["chapter_id"], "easy-v2") == "easy-v2":
@@ -924,7 +924,7 @@ def run_batched_bilingual_qa(
             "<archaic_diction_hints> (chỉ sửa nếu lạc giọng cổ trang, không cần ghi vào defects): "
             "riêng mọi dòng có đại từ hiện đại được liệt kê trong <archaic_pronoun_fixes_required> "
             "thì BẮT BUỘC phải xuất vào patches để thay đại từ hiện đại sang đại từ cổ trang phù hợp "
-            "ngữ cảnh (hắn/y/lão/ông ấy/người/nàng/ta...) kể cả khi chương đó không có lỗi ngữ nghĩa nào khác "
+            "ngữ cảnh (hắn/y/lão/ông/lão giả/người/nàng/ta...) kể cả khi chương đó không có lỗi ngữ nghĩa nào khác "
             "(có thể trả defects: [] kèm patches cho các dòng đại từ này). "
             "Với mỗi chương có lỗi nghiêm trọng, trả về `patches` đúng số dòng 1-indexed `n` từ tiền tố `L<n>:` "
             "(KHÔNG kèm tiền tố `L<n>:` trong `text`; giữ nguyên định dạng, bảo toàn `[…]` và số liệu, không để sót chữ Hán, "
@@ -1000,6 +1000,7 @@ def run_batched_bilingual_qa(
     wall_seconds = max(0.0, time.monotonic() - t0)
 
     clean_or_repaired_cids: list[int] = []
+    audited_chapters: set[int] = set()
     for b_idx, batch, _prompt, rejected_aliases in prepared:
         resp = responses.get(b_idx)
         if isinstance(resp, dict) and resp.get("status") in (
@@ -1115,6 +1116,7 @@ def run_batched_bilingual_qa(
             ch_out = ch_results.get(str(cid)) or ch_results.get(cid)
             if not isinstance(ch_out, dict):
                 continue
+            audited_chapters.add(cid)
             raw_patches = ch_out.get("patches")
             if not isinstance(raw_patches, list) or not raw_patches:
                 if not ch_out.get("defects"):
@@ -1193,7 +1195,7 @@ def run_batched_bilingual_qa(
             p_prompt = (
                 "Thay thế MỌI đại từ hiện đại (ông ta/bà ta/cậu ta/cậu ấy/bọn tôi/tôi...) "
                 "trong các dòng sau sang đại từ cổ trang tự nhiên phù hợp ngữ cảnh tiên hiệp "
-                "(hắn/y/lão/ông ấy/người/nàng/bà ấy/ta/chúng ta...). Giữ nguyên mọi chi tiết, "
+                "(hắn/y/lão/ông/lão giả/người/nàng/bà/ta/chúng ta...). Giữ nguyên mọi chi tiết, "
                 "dấu câu, số liệu và `[…]`, KHÔNG kèm tiền tố `L<n>:` trong `text`. "
                 'Chỉ trả JSON nghiêm ngặt: {"chapters": {"<chapter_id>": '
                 '{"patches": [{"line": <int>, "text": "<dòng đã sửa>"}]}}}.\n\n'
@@ -1291,11 +1293,19 @@ def run_batched_bilingual_qa(
             scope_digest,
             {"final_qa_revisions": list(revisions)},
         )
+    wall_seconds = max(0.0, time.monotonic() - t0)
+    unaudited_chapters = sorted(
+        int(ch["chapter_id"])
+        for ch in items
+        if not ch.get("is_note") and int(ch["chapter_id"]) not in audited_chapters
+    )
     return {
         "status": "ok",
         "revisions": revisions,
         "patched_chapters": sorted(patched_chapters),
         "rejected_patch_chapters": sorted(rejected_patch_chapters),
+        "audited_chapters": sorted(audited_chapters),
+        "unaudited_chapters": unaudited_chapters,
         "batches": len(batches),
         "usage": total_usage,
         "duration_seconds": total_seconds,

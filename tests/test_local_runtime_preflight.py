@@ -116,8 +116,6 @@ def test_orchestrator_resume_reloads_env_after_local_runtime_remediation(
         update={"translated_title": "Truyện Thử Nghiệm"}
     )
     atomic_write_yaml(wf.root / "book.yaml", meta)
-    env_file = tmp_path / ".env"
-    env_file.write_text("", encoding="utf-8")
     monkeypatch.delenv("DICH_TRUYEN_LLAMA_MODEL", raising=False)
     monkeypatch.delenv("DICH_TRUYEN_LLAMA_BIN", raising=False)
     monkeypatch.delenv("DICH_TRUYEN_LLAMA_MTP_MODEL", raising=False)
@@ -325,3 +323,98 @@ def test_remediation_resume_preserves_normalized_mtp_overrides(
         out2 = orch2.resume(wf2.root, hybrid_overrides={"llama_mtp_model": "none"})
     assert out2.status == "completed"
     assert seen2 == {"llama_mtp_model": None, "llama_mtp_disabled": True}
+
+
+def test_orchestrator_resume_reloads_env_after_calibration_remediation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from dich_truyen_agent.models import BookMetadata
+    from dich_truyen_agent.orchestrator import book_router
+    from dich_truyen_agent.orchestrator.calibration import (
+        BUNDLED_DEFAULT_CALIBRATION_DIGEST,
+        BUNDLED_DEFAULT_CALIBRATION_RELPATH,
+        resolve_auto_calibration as real_resolve_auto_calibration,
+    )
+    from dich_truyen_agent.orchestrator.models import OrchestratorConfig
+    from dich_truyen_agent.orchestrator.orchestrator import BookOrchestrator
+    from dich_truyen_agent.orchestrator.runners.mock import MockRunner
+    from dich_truyen_agent.storage import atomic_write_yaml, load_yaml_model
+    from orchestrator_support import build_crawl_approved_workspace
+
+    wf = build_crawl_approved_workspace(tmp_path / "cal-remed-book", chapter_count=1)
+    meta = load_yaml_model(wf.root / "book.yaml", BookMetadata).model_copy(
+        update={"translated_title": "Truyện Thử Nghiệm"}
+    )
+    atomic_write_yaml(wf.root / "book.yaml", meta)
+
+    # Start with partial calibration env var (path set, digest missing)
+    monkeypatch.setenv(
+        "DICH_TRUYEN_DIFFICULTY_CALIBRATION",
+        "templates/calibration/does-not-exist.json",
+    )
+    monkeypatch.delenv("DICH_TRUYEN_DIFFICULTY_DIGEST", raising=False)
+
+    cfg = OrchestratorConfig(
+        workspace_root=wf.root,
+        start_at="translate",
+        stop_after="translate",
+        engine="auto",
+        requested_engine="auto",
+        effective_engine=None,
+        seed_chapters=0,
+    )
+    runner = MockRunner()
+
+    def _side_effect(_ws: Path, prompt: str, ctx: dict[str, object]) -> None:
+        if ctx.get("phase") != "chapter_translation":
+            return
+        staged_txt = None
+        for line in prompt.splitlines():
+            if "staged_txt:" in line:
+                staged_txt = Path(line.partition("staged_txt:")[2].strip())
+        if staged_txt:
+            staged_txt.parent.mkdir(parents=True, exist_ok=True)
+            staged_txt.write_text(
+                "# Chương 1: Khởi Đầu\n\n" + ("Nội dung dịch mẫu chuẩn xác.\n" * 5),
+                encoding="utf-8",
+            )
+
+    runner.add_side_effect(_side_effect)
+    orch = BookOrchestrator(runner=runner)
+    out1 = orch.start(cfg)
+    assert out1.status == "paused"
+    assert out1.exit_code == 2
+    assert out1.error_code == "calibration_remediation_required"
+
+    # Clear both env vars and resume: must reload env and succeed with bundled v2130 default
+    monkeypatch.delenv("DICH_TRUYEN_DIFFICULTY_CALIBRATION", raising=False)
+    monkeypatch.delenv("DICH_TRUYEN_DIFFICULTY_DIGEST", raising=False)
+
+    seen_cal: list[dict[str, object]] = []
+
+    def _spy_resolve(config, **kwargs):
+        res = real_resolve_auto_calibration(config, **kwargs)
+        seen_cal.append(res)
+        return res
+
+    monkeypatch.setattr(
+        "dich_truyen_agent.orchestrator.calibration.resolve_auto_calibration",
+        _spy_resolve,
+    )
+    monkeypatch.setattr(
+        book_router,
+        "classify_workspace_source",
+        lambda _root, _anchors, **_kw: {
+            "label": "hard",
+            "prose_count": 1,
+            "margin": 0.9,
+            "confidence": "high",
+        },
+    )
+
+    out2 = orch.resume(wf.root)
+    assert out2.status == "completed"
+    assert len(seen_cal) == 1
+    assert seen_cal[0]["ok"] is True
+    assert seen_cal[0]["calibration_path"] == BUNDLED_DEFAULT_CALIBRATION_RELPATH
+    assert seen_cal[0]["calibration_digest"] == BUNDLED_DEFAULT_CALIBRATION_DIGEST

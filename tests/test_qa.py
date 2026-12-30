@@ -1263,6 +1263,10 @@ def test_archaic_diction_hints_ignores_brackets_and_emits_no_qa_findings():
     )
     st_text = yaml.safe_dump(st, allow_unicode=True)
     assert "ông ta" not in st_text
+    assert "ông ấy" not in st_text
+    assert "bà ấy" not in st_text
     assert "khai mạc" not in st_text
     tr_text = Path(".harness/source/agents/translator.md").read_text(encoding="utf-8")
     assert "ông ta" not in tr_text
+    assert "ông ấy" not in tr_text
+    assert "bà ấy" not in tr_text

@@ -1205,8 +1205,139 @@ def test_failed_retry_does_not_resolve_stale_truncated_chapter_finding(tmp_path:
     )
     assert res["status"] == "ok"
     assert phases == ["final_qa_batch_1", "final_qa_retry_3"]
+    assert res["audited_chapters"] == [1, 2]
+    assert res["unaudited_chapters"] == [3]
     # Chapters 1 and 2 resolved cleanly; chapter 3 MUST remain unresolved
     unresolved_cids = sorted(
         int(f["chapter_id"]) for f in store.list_findings(scope, include_resolved=False)
     )
     assert unresolved_cids == [3]
+
+
+def test_graph_qa_node_stamps_qa_audited_sha256_only_for_audited_chapters(
+    tmp_path: Path,
+):
+    import json
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+
+    from dich_truyen_agent.checkpoints import approve_full_crawl
+    from dich_truyen_agent.models import CrawlReport
+    from dich_truyen_agent.orchestrator import BookOrchestrator
+    from dich_truyen_agent.orchestrator.final_qa import (
+        _format_interleaved_bilingual_with_last_region,
+    )
+    from dich_truyen_agent.orchestrator.models import OrchestratorConfig
+
+    wf = build_crawl_approved_workspace(tmp_path / "graph-audit-stamp", chapter_count=3)
+    cat = load_yaml_model(wf.catalog, ChapterCatalog)
+    st = load_yaml_model(wf.state, BookState).model_copy(
+        update={"easy_revision_managed": True}
+    )
+    expected_last: dict[int, str | None] = {}
+    prov: dict[str, dict[str, object]] = {}
+    for i, ch in enumerate(cat.chapters):
+        raw = f"第{ch.chapter_id}章 山门\n林青走进山门，说道：“不错。”\n"
+        vi = f"# Chương {ch.chapter_id}: Sơn Môn\n\nLâm Thanh bước vào sơn môn.\n"
+        rf = wf.root / "raw" / ch.raw_filename
+        rf.write_text(raw, encoding="utf-8")
+        tf = wf.root / "translations" / ch.translation_filename
+        tf.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_text(tf, vi)
+        st.chapters[i].raw.sha256 = sha256_file(rf)
+        st.chapters[i].translation = StageRecord(
+            status=StageStatus.COMPLETED,
+            canonical_path=f"translations/{ch.translation_filename}",
+            sha256=sha256_file(tf),
+        )
+        _, last_r = _format_interleaved_bilingual_with_last_region(raw, vi)
+        expected_last[ch.chapter_id] = last_r
+        prov[str(ch.chapter_id)] = {
+            "revision": "easy-v2",
+            "promoted_sha256": sha256_file(tf),
+            "is_note": False,
+        }
+    atomic_write_yaml(wf.state, st)
+    approve_full_crawl(wf.root, load_yaml_model(wf.report, CrawlReport))
+    prov_path = wf.root / "reports" / "easy-provenance.json"
+    prov_path.write_text(json.dumps(prov), encoding="utf-8")
+    (wf.root / "reports" / "routing-pointer.json").write_text(
+        json.dumps({"run_id": "run-stamp"}), encoding="utf-8"
+    )
+
+    phases: list[str] = []
+
+    class FakeSession:
+        def send_turn(self, prompt: str, **_kwargs):
+            now = datetime.now(timezone.utc)
+            is_retry = "CHAPTER 3" in prompt and "CHAPTER 1" not in prompt
+            phases.append("final_qa_retry_3" if is_retry else "final_qa_batch_1")
+            if is_retry:
+                return SimpleNamespace(
+                    exit_code=1,
+                    failure_detail="transient_timeout",
+                    started_at=now,
+                    ended_at=now,
+                    data={},
+                )
+            return SimpleNamespace(
+                exit_code=0,
+                failure_detail="",
+                started_at=now,
+                ended_at=now,
+                data={
+                    "response": json.dumps(
+                        {
+                            "chapters": {
+                                "1": {
+                                    "checked_last_region": expected_last[1],
+                                    "defects": [],
+                                    "patches": [],
+                                },
+                                "2": {
+                                    "checked_last_region": expected_last[2],
+                                    "defects": [],
+                                    "patches": [],
+                                },
+                                "3": {
+                                    "checked_last_region": "r1",
+                                    "defects": [],
+                                    "patches": [],
+                                },
+                            }
+                        }
+                    ),
+                    "usage": {
+                        "input_tokens": 50,
+                        "cache_read_tokens": 0,
+                        "output_tokens": 10,
+                    },
+                },
+            )
+
+        def close(self):
+            pass
+
+    class FakeRunner:
+        def open_translation_session(self, **_kwargs):
+            return FakeSession()
+
+    cfg = OrchestratorConfig(
+        workspace_root=wf.root,
+        engine="hybrid",
+        requested_engine="hybrid",
+        effective_engine="hybrid",
+        hybrid_quality_profile="easy",
+        hybrid_quality_revision="easy-v2",
+        start_at="qa",
+        stop_after="qa",
+        auto_approve=True,
+    )
+    orch = BookOrchestrator(runner=FakeRunner())
+    res = orch.start(cfg)
+    assert res.status == "completed"
+    assert phases == ["final_qa_batch_1", "final_qa_retry_3"]
+    updated_prov = json.loads(prov_path.read_text(encoding="utf-8"))
+    assert "qa_audited_sha256" in updated_prov["1"]
+    assert "qa_audited_sha256" in updated_prov["2"]
+    assert "qa_audited_sha256" not in updated_prov["3"]

@@ -34,6 +34,7 @@ from .hybrid_repair import (
 )
 from .hybrid_terms import alias_collisions, review_alias_collisions
 import json
+import logging
 from pathlib import Path
 from typing import Any
 
@@ -1623,6 +1624,11 @@ class HybridTranslationPipeline:
             if is_note and not is_chunked:
                 note_errs = verify_author_note_fidelity(chunk_raw, text, chapter_id=cid)
                 if note_errs:
+                    logging.getLogger(__name__).warning(
+                        "Author note fidelity check failed for chapter %s; escalating: %s",
+                        cid,
+                        note_errs,
+                    )
                     return [], ch_repaired, ch_warnings, True, None
             if not ver.length_ratio_ok or ver.cjk_char_count > 0:
                 return [], ch_repaired, ch_warnings, True, None
