@@ -370,6 +370,7 @@ def test_run_dev_15_v2130_cross_root_reuse_and_4_draft_grading(tmp_path: Path):
 
     src_root = PROJECT_ROOT / ".tmp-bench" / "v2120" / f"_pytest-src-{tmp_path.name}"
     dst_root = PROJECT_ROOT / ".tmp-bench" / "v2130" / f"_pytest-dst-{tmp_path.name}"
+    bad_dst = PROJECT_ROOT / ".tmp-bench" / "v2130" / f"_pytest-bad-{tmp_path.name}"
     try:
         for r in (src_root, dst_root):
             r.mkdir(parents=True, exist_ok=True)
@@ -418,7 +419,6 @@ def test_run_dev_15_v2130_cross_root_reuse_and_4_draft_grading(tmp_path: Path):
         assert ch4_g["full_H"] == ch4_g["selective_H"]
 
         # Corrupt raw SHA on disk -> cross-root reuse MUST reject with ValueError
-        bad_dst = PROJECT_ROOT / ".tmp-bench" / "v2130" / f"_pytest-bad-{tmp_path.name}"
         bad_dst.mkdir(parents=True, exist_ok=True)
         (bad_dst / "calibration.json").write_text(
             json.dumps(
@@ -444,8 +444,300 @@ def test_run_dev_15_v2130_cross_root_reuse_and_4_draft_grading(tmp_path: Path):
                 suite_name="v2130",
                 reuse_baselines_from=src_root,
             )
-        shutil.rmtree(bad_dst, ignore_errors=True)
     finally:
-        for r in (src_root, dst_root):
+        for r in (src_root, dst_root, bad_dst):
             if r.exists():
                 shutil.rmtree(r, ignore_errors=True)
+
+
+def test_decide_book_route_v2130_fails_closed_on_malformed_source_review_json(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from tools.hybrid_benchmark.v2120 import live_runner
+
+    books = tmp_path / "books"
+    bdir = books / SHU_SHI
+    (bdir / "raw").mkdir(parents=True)
+    (bdir / "translations").mkdir(parents=True)
+    (bdir / "checkpoints" / "glossary-snapshots").mkdir(parents=True)
+    (bdir / "book.yaml").write_text(
+        yaml.safe_dump(
+            {"schema_version": 1, "book_slug": SHU_SHI, "title": "术师手册"},
+            allow_unicode=True,
+        ),
+        encoding="utf-8",
+    )
+    (bdir / "style.yaml").write_text("name: tien_hiep\n", encoding="utf-8")
+
+    cat_rows, st_rows = [], []
+    for cid in (*range(1, 9), 890, 891, 892, 893, 894):
+        rf = bdir / "raw" / f"chuong-{cid:04d}.txt"
+        tf = bdir / "translations" / f"chuong-{cid:04d}.txt"
+        rf.write_text(f"第{cid}章\n正文测试内容。", encoding="utf-8")
+        tf.write_text(f"# Chương {cid}: Test\n\nNội dung.", encoding="utf-8")
+        cat_rows.append(
+            {
+                "chapter_id": cid,
+                "original_title": f"C{cid}",
+                "raw_filename": rf.name,
+                "translation_filename": tf.name,
+            }
+        )
+        st_rows.append(
+            {
+                "chapter_id": cid,
+                "raw": {"status": "completed", "sha256": sha256_file(rf)},
+                "translation": {"status": "completed", "sha256": sha256_file(tf)},
+            }
+        )
+    (bdir / "chapters.yaml").write_text(
+        yaml.safe_dump({"schema_version": 1, "chapters": cat_rows}), encoding="utf-8"
+    )
+    (bdir / "state.yaml").write_text(
+        yaml.safe_dump({"schema_version": 1, "chapters": st_rows}), encoding="utf-8"
+    )
+    (bdir / "checkpoints" / "glossary-snapshots" / "chapter-0003.yaml").write_text(
+        yaml.safe_dump({"schema_version": 1, "terms": {}}), encoding="utf-8"
+    )
+
+    monkeypatch.setattr(
+        live_runner,
+        "classify",
+        lambda _w, _a: {
+            "label": "uncertain",
+            "score": 12.25,
+            "prose_count": 120,
+            "ood": {"triggered": True, "reasons": ["transliteration_dots"]},
+        },
+    )
+
+    phases: list[str] = []
+
+    def fake_agy(_prompt: str, *, model: str, phase: str):
+        phases.append(phase)
+        if phase.startswith("probe_"):
+            raise AssertionError("probe must not run on malformed source_review JSON")
+        return (
+            "not valid json at all",
+            {"input_tokens": 100, "cache_read_tokens": 0, "output_tokens": 15},
+            0.05,
+        )
+
+    class _FailLocal:
+        def _chat_complete(self, *_a, **_kw):
+            raise AssertionError("local GPU must not be called on malformed JSON")
+
+    res = _decide_book_route(
+        books,
+        SHU_SHI,
+        [
+            {
+                "key": "ss_cross_ood",
+                "book": SHU_SHI,
+                "group": "cross",
+                "start": 890,
+                "end": 894,
+                "predecessor": 889,
+                "snapshot": 860,
+            }
+        ],
+        anchors={"digest": "d", "feature_version": "v2130-features-v1"},
+        locks={"eval_open": True, "freeze_digest": "f"},
+        agy_call=fake_agy,
+        local=_FailLocal(),
+        models={"escalation": "gemini-4-neon-medium", "global": "gemini-4-neon-high"},
+        suite_name="v2130",
+        out_root=tmp_path / "bench",
+        use_orchestrator=False,
+    )
+    assert res["router_choice"] == "agy"
+    assert res["source_review"] == {
+        "status": "error",
+        "reason": "malformed_source_review_json",
+    }
+    assert res["probe_verdict"] is None
+    assert phases == [f"source_review_{SHU_SHI}"]
+
+
+def test_decide_book_route_v2130_probe_uses_llama_cfg_and_deterministic_is_note(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from tools.hybrid_benchmark.v2120 import live_runner
+
+    books = tmp_path / "books"
+    bdir = books / SHU_SHI
+    (bdir / "raw").mkdir(parents=True)
+    (bdir / "translations").mkdir(parents=True)
+    (bdir / "checkpoints" / "glossary-snapshots").mkdir(parents=True)
+    (bdir / "book.yaml").write_text(
+        yaml.safe_dump(
+            {"schema_version": 1, "book_slug": SHU_SHI, "title": "术师手册"},
+            allow_unicode=True,
+        ),
+        encoding="utf-8",
+    )
+    (bdir / "style.yaml").write_text("name: tien_hiep\n", encoding="utf-8")
+
+    cat_rows, st_rows = [], []
+    for cid in (*range(1, 9), 890, 891, 892, 893, 894):
+        rf = bdir / "raw" / f"chuong-{cid:04d}.txt"
+        tf = bdir / "translations" / f"chuong-{cid:04d}.txt"
+        rf.write_text(
+            "请假条\n今天休息。" if cid == 6 else f"第{cid}章\n亚修推开学院大门。",
+            encoding="utf-8",
+        )
+        tf.write_text(f"# Chương {cid}: Test\n\nÁ Tu đẩy cửa.", encoding="utf-8")
+        cat_rows.append(
+            {
+                "chapter_id": cid,
+                "original_title": f"C{cid}",
+                "raw_filename": rf.name,
+                "translation_filename": tf.name,
+            }
+        )
+        st_rows.append(
+            {
+                "chapter_id": cid,
+                "raw": {"status": "completed", "sha256": sha256_file(rf)},
+                "translation": {"status": "completed", "sha256": sha256_file(tf)},
+            }
+        )
+    (bdir / "chapters.yaml").write_text(
+        yaml.safe_dump({"schema_version": 1, "chapters": cat_rows}), encoding="utf-8"
+    )
+    (bdir / "state.yaml").write_text(
+        yaml.safe_dump({"schema_version": 1, "chapters": st_rows}), encoding="utf-8"
+    )
+    (bdir / "checkpoints" / "glossary-snapshots" / "chapter-0003.yaml").write_text(
+        yaml.safe_dump({"schema_version": 1, "terms": {}}), encoding="utf-8"
+    )
+
+    monkeypatch.setattr(
+        live_runner,
+        "classify",
+        lambda _w, _a: {"label": "uncertain", "score": 12.25, "prose_count": 120},
+    )
+
+    captured_cfg: dict[str, object] = {}
+
+    class _FakeOrch:
+        def start(self, cfg):
+            captured_cfg["llama_url"] = cfg.llama_url
+            captured_cfg["llama_model"] = cfg.llama_model
+            for cid in range(4, 9):
+                tf = cfg.workspace_root / "translations" / f"chuong-{cid:04d}.txt"
+                tf.write_text(f"# Chương {cid}: T\n\nDraft.", encoding="utf-8")
+            return SimpleNamespace(status="completed")
+
+    monkeypatch.setattr(live_runner, "BookOrchestrator", _FakeOrch)
+
+    captured_rows: list[dict] = []
+    import dich_truyen_agent.orchestrator.book_router as book_router
+
+    orig_eval = book_router.evaluate_probe_results
+
+    def _spy_eval(rows):
+        captured_rows.extend(rows)
+        return orig_eval(rows)
+
+    monkeypatch.setattr(book_router, "evaluate_probe_results", _spy_eval)
+
+    def fake_agy(_prompt: str, *, model: str, phase: str):
+        if phase.startswith("source_review_"):
+            return (
+                json.dumps({"role": "source", "label": "uncertain"}),
+                {"input_tokens": 50, "cache_read_tokens": 0, "output_tokens": 10},
+                0.05,
+            )
+        cid = int(phase.rsplit("ch", 1)[1])
+        return (
+            json.dumps(
+                {
+                    "role": "probe",
+                    "chapter_id": cid,
+                    "local_score": 8.0,
+                    "hybrid_score": 8.5,
+                    "final_errors": 0,
+                    "note_passed": True,
+                    "is_note": False,  # intentionally wrong model flag
+                }
+            ),
+            {"input_tokens": 50, "cache_read_tokens": 0, "output_tokens": 10},
+            0.05,
+        )
+
+    res = _decide_book_route(
+        books,
+        SHU_SHI,
+        [
+            {
+                "key": "ss_cross_ood",
+                "book": SHU_SHI,
+                "group": "cross",
+                "start": 890,
+                "end": 894,
+                "predecessor": 889,
+                "snapshot": 860,
+            }
+        ],
+        anchors={"digest": "d", "feature_version": "v2130-features-v1"},
+        locks={"eval_open": True, "freeze_digest": "f"},
+        agy_call=fake_agy,
+        local=SimpleNamespace(),
+        models={
+            "escalation": "gemini-4-neon-medium",
+            "global": "gemini-4-neon-high",
+            "translation": "gemini-helium-medium",
+        },
+        suite_name="v2130",
+        out_root=tmp_path / "bench",
+        use_orchestrator=True,
+        llama_cfg={"base_url": "http://127.0.0.1:9999", "llama_model": None},
+    )
+    assert captured_cfg["llama_url"] == "http://127.0.0.1:9999"
+    assert captured_cfg["llama_model"] is None
+    assert res["probe_verdict"] is not None
+    by_cid = {r["chapter_id"]: r for r in captured_rows}
+    assert by_cid[6]["is_note"] is True
+    assert by_cid[4]["is_note"] is False
+
+
+def test_cli_blocks_suite_manifest_mismatch(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+):
+    from tools.hybrid_benchmark.v2120.cli import main
+    from tools.hybrid_benchmark.v2120.manifest import manifest_digest
+
+    root = tmp_path / "bench-mismatch"
+    root.mkdir(parents=True)
+    (root / "manifest.json").write_text(
+        json.dumps({"manifest_digest": manifest_digest("v2120")}), encoding="utf-8"
+    )
+    (root / "calibration.json").write_text(
+        json.dumps({"separates_anchors": True, "digest": "cal-d"}), encoding="utf-8"
+    )
+    (root / "freeze.json").write_text(
+        json.dumps(
+            {
+                "freeze_digest": "fz-1",
+                "manifest_digest": manifest_digest("v2120"),
+            }
+        ),
+        encoding="utf-8",
+    )
+    (root / "locks.json").write_text(
+        json.dumps(
+            {
+                "eval_open": True,
+                "continuous_open": True,
+                "freeze_digest": "fz-1",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    for stage in ("dev", "eval", "continuous"):
+        rc = main(["--root", str(root), "--suite", "v2130", stage])
+        out = json.loads(capsys.readouterr().out.strip())
+        assert rc == 3, stage
+        assert out == {"status": "blocked", "error_code": "suite_manifest_mismatch"}

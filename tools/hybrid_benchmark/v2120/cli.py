@@ -17,6 +17,7 @@ from tools.hybrid_benchmark.v2120.evidence import digest
 from tools.hybrid_benchmark.v2120.lifecycle import freeze, release, require_open
 from tools.hybrid_benchmark.v2120.manifest import (
     SEALED_CONTINUOUS_RANGE,
+    VALID_SUITES,
     authorize_read,
     manifest_digest,
     suite,
@@ -37,6 +38,16 @@ def _load_locks(root: Path) -> dict[str, Any]:
         if fz.get("freeze_digest"):
             locks.setdefault("freeze_digest", fz["freeze_digest"])
     return locks
+
+
+def _check_manifest_match(meta_path: Path, suite_name: str) -> bool:
+    if not meta_path.is_file():
+        return True
+    data = json.loads(meta_path.read_text(encoding="utf-8"))
+    recorded = data.get("manifest_digest")
+    if recorded and recorded != manifest_digest(suite_name):
+        return False
+    return True
 
 
 def _safe_root(root: Path) -> Path:
@@ -162,12 +173,12 @@ def _stage_offline_check(root: Path, suite_name: str = "v2120") -> dict[str, Any
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="tools.hybrid_benchmark.v2120.cli",
-        description="Isolated v2.12.0 benchmark acceptance CLI",
+        description="Isolated v2.12/v2.13 benchmark acceptance CLI",
     )
     parser.add_argument("--root", type=Path, required=True)
     parser.add_argument(
         "--suite",
-        choices=("v2120", "v2130"),
+        choices=VALID_SUITES,
         default="v2120",
         help="Benchmark slice suite",
     )
@@ -238,6 +249,13 @@ def main(argv: list[str] | None = None) -> int:
         locks = _load_locks(root)
 
         if stage == "dev":
+            if not _check_manifest_match(root / "manifest.json", args.suite):
+                print(
+                    json.dumps(
+                        {"status": "blocked", "error_code": "suite_manifest_mismatch"}
+                    )
+                )
+                return 3
             if not (root / "calibration.json").is_file():
                 print(
                     json.dumps(
@@ -361,6 +379,13 @@ def main(argv: list[str] | None = None) -> int:
             except PermissionError as err:
                 print(json.dumps({"status": "blocked", "error": str(err)}))
                 return 3
+            if not _check_manifest_match(root / "freeze.json", args.suite):
+                print(
+                    json.dumps(
+                        {"status": "blocked", "error_code": "suite_manifest_mismatch"}
+                    )
+                )
+                return 3
             if not getattr(args, "confirm_gpu", False):
                 print(
                     json.dumps(
@@ -406,6 +431,13 @@ def main(argv: list[str] | None = None) -> int:
                     require_open("continuous", locks)
             except PermissionError as err:
                 print(json.dumps({"status": "blocked", "error": str(err)}))
+                return 3
+            if not _check_manifest_match(root / "freeze.json", args.suite):
+                print(
+                    json.dumps(
+                        {"status": "blocked", "error_code": "suite_manifest_mismatch"}
+                    )
+                )
                 return 3
             if not getattr(args, "confirm_gpu", False):
                 print(

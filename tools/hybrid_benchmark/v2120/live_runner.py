@@ -1971,6 +1971,8 @@ def _decide_book_route(
     suite_name: str = "v2120",
     out_root: Path | None = None,
     use_orchestrator: bool = False,
+    llama_cfg: dict[str, Any] | None = None,
+    env_file: Path | None = None,
 ) -> dict[str, Any]:
     """Compute pre-score difficulty classification and optional probe decision."""
     bdir = Path(books) / book
@@ -2061,7 +2063,27 @@ def _decide_book_route(
         sr_tok = inclusive_tokens(sr_u)
         if sr_tok is not None:
             probe_tok += sr_tok
-        source_review = _parse_json_from_text(sr_txt) or {}
+        parsed_sr = _parse_json_from_text(sr_txt)
+        if not isinstance(parsed_sr, dict) or parsed_sr.get("label") not in (
+            "easy",
+            "hard",
+            "uncertain",
+        ):
+            return {
+                "book": book,
+                "classification_label": label,
+                "score": cls_out.get("score"),
+                "router_choice": "agy",
+                "probe_tokens": probe_tok,
+                "probe_seconds": round(probe_sec, 2),
+                "ood": ood_info,
+                "source_review": {
+                    "status": "error",
+                    "reason": "malformed_source_review_json",
+                },
+                "probe_verdict": None,
+            }
+        source_review = parsed_sr
         if source_review.get("insufficient_data") or (
             source_review.get("label") == "hard"
             and source_review.get("confidence") == "high"
@@ -2172,18 +2194,19 @@ def _decide_book_route(
                 probe_branch = _prepare_orchestrator_branch_clone(
                     probe_raw_ws, probe_clone_root / "branch-easy"
                 )
-                llama_url = (
-                    getattr(local, "base_url", None)
-                    or OrchestratorConfig.resolve_hybrid_settings(
-                        explicit_engine="hybrid", explicit_quality_profile="easy"
-                    )["llama_url"]
+                resolved_llama_cfg = (
+                    llama_cfg
+                    if llama_cfg is not None
+                    else (
+                        _load_llama_settings(env_file) if env_file is not None else {}
+                    )
                 )
-                llama_model = (
-                    getattr(local, "llama_model", None)
-                    or OrchestratorConfig.resolve_hybrid_settings(
-                        explicit_engine="hybrid", explicit_quality_profile="easy"
-                    )["llama_model"]
+                llama_url = getattr(local, "base_url", None) or resolved_llama_cfg.get(
+                    "base_url"
                 )
+                llama_model = getattr(
+                    local, "llama_model", None
+                ) or resolved_llama_cfg.get("llama_model")
                 out_p = BookOrchestrator().start(
                     OrchestratorConfig(
                         run_id=str(uuid4()),
@@ -2200,8 +2223,10 @@ def _decide_book_route(
                         global_model=models["global"],
                         translation_model=models["translation"],
                         escalation_model=models["escalation"],
-                        llama_url=str(llama_url),
-                        llama_model=str(llama_model),
+                        llama_url=str(llama_url)
+                        if llama_url
+                        else "http://127.0.0.1:1235",
+                        llama_model=str(llama_model) if llama_model else None,
                         llama_autostart=False,
                     )
                 )
@@ -2296,6 +2321,7 @@ def _decide_book_route(
                     if tok is not None:
                         probe_tok += tok
                     parsed = _parse_json_from_text(txt) or {}
+                    is_note = is_runtime_author_note(raw_p)
                     probe_rows.append(
                         {
                             "chapter_id": cid,
@@ -2303,7 +2329,7 @@ def _decide_book_route(
                             "hybrid_score": parsed.get("hybrid_score"),
                             "final_errors": int(parsed.get("final_errors") or 0),
                             "note_passed": bool(parsed.get("note_passed", True)),
-                            "is_note": bool(parsed.get("is_note", False)),
+                            "is_note": is_note,
                         }
                     )
                 probe_verdict = evaluate_probe_results(probe_rows)
@@ -3014,6 +3040,7 @@ def run_eval_and_cross(
                     suite_name=suite_name,
                     out_root=out_root,
                     use_orchestrator=use_orchestrator,
+                    llama_cfg=llama_cfg,
                 )
         atomic_write_text(
             rd_path, json.dumps(router_decisions, indent=2, sort_keys=True)
