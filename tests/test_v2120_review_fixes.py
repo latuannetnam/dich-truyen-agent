@@ -586,8 +586,8 @@ def test_local_window_glossary_mining_subbatches_and_splits_on_overflow(
     class _FakeLlamaRunner:
         def extract_glossary_local(self, *, chapter_id, candidates, max_tokens, **_kw):
             call_sizes.append(len(candidates))
-            assert len(candidates) <= 40
-            if len(candidates) == 40 and len(call_sizes) == 1:
+            assert len(candidates) <= 80
+            if len(candidates) == 80 and len(call_sizes) == 1:
                 raise LlamaContextOverflowError("simulated overflow")
             return (
                 {},
@@ -625,8 +625,8 @@ def test_local_window_glossary_mining_subbatches_and_splits_on_overflow(
         llama_runner=_FakeLlamaRunner(),
     )
     pipe._maybe_mine_local_window(cat, st, 1)
-    # 95 -> [40 -> overflow split (20, 20), 40, 15]
-    assert call_sizes == [40, 20, 20, 40, 15]
+    # 95 -> [80 -> overflow split (40, 40), 15]
+    assert call_sizes == [80, 40, 40, 15]
     assert pipe.hs["glossary_windows_mined"]["windows"] == 1
     assert pipe.hs["glossary_windows_mined"]["candidates_sent"] == 95
     assert (run_dir / "glossary-windows.json").is_file()

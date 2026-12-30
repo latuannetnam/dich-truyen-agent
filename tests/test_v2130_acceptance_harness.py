@@ -991,3 +991,177 @@ def test_run_slices_stage_v2131_single_pass_calls_orchestrator_once(
     finally:
         if stage_dir.exists():
             shutil.rmtree(stage_dir, ignore_errors=True)
+
+
+@pytest.mark.parametrize(
+    ("pending_approval", "error_code", "should_raise"),
+    [
+        (None, "weekly_quota_floor_breached", True),
+        ("qa_approval", None, False),
+    ],
+)
+def test_run_slices_stage_v2131_single_pass_paused_handling(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pending_approval: str | None,
+    error_code: str | None,
+    should_raise: bool,
+):
+    from hashlib import sha256
+    import shutil
+
+    from tools.hybrid_benchmark.v2120 import live_runner
+    from tools.hybrid_benchmark.v2120.workspace import PROJECT_ROOT
+
+    books = tmp_path / "books"
+    bdir = books / SHU_SHI
+    (bdir / "raw").mkdir(parents=True)
+    (bdir / "translations").mkdir(parents=True)
+    (bdir / "checkpoints" / "glossary-snapshots").mkdir(parents=True)
+    (bdir / "book.yaml").write_text(
+        yaml.safe_dump(
+            {"schema_version": 1, "book_slug": SHU_SHI, "title": "术师手册"},
+            allow_unicode=True,
+        ),
+        encoding="utf-8",
+    )
+    (bdir / "style.yaml").write_text("name: tien_hiep\n", encoding="utf-8")
+
+    cat_rows, st_rows = [], []
+    for cid in (1049, 1050, 1051):
+        rf = bdir / "raw" / f"chuong-{cid:04d}.txt"
+        tf = bdir / "translations" / f"chuong-{cid:04d}.txt"
+        rf.write_text(f"第{cid}章\n正文测试。", encoding="utf-8")
+        tf.write_text(f"# Chương {cid}: T\n\nNội dung.", encoding="utf-8")
+        cat_rows.append(
+            {
+                "chapter_id": cid,
+                "original_title": f"C{cid}",
+                "raw_filename": rf.name,
+                "translation_filename": tf.name,
+            }
+        )
+        st_rows.append(
+            {
+                "chapter_id": cid,
+                "raw": {"status": "completed", "sha256": sha256_file(rf)},
+                "translation": {"status": "completed", "sha256": sha256_file(tf)},
+            }
+        )
+    (bdir / "chapters.yaml").write_text(
+        yaml.safe_dump({"schema_version": 1, "chapters": cat_rows}), encoding="utf-8"
+    )
+    (bdir / "state.yaml").write_text(
+        yaml.safe_dump({"schema_version": 1, "chapters": st_rows}), encoding="utf-8"
+    )
+    (bdir / "checkpoints" / "glossary-snapshots" / "chapter-1020.yaml").write_text(
+        yaml.safe_dump({"schema_version": 1, "terms": {}}), encoding="utf-8"
+    )
+
+    class _FakeOrch:
+        def start(self, cfg):
+            snap_dir = (
+                cfg.workspace_root
+                / "reports"
+                / "runs"
+                / cfg.run_id
+                / "pre_qa_snapshots"
+            )
+            snap_dir.mkdir(parents=True, exist_ok=True)
+            prov = {}
+            for cid in (1050, 1051):
+                pre = f"# Chương {cid}: T\n\nPre {cid}."
+                post = f"# Chương {cid}: T\n\nPost {cid}."
+                (
+                    cfg.workspace_root / "translations" / f"chuong-{cid:04d}.txt"
+                ).write_text(post, encoding="utf-8", newline="\n")
+                if cfg.hybrid_quality_profile == "easy":
+                    (snap_dir / f"ch-{cid:04d}.txt").write_text(
+                        pre, encoding="utf-8", newline="\n"
+                    )
+                    prov[str(cid)] = {
+                        "revision": "easy-v2",
+                        "promoted_sha256": sha256(pre.encode("utf-8")).hexdigest(),
+                        "is_note": False,
+                    }
+            if prov:
+                (cfg.workspace_root / "reports" / "easy-provenance.json").write_text(
+                    json.dumps(prov), encoding="utf-8"
+                )
+                return SimpleNamespace(
+                    status="paused",
+                    pending_approval=pending_approval,
+                    error_code=error_code,
+                    error_message=error_code,
+                )
+            return SimpleNamespace(
+                status="completed",
+                pending_approval=None,
+                error_code=None,
+                error_message=None,
+            )
+
+    monkeypatch.setattr(live_runner, "BookOrchestrator", _FakeOrch)
+
+    def fake_agy(prompt: str, *, model: str, phase: str):
+        u = {"input_tokens": 100, "cache_read_tokens": 0, "output_tokens": 20}
+        if phase.startswith("blind_"):
+            cands = json.loads(
+                prompt.split("<candidates>\n")[1].split("\n</candidates>")[0]
+            )
+            rating = {
+                "values": [8.5] * 5,
+                "errors": 0,
+                "findings": [],
+                "brackets_ok": True,
+            }
+            return json.dumps({"ratings": {k: rating for k in cands}}), u, 0.01
+        return json.dumps({"label": "prose"}), u, 0.01
+
+    stage_dir = PROJECT_ROOT / ".tmp-bench" / "v2131" / f"_pytest-sp-p-{tmp_path.name}"
+    try:
+        kwargs = dict(
+            stage_dir=stage_dir,
+            specs=[
+                {
+                    "key": "ss_cross_v3",
+                    "book": SHU_SHI,
+                    "group": "cross",
+                    "start": 1050,
+                    "end": 1051,
+                    "predecessor": 1049,
+                    "snapshot": 1020,
+                    "notes": (),
+                }
+            ],
+            books=books,
+            locks={"eval_open": True, "freeze_digest": "f"},
+            models={
+                "global": "gemini-4-neon-high",
+                "translation": "gemini-helium-medium",
+                "escalation": "gemini-4-neon-medium",
+            },
+            llama_cfg={
+                "base_url": "http://127.0.0.1:1235",
+                "llama_model": None,
+                "hybrid_glossary_mode": "local",
+            },
+            mgr=SimpleNamespace(
+                is_healthy=lambda: True, start=lambda: None, stop=lambda: None
+            ),
+            local=SimpleNamespace(),
+            agy_call=fake_agy,
+            use_orchestrator=True,
+            seed_prefix="v2131-test",
+            presealed_labels={"ss_cross_v3": {1050: "prose", 1051: "prose"}},
+            suite_name="v2131",
+        )
+        if should_raise:
+            with pytest.raises(RuntimeError, match="easy translate\\+qa failed"):
+                live_runner._run_slices_stage(**kwargs)
+        else:
+            per_slice, _, _ = live_runner._run_slices_stage(**kwargs)
+            assert per_slice["ss_cross_v3"]["complete"] is True
+    finally:
+        if stage_dir.exists():
+            shutil.rmtree(stage_dir, ignore_errors=True)

@@ -236,7 +236,7 @@ def test_run_dev_15_mocked_and_stops_owned_server(tmp_path: Path):
         assert res["selective"]["complete"] is True
         assert res["full"]["complete"] is True
         assert res["selective"]["hybrid"] == 8.5
-        assert res["selective"]["cost_ratio"] == 0.075
+        assert res["selective"]["cost_ratio"] == 0.1
         assert res["winning_mode"] in ("selective", "none")
         assert (bench_root / "dev_metrics.json").is_file()
         saved = json.loads(
@@ -723,14 +723,14 @@ def test_unified_dev_15_runs_batched_final_qa_without_gemma_self_audit(tmp_path:
         )
         # Gemma self-audit retired (0 calls!)
         assert gemma_audit_calls == 0
-        # Balanced 3-ch/7.5k + 2-ch/6.8k batches across 3 slices (2 + 2 + 2 = 6 batches, < 15 per-chapter)
-        assert len(batch_qa_phases) == 6
+        # 2-ch QA batching across 3 slices (3 + 3 + 2 = 8 batches, < 15 per-chapter)
+        assert len(batch_qa_phases) == 8
         h4 = (bench_root / "dev" / "private" / "selective" / "ch-0004-H.txt").read_text(
             encoding="utf-8"
         )
         assert "Hắn không đồng ý." in h4
         assert res["selective"]["complete"] is True
-        assert res["selective"]["cost_ratio"] == 0.06
+        assert res["selective"]["cost_ratio"] == 0.08
         assert res["selective"]["hybrid"] == 8.5
         assert res["selective"]["errors"] == 0
     finally:

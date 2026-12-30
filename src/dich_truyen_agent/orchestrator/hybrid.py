@@ -1700,6 +1700,7 @@ class HybridTranslationPipeline:
                         not cand_errs
                         and cand_ver.length_ratio_ok
                         and cand_ver.cjk_char_count == 0
+                        and "YÊU CẦU SỬA LỖI BẮT BUỘC" not in cand_text
                     ):
                         text = cand_text
                         ver = cand_ver

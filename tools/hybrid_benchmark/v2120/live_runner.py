@@ -1422,8 +1422,18 @@ def run_dev_15(
                         )
                     )
                     wall_e = time.monotonic() - t0_e
-                    if out_e.status not in ("completed", "paused") and not (
-                        out_e.status == "blocked" and out_e.error_code == "needs_repair"
+                    _ok_paused = (
+                        out_e.status == "paused"
+                        and out_e.pending_approval == "qa_approval"
+                        and not out_e.error_code
+                    )
+                    if (
+                        out_e.status != "completed"
+                        and not _ok_paused
+                        and not (
+                            out_e.status == "blocked"
+                            and out_e.error_code == "needs_repair"
+                        )
                     ):
                         raise RuntimeError(
                             f"BookOrchestrator easy translate+qa failed on {spec['key']}: {out_e.status} ({out_e.error_message})"
@@ -2740,9 +2750,18 @@ def _run_slices_stage(
                             )
                         )
                         wall_e = time.monotonic() - t0
-                        if out_e.status not in ("completed", "paused") and not (
-                            out_e.status == "blocked"
-                            and out_e.error_code == "needs_repair"
+                        _ok_paused = (
+                            out_e.status == "paused"
+                            and out_e.pending_approval == "qa_approval"
+                            and not out_e.error_code
+                        )
+                        if (
+                            out_e.status != "completed"
+                            and not _ok_paused
+                            and not (
+                                out_e.status == "blocked"
+                                and out_e.error_code == "needs_repair"
+                            )
                         ):
                             raise RuntimeError(
                                 f"easy translate+qa failed on {skey}: {out_e.status}"
