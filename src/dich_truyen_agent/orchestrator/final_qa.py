@@ -870,6 +870,9 @@ def format_interleaved_bilingual_chapter(raw: str, vi: str) -> str:
     return _format_interleaved_bilingual_with_last_region(raw, vi)[0]
 
 
+OUTLIER_DEFECT_THRESHOLD = 6
+
+
 def _is_outlier_chapter(
     raw: str,
     vi: str,
@@ -879,19 +882,13 @@ def _is_outlier_chapter(
     had_patches: bool,
     validated: str | None,
 ) -> bool:
-    if len(defects) >= 3:
-        return True
-    if any(
-        isinstance(d, dict)
-        and str(d.get("code") or "").strip() == "bracket_payload_error"
-        for d in defects
-    ):
-        return True
     if _has_bracket_deficit(raw, vi):
         return True
     if dropped_count > 0:
         return True
-    return bool(had_patches and validated is None)
+    if had_patches and validated is None:
+        return True
+    return len(defects) >= OUTLIER_DEFECT_THRESHOLD
 
 
 def _build_bilingual_qa_prompt(

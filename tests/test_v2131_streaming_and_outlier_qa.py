@@ -97,6 +97,21 @@ def test_audit_easy_batch_in_memory_genre_prompt_2ch_retry_and_outlier_pass2():
                                     "line": 3,
                                     "source_ids": ["s1"],
                                 },
+                                {
+                                    "code": "negation_flip",
+                                    "line": 3,
+                                    "source_ids": ["s1"],
+                                },
+                                {
+                                    "code": "wrong_canonical_name",
+                                    "line": 3,
+                                    "source_ids": ["s1"],
+                                },
+                                {
+                                    "code": "major_omission_or_hallucination",
+                                    "line": 3,
+                                    "source_ids": ["s1"],
+                                },
                             ],
                             "patches": [{"line": 3, "text": "Hắn cầm 3 khẩu súng."}],
                         }
@@ -279,7 +294,7 @@ def test_outlier_pass2_triggers_on_bracket_deficit_and_dropped_patch_not_clean_c
                                 {"line": 4, "text": "Vẫn còn 汉字 sót lại."},
                             ],
                         },
-                        # Ch 4: 1 valid defect and 1 valid patch -> non-outlier -> MUST NOT trigger Pass 2
+                        # Ch 4: 3 valid defects cleanly patched (no bracket deficit, dropped=0) -> MUST NOT trigger Pass 2
                         "4": {
                             "checked_last_region": last_r[4],
                             "defects": [
@@ -287,7 +302,17 @@ def test_outlier_pass2_triggers_on_bracket_deficit_and_dropped_patch_not_clean_c
                                     "code": "negation_flip",
                                     "line": 3,
                                     "source_ids": ["s1"],
-                                }
+                                },
+                                {
+                                    "code": "major_mistranslation",
+                                    "line": 3,
+                                    "source_ids": ["s1"],
+                                },
+                                {
+                                    "code": "role_reversal",
+                                    "line": 3,
+                                    "source_ids": ["s1"],
+                                },
                             ],
                             "patches": [{"line": 3, "text": "Hắn không đồng ý."}],
                         },
