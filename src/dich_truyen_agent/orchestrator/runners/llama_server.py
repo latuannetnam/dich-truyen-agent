@@ -258,6 +258,10 @@ def _load_shared_craft_rules() -> str:
         "- Khóa nhất quán cặp đại từ xưng hô đối thoại và ngôi kể (`narrator_pronoun`, `dialogue_pronouns`) "
         "theo đúng vai vế từ `prev_tail` và `glossary`; cấm dùng `rejected_aliases`; truyện cổ trang/tiên hiệp "
         "tuyệt đối cấm đại từ hiện đại (`tôi`, `chúng tôi`, `bọn tôi`, `anh ấy`, `cô ấy`, `anh ta`, `cô ta`, `cậu ta`, `cậu ấy`).\n"
+        "- Với văn phong cổ trang (`tone: archaic`), hạn chế liên từ convertese `bất quá` "
+        "(ưu tiên `có điều`, `nhưng`, `chỉ là`), tránh từ hành chính hiện đại (`khai mạc`, "
+        "`suất tuyển dụng`, `nhân viên`) trong mạch kể nghiêm túc, và dịch sát sắc thái từ "
+        "võ học/sinh hoạt cổ (`劲装` → `võ phục gọn gàng`, `寮舍` → `lều xá` / `phòng xá`).\n"
         '- Lời thoại luôn dùng cặp ngoặc kép cong mở–đóng `“...”` đầy đủ, không trộn ngoặc thẳng `"`, '
         "không sót chữ Hán, không chú thích song ngữ hay từ nối tiếng Anh."
     )
@@ -1270,6 +1274,7 @@ class LlamaServerRunner:
             "và loại bỏ từ thường. KHÔNG sửa term cũ. CHỈ xuất JSON:\n"
             '{"accepted": {"<CJK>": {"translation": "<VN>", "category": "character|sect|location|item|cultivation|other", '
             '"narrator_pronoun": "<tùy chọn>", "dialogue_pronouns": "<tùy chọn>"}}, "rejected": ["<CJK>"]}'
+            " Với tên riêng ngoại lai có dấu `·`, giữ nhất quán cách phiên âm tiếng Việt theo glossary."
         )
         if balanced:
             system_prompt += (

@@ -12,6 +12,7 @@ from .easy_prompt import (
     is_runtime_author_note,
     plan_easy,
     render_easy_span,
+    verify_author_note_fidelity,
 )
 from .easy_terms import sanitize_archaic_pronoun_fields
 from .hybrid_budget import is_cut
@@ -1619,6 +1620,10 @@ class HybridTranslationPipeline:
                         self.hs["local_chunks"]["repaired"] += 1
                         ch_repaired += 1
 
+            if is_note and not is_chunked:
+                note_errs = verify_author_note_fidelity(chunk_raw, text, chapter_id=cid)
+                if note_errs:
+                    return [], ch_repaired, ch_warnings, True, None
             if not ver.length_ratio_ok or ver.cjk_char_count > 0:
                 return [], ch_repaired, ch_warnings, True, None
             text, replaced = replace_residual_multiword_rejected_aliases(

@@ -56,7 +56,7 @@ Call `view_file` simultaneously on `style_path` (when provided on Turn 1), `raw_
      [Chinese Term]:
        translation: "[Vietnamese Mapping]"
        category: "[character|sect|location|item|cultivation|other]"
-       narrator_pronoun: "[Required when category=character: e.g. hắn | ông ta | lão | nàng | nó]"
+       narrator_pronoun: "[Required when category=character: e.g. hắn | ông ấy | lão | nàng | nó]"
        dialogue_pronouns: "[Recommended when character speaks: e.g. với <Chính>: ta - ngươi]"
        note: "[Optional context]"
      ```

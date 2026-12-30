@@ -201,3 +201,55 @@ def test_dedup_leading_chapter_headers_collapses_duplicate_notice_title_only():
     # Non-identical normal lines are untouched
     normal = "林青推开房门。\n屋外大雪纷飞。"
     assert dedup_leading_chapter_headers(normal) == normal
+
+
+def test_foreign_middle_dot_terms_are_required_and_notes_keep_matching_glossary():
+    from dich_truyen_agent.orchestrator.easy_prompt import (
+        _format_glossary_line,
+        plan_easy,
+        verify_author_note_fidelity,
+    )
+
+    _line, is_req, _cat, _note = _format_glossary_line(
+        "亚修·希斯", {"translation": "Á Tu · Hi Tư", "category": "other"}
+    )
+    assert is_req is True
+
+    # Author note retains matching glossary entry instead of wiping glossary={}
+    plans = plan_easy(
+        "请假条\n各位书友，明天亚修·希斯剧情停更1天，2026年1月2日恢复。",
+        10,
+        {
+            "style": {"name": "general"},
+            "tail": "",
+            "glossary": {
+                "亚修·希斯": {"translation": "Á Tu · Hi Tư", "category": "character"}
+            },
+            "note": True,
+            "observed_slot": 16384,
+            "overrides": {},
+        },
+        16384,
+    )
+    assert plans[0]["route"] == "local"
+    assert (
+        "Á Tu · Hi Tư" in plans[0]["messages"][1]["content"]
+        or "Á Tu · Hi Tư" in plans[0]["messages"][0]["content"]
+    )
+
+    assert (
+        verify_author_note_fidelity(
+            "请假条\n今天停更1天，明天20点恢复。",
+            "# Chương 10: Thông báo nghỉ\n\nHôm nay tạm nghỉ 1 ngày, 20 giờ ngày mai đăng lại.",
+            chapter_id=10,
+        )
+        == []
+    )
+    errs = verify_author_note_fidelity(
+        "请假条\n今天停更1天，明天20点恢复。",
+        "# Chương 10:\n\nNghỉ.",
+        chapter_id=10,
+    )
+    assert "missing_note_header" in errs
+    assert "missing_note_numbers" in errs
+    assert "truncated_note_body" in errs

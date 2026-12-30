@@ -28,7 +28,12 @@ jieba.setLogLevel(logging.WARNING)
 
 REJECTED_CANDIDATES_FILENAME = "glossary-rejected-candidates.yaml"
 MINED_WINDOWS_FILENAME = "glossary-windows.json"
-_PROPER_POS = frozenset({"nr", "ns", "nz", "nt"})
+_PROPER_POS = frozenset({"nr", "ns", "nz", "nt", "nrt", "nrfg"})
+_TRANSLIT_SEPS = frozenset({"·", "・", "•"})
+_CJK_SEG_RE = re.compile(r"^[\u4e00-\u9fff]{1,10}$")
+_TRANSLIT_TERM_RE = re.compile(
+    r"[\u4e00-\u9fff]{1,10}[·・•][\u4e00-\u9fff]{1,10}(?:[·・•][\u4e00-\u9fff]{1,10})*"
+)
 _DOMAIN_SUFFIXES = frozenset(
     {
         "宗",
@@ -281,6 +286,77 @@ def filter_batch(
     return {k: v for k, v in accepted.items() if k in keep}, sorted(stop)
 
 
+def _extract_translit_dot_terms(pairs: list[tuple[str, str]]) -> list[str]:
+    """Assemble middle-dot transliterated foreign names bounded by jieba POS tokens."""
+    terms: list[str] = []
+    n = len(pairs)
+    idx = 0
+    while idx < n:
+        word, _flag = pairs[idx]
+        if word not in _TRANSLIT_SEPS:
+            if any(sep in word for sep in _TRANSLIT_SEPS):
+                terms.extend(_TRANSLIT_TERM_RE.findall(word))
+            idx += 1
+            continue
+        left_parts: list[str] = []
+        j = idx - 1
+        while (
+            j >= 0 and _CJK_SEG_RE.fullmatch(pairs[j][0]) and pairs[j][1] in _PROPER_POS
+        ):
+            left_parts.append(pairs[j][0])
+            j -= 1
+        if (
+            not left_parts
+            and idx - 1 >= 0
+            and _CJK_SEG_RE.fullmatch(pairs[idx - 1][0])
+            and pairs[idx - 1][1]
+            and pairs[idx - 1][1][0] not in _COMPOUND_EXCLUDED_FLAG_PREFIXES
+        ):
+            left_parts.append(pairs[idx - 1][0])
+        if not left_parts:
+            idx += 1
+            continue
+        left_parts.reverse()
+        segments = ["".join(left_parts)]
+        seps: list[str] = []
+
+        cur = idx
+        while cur < n and pairs[cur][0] in _TRANSLIT_SEPS:
+            sep_ch = pairs[cur][0]
+            k = cur + 1
+            right_parts: list[str] = []
+            while (
+                k < n
+                and _CJK_SEG_RE.fullmatch(pairs[k][0])
+                and pairs[k][1] in _PROPER_POS
+            ):
+                right_parts.append(pairs[k][0])
+                k += 1
+            if (
+                not right_parts
+                and cur + 1 < n
+                and _CJK_SEG_RE.fullmatch(pairs[cur + 1][0])
+                and pairs[cur + 1][1]
+                and pairs[cur + 1][1][0] not in _COMPOUND_EXCLUDED_FLAG_PREFIXES
+            ):
+                right_parts.append(pairs[cur + 1][0])
+                k = cur + 2
+            if not right_parts:
+                break
+            seps.append(sep_ch)
+            segments.append("".join(right_parts))
+            cur = k
+        if len(segments) >= 2:
+            assembled = segments[0]
+            for sep_ch, seg in zip(seps, segments[1:]):
+                assembled += sep_ch + seg
+            terms.append(assembled)
+            idx = cur
+        else:
+            idx += 1
+    return terms
+
+
 def extract_window_glossary_candidates(
     texts: list[str],
     *,
@@ -295,11 +371,14 @@ def extract_window_glossary_candidates(
     excluded = existing_terms | rejected_terms
 
     for text in texts:
+        pairs = [(p.word.strip(), p.flag or "") for p in pseg.cut(text)]
+        for t_word in _extract_translit_dot_terms(pairs):
+            if t_word not in excluded:
+                counts[t_word] += 1
+                suffix_hits.add(t_word)
         prev_word = ""
         prev_flag = ""
-        for pair in pseg.cut(text):
-            word = pair.word.strip()
-            flag = pair.flag or ""
+        for word, flag in pairs:
             if _CJK_ONLY_RE.match(word):
                 is_proper = flag in _PROPER_POS
                 is_suffix = bool(_SUFFIX_RE.fullmatch(word))

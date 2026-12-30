@@ -95,6 +95,23 @@ def _find_archaic_modern_pronoun_hits(vi_text: str) -> list[tuple[int, str, str]
     return hits
 
 
+_ARCHAIC_DICTION_HINT_RE = re.compile(
+    r"(?<!\w)(?:bất quá|khai mạc|bế mạc|suất tuyển dụng|tuyển dụng|nhân viên|phỏng vấn|hợp đồng lao động|chỉ tiêu tuyển sinh)(?!\w)",
+    re.IGNORECASE,
+)
+_BRACKET_SPAN_RE = re.compile(r"\[[^\]]*\]")
+
+
+def _find_archaic_diction_hints(vi_text: str) -> list[tuple[int, str]]:
+    """Return soft contextual diction hints for archaic tone, ignoring bracketed UI tags."""
+    hints: list[tuple[int, str]] = []
+    for line_idx, line in enumerate(vi_text.splitlines()[1:], start=2):
+        stripped = _BRACKET_SPAN_RE.sub("", line)
+        for match in _ARCHAIC_DICTION_HINT_RE.finditer(stripped):
+            hints.append((line_idx, match.group(0)))
+    return hints
+
+
 def _quality_error(cid: int, code: str, message: str) -> QAFinding:
     return QAFinding(
         chapter_id=cid,

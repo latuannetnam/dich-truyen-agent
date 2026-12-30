@@ -1241,3 +1241,28 @@ def test_invalid_yaml_constructor_is_read_only_qa_error(
         (code, "error")
     ]
     assert path.read_bytes() == raw
+
+
+def test_archaic_diction_hints_ignores_brackets_and_emits_no_qa_findings():
+    from pathlib import Path
+    import yaml
+
+    from dich_truyen_agent.qa import _find_archaic_diction_hints
+
+    vi = (
+        "# Chương 1: Thử nghiệm\n\n"
+        "Hắn bước vào đại điện, bất quá vẫn chưa nói gì.\n"
+        "[Suất tuyển dụng: 3/5 — nhân viên đang phỏng vấn]\n"
+        "Tông môn đại tỷ sắp khai mạc.\n"
+    )
+    hits = _find_archaic_diction_hints(vi)
+    assert hits == [(3, "bất quá"), (5, "khai mạc")]
+
+    st = yaml.safe_load(
+        Path("templates/styles/tien_hiep.yaml").read_text(encoding="utf-8")
+    )
+    st_text = yaml.safe_dump(st, allow_unicode=True)
+    assert "ông ta" not in st_text
+    assert "khai mạc" not in st_text
+    tr_text = Path(".harness/source/agents/translator.md").read_text(encoding="utf-8")
+    assert "ông ta" not in tr_text

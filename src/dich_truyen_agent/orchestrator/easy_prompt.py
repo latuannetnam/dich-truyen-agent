@@ -52,6 +52,8 @@ _NOTICE_RULES = (
 )
 _OPEN_CLOSE_PAIRS = (("【", "】"), ("“", "”"), ("「", "」"), ("『", "』"), ("《", "》"))
 _BRACKET_RE = re.compile(r"[【】]")
+_TRANSLIT_SEP_CHARS = ("·", "・", "•")
+_NOTE_NUM_RE = re.compile(r"\d+(?:[.,]\d+)?")
 
 
 def is_runtime_author_note(raw: str) -> bool:
@@ -99,7 +101,14 @@ def _format_glossary_line(src: str, entry: Any) -> tuple[str, bool, str, str]:
         parts.append(f", thoại: {dialogue}")
     if rejected:
         parts.append(", cấm: " + ", ".join(rejected))
-    is_required = is_canon or cat == "character" or bool(rejected) or bool(narrator)
+    has_translit_sep = any(sep in src for sep in _TRANSLIT_SEP_CHARS)
+    is_required = (
+        has_translit_sep
+        or is_canon
+        or cat == "character"
+        or bool(rejected)
+        or bool(narrator)
+    )
     return "".join(parts), is_required, cat, note_raw
 
 
@@ -175,12 +184,12 @@ def _render_messages(
         raw_span if continuation else dedup_leading_chapter_headers(raw_span)
     )
     if is_note:
-        system = "\n\n".join(
-            [
-                _NOTICE_RULES,
-                _EASY_BRACKET_RULE,
-            ]
-        )
+        note_parts = [_NOTICE_RULES, _EASY_BRACKET_RULE]
+        if glossary_lines:
+            note_parts.append(
+                "### Glossary Context\n" + _sanitize_data("\n".join(glossary_lines))
+            )
+        system = "\n\n".join(note_parts)
     else:
         system_parts = [
             "Bạn là dịch giả văn học Trung–Việt chuyên nghiệp.",
@@ -252,7 +261,7 @@ def _fit_span(
 ) -> tuple[list[dict[str, str]], Any, dict[str, int]]:
     work_style = dict(style or {})
     required, kept_opt, kept_notes, dropped = _select_easy_glossary(
-        raw_span, {} if is_note else glossary, soft_cap
+        raw_span, glossary, soft_cap
     )
     cjk = count_cjk_chars(raw_span)
 
@@ -280,6 +289,38 @@ def _fit_span(
             dropped["optional_terms"] += 1
         else:
             return messages, planned, dropped
+
+
+def verify_author_note_fidelity(raw: str, vi: str, *, chapter_id: int) -> list[str]:
+    """Verify deterministic header, number, and completeness fidelity for author notes."""
+    from dich_truyen_agent.text_norm import EAST_ASIAN_SCRIPT_RE
+
+    errors: list[str] = []
+    raw_lines = [
+        ln.strip()
+        for ln in dedup_leading_chapter_headers(raw or "").splitlines()
+        if ln.strip()
+    ]
+    vi_lines = (vi or "").splitlines()
+    vi_first = vi_lines[0].strip() if vi_lines else ""
+    if not re.match(
+        rf"^#\s*(?:Chương|Chuong)\s+{chapter_id}:\s+\S+",
+        vi_first,
+        flags=re.IGNORECASE,
+    ) or EAST_ASIAN_SCRIPT_RE.search(vi_first):
+        errors.append("missing_note_header")
+
+    raw_body = "\n".join(raw_lines[1:]) if len(raw_lines) > 1 else ""
+    vi_body = "\n".join(vi_lines[1:]).strip()
+    raw_nums = {n.replace(",", ".") for n in _NOTE_NUM_RE.findall(raw_body)}
+    vi_nums = {n.replace(",", ".") for n in _NOTE_NUM_RE.findall(vi_body)}
+    if raw_nums and not raw_nums.issubset(vi_nums):
+        errors.append("missing_note_numbers")
+
+    raw_body_cjk = count_cjk_chars(raw_body)
+    if raw_body_cjk > 0 and len(vi_body) < max(12, raw_body_cjk):
+        errors.append("truncated_note_body")
+    return errors
 
 
 def _bracket_depth_balanced(text: str) -> bool:

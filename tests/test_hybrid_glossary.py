@@ -701,3 +701,18 @@ def test_exact_exclusions_with_partial_batch_and_separate_stop_lists(
             .translation
             == "Locked"
         )
+
+
+def test_extract_window_glossary_candidates_captures_middle_dot_foreign_names():
+    from dich_truyen_agent.orchestrator.hybrid_glossary import (
+        extract_window_glossary_candidates,
+    )
+
+    cands = extract_window_glossary_candidates(
+        ["亚修·希斯推开石门，看向远处的索菲娅·罗兰。"],
+        existing_terms=set(),
+        rejected_terms=set(),
+    )
+    terms = {c.term for c in cands}
+    assert "亚修·希斯" in terms
+    assert "索菲娅·罗兰" in terms
