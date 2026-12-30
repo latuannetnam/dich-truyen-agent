@@ -417,6 +417,12 @@ class LlamaServerManager:
                 "llama_model must be configured when autostarting llama-server"
             )
         model_caps = _safe_inspect_caps(self.llama_model)
+        ram_gib = self._ram_gib_detector() if self.n_cpu_moe is None else None
+        use_moe_cache_fit = (
+            self.n_cpu_moe is None
+            and ram_gib is not None
+            and ram_gib >= MIN_RAM_GIB_FOR_MOE_CACHE_FIT
+        )
         cmd = [
             exe,
             "-m",
@@ -429,49 +435,53 @@ class LlamaServerManager:
             str(self.ctx_size),
             "-np",
             "1",
-            "-ngl",
-            "99",
-            "-fa",
-            "on",
-            "-ctk",
-            "q8_0",
-            "-ctv",
-            "q8_0",
-            "--no-mmproj",
-            "--reasoning",
-            "off",
-            "--reasoning-budget",
-            "0",
         ]
-        if model_caps.architecture.lower().startswith("qwen4"):
-            cmd.extend(["--chat-template-kwargs", '{"enable_thinking":false}'])
+        if not (model_caps.has_ple_engram and use_moe_cache_fit):
+            cmd.extend(["-ngl", "99"])
+        cmd.extend(
+            [
+                "-fa",
+                "on",
+                "-ctk",
+                "q8_0",
+                "-ctv",
+                "q8_0",
+                "--no-mmproj",
+                "--reasoning",
+                "off",
+                "--reasoning-budget",
+                "0",
+            ]
+        )
         if model_caps.has_ple_engram:
-            cmd.extend(
-                [
-                    "--load-mode",
-                    "mmap",
-                    "--lazy-mode",
-                    "on",
-                    "-ot",
-                    "per_layer_token_embd=CPU",
-                ]
-            )
+            cmd.append("--no-reasoning-preserve")
+            if use_moe_cache_fit:
+                cmd.extend(["--lazy-mode", "on"])
+            else:
+                cmd.extend(
+                    [
+                        "--load-mode",
+                        "mmap",
+                        "--lazy-mode",
+                        "on",
+                        "-ot",
+                        "per_layer_token_embd=CPU",
+                    ]
+                )
         else:
             cmd.extend(["--load-mode", "none"])
         if self.n_cpu_moe is not None:
             cmd.extend(["--n-cpu-moe", str(self.n_cpu_moe)])
+        elif use_moe_cache_fit:
+            cmd.extend(
+                [
+                    "--moe-cache-fit",
+                    "--moe-cache-cpu-share",
+                    f"{self.moe_cache_cpu_share:.2f}",
+                ]
+            )
         else:
-            ram_gib = self._ram_gib_detector()
-            if ram_gib is not None and ram_gib >= MIN_RAM_GIB_FOR_MOE_CACHE_FIT:
-                cmd.extend(
-                    [
-                        "--moe-cache-fit",
-                        "--moe-cache-cpu-share",
-                        f"{self.moe_cache_cpu_share:.2f}",
-                    ]
-                )
-            else:
-                cmd.extend(["--n-cpu-moe", str(DEFAULT_FALLBACK_N_CPU_MOE)])
+            cmd.extend(["--n-cpu-moe", str(DEFAULT_FALLBACK_N_CPU_MOE)])
         cmd.extend(["--alias", "local-translator"])
         external_mtp, use_builtin_mtp = self._resolve_mtp_mode(model_caps)
         if external_mtp is not None:

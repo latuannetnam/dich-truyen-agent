@@ -1213,15 +1213,49 @@ def test_build_command_qwen4exp_builtin_mtp_and_lazy_engram(tmp_path: Path) -> N
         ram_gib_detector=lambda: 64.0,
     )
     argv = mgr.build_command()
-    assert argv[argv.index("--load-mode") + 1] == "mmap"
+    assert "-ngl" not in argv
+    assert "--load-mode" not in argv
+    assert "-ot" not in argv
+    assert "--chat-template-kwargs" not in argv
+    assert "--no-reasoning-preserve" in argv
     assert argv[argv.index("--lazy-mode") + 1] == "on"
-    assert argv[argv.index("-ot") + 1] == "per_layer_token_embd=CPU"
     assert "--moe-cache-fit" in argv
     assert argv[argv.index("--moe-cache-cpu-share") + 1] == "0.90"
-    assert argv[argv.index("--chat-template-kwargs") + 1] == '{"enable_thinking":false}'
     assert argv[argv.index("--spec-type") + 1] == "draft-mtp"
     assert argv[argv.index("--spec-draft-n-max") + 1] == "2"
     assert "-md" not in argv
+
+
+def test_build_command_qwen4exp_explicit_n_cpu_moe_uses_mmap_ot(tmp_path: Path) -> None:
+    exe = tmp_path / "llama-server.exe"
+    exe.write_bytes(b"bin")
+    shard1 = _write_minimal_gguf(
+        tmp_path / "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+        architecture="qwen4exp",
+        ple_dim=128,
+        ngram_size=3,
+        nextn_layers=1,
+        split_count=2,
+    )
+    (tmp_path / "Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf").write_bytes(b"shard2")
+
+    mgr = LlamaServerManager(
+        llama_bin=exe,
+        llama_model=shard1,
+        llama_mtp_model=None,
+        mtp_disabled=False,
+        n_cpu_moe=20,
+    )
+    argv = mgr.build_command()
+    assert argv[argv.index("-ngl") + 1] == "99"
+    assert argv[argv.index("--load-mode") + 1] == "mmap"
+    assert argv[argv.index("--lazy-mode") + 1] == "on"
+    assert argv[argv.index("-ot") + 1] == "per_layer_token_embd=CPU"
+    assert "--no-reasoning-preserve" in argv
+    assert "--moe-cache-fit" not in argv
+    assert argv[argv.index("--n-cpu-moe") + 1] == "20"
+    assert argv[argv.index("--spec-type") + 1] == "draft-mtp"
+    assert argv[argv.index("--spec-draft-n-max") + 1] == "2"
 
 
 def test_qwen4exp_mtp_disabled_omits_spec_type(tmp_path: Path) -> None:

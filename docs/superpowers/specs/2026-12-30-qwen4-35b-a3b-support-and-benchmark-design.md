@@ -19,8 +19,10 @@ Add backward-compatible native support for `Qwen4-35B-A3B` (`qwen4exp` split GGU
    - Safely inspect GGUF metadata; fall back to default `GgufModelCapabilities()` on missing/invalid/tiny dummy files so existing unit tests and non-GGUF mocks remain unchanged.
    - **Gemma 4 (`has_ple_engram=False`, `builtin_mtp_layers=0`):** Preserve exact existing command (`--load-mode none`, `-md <mtp> --spec-type draft-mtp`).
    - **Qwen 4 (`has_ple_engram=True`, `builtin_mtp_layers=1`):**
-     - Load mode: `--load-mode mmap --lazy-mode on -ot per_layer_token_embd=CPU` so the ~10.73 GiB Engram table streams on demand from SSD while keeping `--moe-cache-fit --moe-cache-cpu-share 0.90` on hosts with `>= 48 GiB` RAM.
-     - Thinking suppression: append `--chat-template-kwargs '{"enable_thinking":false}'` alongside `--reasoning off --reasoning-budget 0`.
+     - Load mode (auto `--moe-cache-fit` on `>= 48 GiB` RAM): omit `-ngl 99`, `--load-mode`, and `-ot`, and pass `--lazy-mode on --no-reasoning-preserve --moe-cache-fit --moe-cache-cpu-share 0.90` so `common_moe_cache_fit` auto-configures `-cmoe`, `--moe-cache-mib`, and Direct-I/O `-lm dio` without PCIe shared-memory thrashing.
+     - Load mode (explicit `--llama-n-cpu-moe` or `< 48 GiB` RAM): pass `-ngl 99 --load-mode mmap --lazy-mode on -ot per_layer_token_embd=CPU --n-cpu-moe <N>`.
+     - Thinking suppression: rely on `--reasoning off --reasoning-budget 0 --no-reasoning-preserve` (no deprecated `--chat-template-kwargs`).
+     - GPT-2 byte-level BPE `logit_bias`: decode `tokenizer.ggml.model == "gpt2"` entries via GPT-2's `bytes_to_unicode()` inverse before CJK/East-Asian matching (`65,695` tokens on Qwen4, skipping single-byte partial tokens).
      - Built-in MTP: when no external `-md` file is used and `not mtp_disabled`, pass `--spec-type draft-mtp --spec-draft-n-max 2`.
      - Sampling: retain `EASY_SAMPLING` (`temp=0.2, top_p=0.95, top_k=64, min_p=0.05`) without `presence_penalty=1.5` to prevent pronoun/canonical term drift or language mixing.
 3. **Validation & `.env` Override Handling (`models.py`, `cli.py`, `hybrid.py`, `book_router.py`):**

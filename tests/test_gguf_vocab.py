@@ -204,3 +204,43 @@ def test_expected_gguf_shard_paths(tmp_path: Path) -> None:
 
     single = tmp_path / "gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf"
     assert expected_gguf_shard_paths(single, 1) == (single,)
+
+
+def test_extract_cjk_token_ids_decodes_gpt2_byte_bpe_and_skips_single_bytes(
+    tmp_path: Path,
+) -> None:
+    clear_cjk_logit_bias_cache()
+    bs = (
+        list(range(ord("!"), ord("~") + 1))
+        + list(range(ord("¡"), ord("¬") + 1))
+        + list(range(ord("®"), ord("ÿ") + 1))
+    )
+    cs = list(bs)
+    extra = 0
+    for b in range(256):
+        if b not in bs:
+            bs.append(b)
+            cs.append(256 + extra)
+            extra += 1
+    b2u = {b: chr(c) for b, c in zip(bs, cs)}
+
+    def enc(text: str) -> str:
+        return "".join(b2u[b] for b in text.encode("utf-8"))
+
+    tokens = [
+        enc("Trần"),  # 0: Vietnamese (must NOT match)
+        enc("“"),  # 1: curly quote (must NOT match)
+        b2u[0xE4],  # 2: single UTF-8 lead byte (must NOT match)
+        enc("少年"),  # 3: CJK word (MUST match)
+        "Ġ" + enc("陈"),  # 4: leading space + CJK char (MUST match)
+        enc("ab你cd"),  # 5: mixed token containing CJK (MUST match)
+    ]
+    tok_arr = struct.pack("<IQ", 8, len(tokens)) + b"".join(
+        _pack_string(t) for t in tokens
+    )
+    kvs = [
+        _pack_kv_header("tokenizer.ggml.model", 8) + _pack_string("gpt2"),
+        _pack_kv_header("tokenizer.ggml.tokens", 9) + tok_arr,
+    ]
+    gguf = _write_capabilities_gguf(tmp_path / "gpt2.gguf", kvs)
+    assert extract_cjk_token_ids(gguf) == (3, 4, 5)

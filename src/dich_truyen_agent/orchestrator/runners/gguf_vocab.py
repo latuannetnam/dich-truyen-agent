@@ -12,6 +12,26 @@ from dich_truyen_agent.text_norm import EAST_ASIAN_SCRIPT_RE
 _GGUF_MAGIC = b"GGUF"
 _SUPPORTED_VERSIONS = (2, 3)
 _TOKENS_KEY = "tokenizer.ggml.tokens"
+_TOKENIZER_MODEL_KEY = "tokenizer.ggml.model"
+
+
+def _build_gpt2_unicode_to_byte() -> dict[str, int]:
+    bs = (
+        list(range(ord("!"), ord("~") + 1))
+        + list(range(ord("¡"), ord("¬") + 1))
+        + list(range(ord("®"), ord("ÿ") + 1))
+    )
+    cs = list(bs)
+    extra = 0
+    for b in range(256):
+        if b not in bs:
+            bs.append(b)
+            cs.append(256 + extra)
+            extra += 1
+    return {chr(c): b for b, c in zip(bs, cs)}
+
+
+_GPT2_UNICODE_TO_BYTE: dict[str, int] = _build_gpt2_unicode_to_byte()
 
 _GGUF_TYPE_UINT8 = 0
 _GGUF_TYPE_INT8 = 1
@@ -129,6 +149,8 @@ def _skip_value(fh: BinaryIO, value_type: int) -> None:
 def extract_cjk_token_ids(gguf_path: Path | str) -> tuple[int, ...]:
     """Read only the GGUF v2/v3 metadata header and return token IDs containing CJK ideographs."""
     path = Path(gguf_path)
+    tokenizer_model = ""
+    raw_tokens: list[str] | None = None
     with path.open("rb") as fh:
         magic = _read_exact(fh, 4)
         if magic != _GGUF_MAGIC:
@@ -142,6 +164,9 @@ def extract_cjk_token_ids(gguf_path: Path | str) -> tuple[int, ...]:
         for _ in range(kv_count):
             key = _read_string(fh)
             value_type = _read_u32(fh)
+            if key == _TOKENIZER_MODEL_KEY and value_type == _GGUF_TYPE_STRING:
+                tokenizer_model = _read_string(fh)
+                continue
             if key == _TOKENS_KEY:
                 if value_type != _GGUF_TYPE_ARRAY:
                     raise ValueError(
@@ -153,17 +178,28 @@ def extract_cjk_token_ids(gguf_path: Path | str) -> tuple[int, ...]:
                         f"expected {_TOKENS_KEY} elements to be strings, got type {elem_type}"
                     )
                 count = _read_u64(fh)
-                ids: list[int] = []
-                for idx in range(count):
-                    token = _read_string(fh)
-                    if _RAW_BYTE_TOKEN_RE.match(token):
-                        continue
-                    if _CJK_VOCAB_RE.search(token):
-                        ids.append(idx)
-                return tuple(ids)
+                raw_tokens = [_read_string(fh) for _ in range(count)]
+                continue
             _skip_value(fh, value_type)
 
-    raise ValueError(f"GGUF metadata key {_TOKENS_KEY!r} not found in {path}")
+    if raw_tokens is None:
+        raise ValueError(f"GGUF metadata key {_TOKENS_KEY!r} not found in {path}")
+
+    is_gpt2 = tokenizer_model.strip().lower() == "gpt2"
+    ids: list[int] = []
+    for idx, token in enumerate(raw_tokens):
+        if _RAW_BYTE_TOKEN_RE.match(token):
+            continue
+        if is_gpt2 and token and all(ch in _GPT2_UNICODE_TO_BYTE for ch in token):
+            raw_bytes = bytes(_GPT2_UNICODE_TO_BYTE[ch] for ch in token)
+            if len(raw_bytes) <= 1:
+                continue
+            candidate = raw_bytes.decode("utf-8", errors="ignore")
+        else:
+            candidate = token
+        if candidate and _CJK_VOCAB_RE.search(candidate):
+            ids.append(idx)
+    return tuple(ids)
 
 
 def load_cjk_logit_bias(
