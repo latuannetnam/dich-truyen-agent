@@ -708,7 +708,11 @@ def validate_bilingual_patch_with_meta(
         ):
             dropped += 1
             continue
-        if is_archaic and _find_archaic_modern_pronoun_hits(norm_txt):
+        if (
+            is_archaic
+            and ln >= 2
+            and _find_archaic_modern_pronoun_hits(f"\n{norm_txt}")
+        ):
             dropped += 1
             continue
         patch_map[ln] = norm_txt

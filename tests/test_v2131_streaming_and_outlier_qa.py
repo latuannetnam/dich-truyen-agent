@@ -349,3 +349,25 @@ def test_outlier_pass2_triggers_on_bracket_deficit_and_dropped_patch_not_clean_c
         "final_qa_batch_2",
         "final_qa_outlier_polish_3",
     ]
+
+
+def test_validate_bilingual_patch_with_meta_blocks_archaic_modern_pronoun_on_body_line_only():
+    raw = "第一章 我来了\n他点头。\n他起身。"
+    base_vi = "# Chương 1: Tới\n\nHắn lắc đầu.\nHắn ngồi xuống."
+    patched, dropped = validate_bilingual_patch_with_meta(
+        raw,
+        base_vi,
+        [
+            {"line": 1, "text": "# Chương 1: Chuyện của tôi"},
+            {"line": 3, "text": "Anh ta gật đầu."},
+            {"line": 4, "text": "Hắn đứng dậy."},
+        ],
+        tone="archaic",
+        rejected_aliases=set(),
+    )
+    assert dropped == 1
+    assert patched is not None
+    lines = patched.splitlines()
+    assert lines[0] == "# Chương 1: Chuyện của tôi"
+    assert lines[2] == "Hắn lắc đầu."
+    assert lines[3] == "Hắn đứng dậy."
