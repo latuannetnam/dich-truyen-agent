@@ -348,6 +348,11 @@ def resolve_easy_policy(
         "llama_mtp_disabled": bool(
             overrides.get("llama_mtp_disabled", saved.get("llama_mtp_disabled", False))
         ),
+        "llama_mtp_model_explicit": bool(
+            overrides.get(
+                "llama_mtp_model_explicit", saved.get("llama_mtp_model_explicit", False)
+            )
+        ),
         "llama_lora": overrides.get("llama_lora", saved.get("llama_lora")),
         "llama_lora_disabled": bool(
             overrides.get(
@@ -413,6 +418,7 @@ class OrchestratorConfig(BaseModel):
     llama_model: str | None = None
     llama_mtp_model: str | None = None
     llama_mtp_disabled: bool = False
+    llama_mtp_model_explicit: bool = False
     llama_lora: str | None = None
     llama_lora_disabled: bool = False
     llama_n_cpu_moe: int | None = Field(default=None, ge=0)
@@ -701,7 +707,21 @@ class OrchestratorConfig(BaseModel):
                 return None, True
             return raw, False
 
-        mtp_model, mtp_disabled = _pick_optional_path_and_disabled(
+        def _pick_mtp_setting(
+            explicit: str | None, key: str
+        ) -> tuple[str | None, bool, bool]:
+            is_explicit = explicit is not None and bool(explicit.strip())
+            raw = explicit.strip() if is_explicit else _read_env_value(key, env_file)
+            if raw is None:
+                return None, False, False
+            low = raw.strip().lower()
+            if low in {"none", "off", "false", "0"}:
+                return None, True, is_explicit
+            if low in {"builtin", "auto"}:
+                return None, False, is_explicit
+            return raw.strip(), False, is_explicit
+
+        mtp_model, mtp_disabled, mtp_explicit = _pick_mtp_setting(
             explicit_llama_mtp_model, "DICH_TRUYEN_LLAMA_MTP_MODEL"
         )
         lora_path, lora_disabled = _pick_optional_path_and_disabled(
@@ -723,6 +743,7 @@ class OrchestratorConfig(BaseModel):
             "llama_model": _pick_str(explicit_llama_model, "DICH_TRUYEN_LLAMA_MODEL"),
             "llama_mtp_model": mtp_model,
             "llama_mtp_disabled": mtp_disabled,
+            "llama_mtp_model_explicit": mtp_explicit,
             "llama_lora": lora_path,
             "llama_lora_disabled": lora_disabled,
             "llama_n_cpu_moe": (
@@ -827,6 +848,7 @@ class RunPolicy(BaseModel):
     llama_model: str | None = None
     llama_mtp_model: str | None = None
     llama_mtp_disabled: bool = False
+    llama_mtp_model_explicit: bool = False
     llama_lora: str | None = None
     llama_lora_disabled: bool = False
     llama_n_cpu_moe: int | None = None
@@ -888,6 +910,7 @@ class RunPolicy(BaseModel):
             llama_model=config.llama_model,
             llama_mtp_model=config.llama_mtp_model,
             llama_mtp_disabled=config.llama_mtp_disabled,
+            llama_mtp_model_explicit=config.llama_mtp_model_explicit,
             llama_lora=config.llama_lora,
             llama_lora_disabled=config.llama_lora_disabled,
             llama_n_cpu_moe=config.llama_n_cpu_moe,

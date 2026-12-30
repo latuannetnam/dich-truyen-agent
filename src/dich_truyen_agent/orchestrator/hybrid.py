@@ -413,6 +413,8 @@ class HybridTranslationPipeline:
             llama_bin=config.llama_bin,
             llama_model=config.llama_model,
             llama_mtp_model=config.llama_mtp_model,
+            mtp_disabled=config.llama_mtp_disabled,
+            mtp_model_explicit=getattr(config, "llama_mtp_model_explicit", False),
             llama_lora=config.llama_lora,
             n_cpu_moe=config.llama_n_cpu_moe,
             autostart=config.llama_autostart,

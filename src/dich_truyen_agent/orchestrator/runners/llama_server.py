@@ -21,6 +21,9 @@ import httpx
 from dich_truyen_agent.models import GlossaryTerm
 from dich_truyen_agent.orchestrator.runners.gguf_vocab import (
     EAST_ASIAN_SCRIPT_RE,
+    GgufModelCapabilities,
+    expected_gguf_shard_paths,
+    inspect_gguf_capabilities,
     load_cjk_logit_bias,
 )
 
@@ -319,6 +322,15 @@ def _format_style_block(
     return "\n\n".join(sections)
 
 
+def _safe_inspect_caps(path: Path | None) -> GgufModelCapabilities:
+    if path is None or not path.is_file():
+        return GgufModelCapabilities()
+    try:
+        return inspect_gguf_capabilities(path)
+    except (OSError, ValueError, struct.error):
+        return GgufModelCapabilities()
+
+
 class LlamaServerManager:
     """Attach-or-Spawn lifecycle manager for a loopback-only llama-server process."""
 
@@ -329,6 +341,8 @@ class LlamaServerManager:
         llama_bin: Path | str | None = None,
         llama_model: Path | str | None = None,
         llama_mtp_model: Path | str | None = None,
+        mtp_disabled: bool = False,
+        mtp_model_explicit: bool = False,
         llama_lora: Path | str | None = None,
         n_cpu_moe: int | None = None,
         moe_cache_cpu_share: float = DEFAULT_MOE_CACHE_CPU_SHARE,
@@ -348,6 +362,8 @@ class LlamaServerManager:
         self.llama_bin = Path(llama_bin) if llama_bin else None
         self.llama_model = Path(llama_model) if llama_model else None
         self.llama_mtp_model = Path(llama_mtp_model) if llama_mtp_model else None
+        self.mtp_disabled = bool(mtp_disabled)
+        self.mtp_model_explicit = bool(mtp_model_explicit)
         self.llama_lora = Path(llama_lora) if llama_lora else None
         self.n_cpu_moe = n_cpu_moe
         self.moe_cache_cpu_share = moe_cache_cpu_share
@@ -364,6 +380,28 @@ class LlamaServerManager:
         self.owned_process: bool = False
         self._atexit_registered: bool = False
 
+    def _resolve_mtp_mode(
+        self, model_caps: GgufModelCapabilities
+    ) -> tuple[Path | None, bool]:
+        """Return (external_mtp_path, use_builtin_mtp) checking architecture compatibility."""
+        if self.mtp_disabled:
+            return None, False
+        if self.llama_mtp_model is not None and self.llama_mtp_model.is_file():
+            mtp_caps = _safe_inspect_caps(self.llama_mtp_model)
+            if (
+                model_caps.architecture
+                and mtp_caps.architecture
+                and mtp_caps.architecture != model_caps.architecture
+            ):
+                if self.mtp_model_explicit:
+                    raise LlamaServerUnavailableError(
+                        f"MTP draft model architecture mismatch: model is "
+                        f"{model_caps.architecture!r} but MTP is {mtp_caps.architecture!r}"
+                    )
+                return None, model_caps.builtin_mtp_layers > 0
+            return self.llama_mtp_model, False
+        return None, model_caps.builtin_mtp_layers > 0
+
     def build_command(self) -> list[str]:
         if self.llama_bin is not None:
             exe = str(self.llama_bin)
@@ -378,6 +416,7 @@ class LlamaServerManager:
             raise LlamaServerUnavailableError(
                 "llama_model must be configured when autostarting llama-server"
             )
+        model_caps = _safe_inspect_caps(self.llama_model)
         cmd = [
             exe,
             "-m",
@@ -403,9 +442,22 @@ class LlamaServerManager:
             "off",
             "--reasoning-budget",
             "0",
-            "--load-mode",
-            "none",
         ]
+        if model_caps.architecture.lower().startswith("qwen4"):
+            cmd.extend(["--chat-template-kwargs", '{"enable_thinking":false}'])
+        if model_caps.has_ple_engram:
+            cmd.extend(
+                [
+                    "--load-mode",
+                    "mmap",
+                    "--lazy-mode",
+                    "on",
+                    "-ot",
+                    "per_layer_token_embd=CPU",
+                ]
+            )
+        else:
+            cmd.extend(["--load-mode", "none"])
         if self.n_cpu_moe is not None:
             cmd.extend(["--n-cpu-moe", str(self.n_cpu_moe)])
         else:
@@ -421,8 +473,11 @@ class LlamaServerManager:
             else:
                 cmd.extend(["--n-cpu-moe", str(DEFAULT_FALLBACK_N_CPU_MOE)])
         cmd.extend(["--alias", "local-translator"])
-        if self.llama_mtp_model is not None and self.llama_mtp_model.is_file():
-            cmd.extend(["-md", str(self.llama_mtp_model), "--spec-type", "draft-mtp"])
+        external_mtp, use_builtin_mtp = self._resolve_mtp_mode(model_caps)
+        if external_mtp is not None:
+            cmd.extend(["-md", str(external_mtp), "--spec-type", "draft-mtp"])
+        elif use_builtin_mtp:
+            cmd.extend(["--spec-type", "draft-mtp", "--spec-draft-n-max", "2"])
         if self.llama_lora is not None:
             cmd.extend(["--lora", str(self.llama_lora)])
         return cmd
@@ -463,6 +518,20 @@ class LlamaServerManager:
             raise LlamaServerUnavailableError(
                 f"llama-server model not found: {self.llama_model}"
             )
+        model_caps = _safe_inspect_caps(self.llama_model)
+        if model_caps.split_count > 1:
+            missing_shards = [
+                shard
+                for shard in expected_gguf_shard_paths(
+                    self.llama_model, model_caps.split_count
+                )
+                if not shard.is_file()
+            ]
+            if missing_shards:
+                missing_names = ", ".join(p.name for p in missing_shards)
+                raise LlamaServerUnavailableError(
+                    f"Split GGUF model missing shard(s): {missing_names}"
+                )
         if self.llama_lora is not None and not self.llama_lora.is_file():
             raise LlamaServerUnavailableError(
                 f"llama-server LoRA adapter not found: {self.llama_lora}"

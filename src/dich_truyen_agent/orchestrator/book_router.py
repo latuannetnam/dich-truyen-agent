@@ -857,6 +857,8 @@ def build_auto_routing_context(
             llama_bin=getattr(config, "llama_bin", None),
             llama_model=getattr(config, "llama_model", None),
             llama_mtp_model=getattr(config, "llama_mtp_model", None),
+            mtp_disabled=bool(getattr(config, "llama_mtp_disabled", False)),
+            mtp_model_explicit=bool(getattr(config, "llama_mtp_model_explicit", False)),
             llama_lora=getattr(config, "llama_lora", None),
             n_cpu_moe=getattr(config, "llama_n_cpu_moe", None),
             autostart=bool(getattr(config, "llama_autostart", True)),

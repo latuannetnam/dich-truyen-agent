@@ -1581,6 +1581,7 @@ def test_cli_start_resolves_hybrid_flags_and_all_resume_overrides(
         "llama_model": "/r/model.gguf",
         "llama_mtp_model": "/r/mtp.gguf",
         "llama_mtp_disabled": False,
+        "llama_mtp_model_explicit": True,
         "llama_n_cpu_moe": 14,
         "llama_autostart": False,
         "hybrid_chunk_threshold_cjk": 6000,

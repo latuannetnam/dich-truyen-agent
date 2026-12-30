@@ -7,8 +7,11 @@ import struct
 import pytest
 
 from dich_truyen_agent.orchestrator.runners.gguf_vocab import (
+    GgufModelCapabilities,
     clear_cjk_logit_bias_cache,
+    expected_gguf_shard_paths,
     extract_cjk_token_ids,
+    inspect_gguf_capabilities,
     load_cjk_logit_bias,
 )
 
@@ -139,3 +142,65 @@ def test_extract_cjk_token_ids_blocks_hangul_and_kana() -> None:
         ]
         gguf = _write_synthetic_gguf_v3(Path(td) / "ea.gguf", tokens)
         assert extract_cjk_token_ids(gguf) == (1, 2, 3, 4, 5)
+
+
+def _write_capabilities_gguf(path: Path, kvs: list[bytes]) -> Path:
+    parts: list[bytes] = [
+        b"GGUF",
+        struct.pack("<I", 3),
+        struct.pack("<QQ", 0, len(kvs)),
+    ]
+    parts.extend(kvs)
+    parts.append(b"\x00" * 32)
+    path.write_bytes(b"".join(parts))
+    return path
+
+
+def test_inspect_gguf_capabilities_gemma4_vs_qwen4exp(tmp_path: Path) -> None:
+    clear_cjk_logit_bias_cache()
+
+    gemma_kvs = [
+        _pack_kv_header("general.architecture", 8) + _pack_string("gemma4"),
+        _pack_kv_header("gemma4.embedding_length_per_layer_input", 4)
+        + struct.pack("<I", 0),
+    ]
+    gemma_path = _write_capabilities_gguf(tmp_path / "gemma4.gguf", gemma_kvs)
+    assert inspect_gguf_capabilities(gemma_path) == GgufModelCapabilities(
+        architecture="gemma4",
+        has_ple_engram=False,
+        builtin_mtp_layers=0,
+        split_count=1,
+    )
+
+    tokens = ["a", "b", "c"]
+    tok_arr = struct.pack("<IQ", 8, len(tokens)) + b"".join(
+        _pack_string(t) for t in tokens
+    )
+    qwen_kvs = [
+        _pack_kv_header("tokenizer.ggml.tokens", 9) + tok_arr,
+        _pack_kv_header("qwen4exp.embedding_length_per_layer_input", 4)
+        + struct.pack("<I", 128),
+        _pack_kv_header("qwen4exp.ple.ngram_size", 4) + struct.pack("<I", 3),
+        _pack_kv_header("qwen4exp.nextn_predict_layers", 4) + struct.pack("<I", 1),
+        _pack_kv_header("split.count", 2) + struct.pack("<H", 2),
+        # Architecture placed AFTER large arrays & scalar keys to verify order independence
+        _pack_kv_header("general.architecture", 8) + _pack_string("qwen4exp"),
+    ]
+    qwen_path = _write_capabilities_gguf(tmp_path / "qwen4exp.gguf", qwen_kvs)
+    assert inspect_gguf_capabilities(qwen_path) == GgufModelCapabilities(
+        architecture="qwen4exp",
+        has_ple_engram=True,
+        builtin_mtp_layers=1,
+        split_count=2,
+    )
+
+
+def test_expected_gguf_shard_paths(tmp_path: Path) -> None:
+    shard1 = tmp_path / "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"
+    assert expected_gguf_shard_paths(shard1, 2) == (
+        tmp_path / "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+        tmp_path / "Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf",
+    )
+
+    single = tmp_path / "gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf"
+    assert expected_gguf_shard_paths(single, 1) == (single,)

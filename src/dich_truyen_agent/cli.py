@@ -817,12 +817,17 @@ def run_orchestrate(args: argparse.Namespace) -> Any:
         hybrid_overrides["llama_model"] = args.llama_model
     if getattr(args, "llama_mtp_model", None) is not None:
         raw_mtp = str(args.llama_mtp_model).strip()
-        if raw_mtp.lower() in {"none", "off", "false", "0"}:
+        low_mtp = raw_mtp.lower()
+        if low_mtp in {"none", "off", "false", "0"}:
             hybrid_overrides["llama_mtp_model"] = None
             hybrid_overrides["llama_mtp_disabled"] = True
+        elif low_mtp in {"builtin", "auto"}:
+            hybrid_overrides["llama_mtp_model"] = None
+            hybrid_overrides["llama_mtp_disabled"] = False
         else:
             hybrid_overrides["llama_mtp_model"] = raw_mtp
             hybrid_overrides["llama_mtp_disabled"] = False
+        hybrid_overrides["llama_mtp_model_explicit"] = True
     if getattr(args, "llama_lora", None) is not None:
         raw_lora = str(args.llama_lora).strip()
         if raw_lora.lower() in {"none", "off", "false", "0"}:

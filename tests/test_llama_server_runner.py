@@ -1118,3 +1118,227 @@ def test_balanced_strict_json_sets_response_format_and_legacy_omits_it():
     assert captured[1].get("response_format") == {"type": "json_object"}
     assert "response_format" not in captured[2]
     assert "response_format" not in captured[3]
+
+
+def _pack_gguf_str(value: str) -> bytes:
+    import struct
+
+    raw = value.encode("utf-8")
+    return struct.pack("<Q", len(raw)) + raw
+
+
+def _write_minimal_gguf(
+    path: Path,
+    *,
+    architecture: str,
+    ple_dim: int | None = None,
+    ngram_size: int | None = None,
+    nextn_layers: int | None = None,
+    split_count: int | None = None,
+) -> Path:
+    import struct
+
+    kvs: list[bytes] = [
+        _pack_gguf_str("general.architecture")
+        + struct.pack("<I", 8)
+        + _pack_gguf_str(architecture)
+    ]
+    if ple_dim is not None:
+        kvs.append(
+            _pack_gguf_str(f"{architecture}.embedding_length_per_layer_input")
+            + struct.pack("<II", 4, ple_dim)
+        )
+    if ngram_size is not None:
+        kvs.append(
+            _pack_gguf_str(f"{architecture}.ple.ngram_size")
+            + struct.pack("<II", 4, ngram_size)
+        )
+    if nextn_layers is not None:
+        kvs.append(
+            _pack_gguf_str(f"{architecture}.nextn_predict_layers")
+            + struct.pack("<II", 4, nextn_layers)
+        )
+    if split_count is not None:
+        kvs.append(_pack_gguf_str("split.count") + struct.pack("<IH", 2, split_count))
+    payload = (
+        b"GGUF" + struct.pack("<IQQ", 3, 0, len(kvs)) + b"".join(kvs) + b"\x00" * 16
+    )
+    path.write_bytes(payload)
+    return path
+
+
+def test_build_command_gemma4_gguf_unchanged(tmp_path: Path) -> None:
+    exe = tmp_path / "llama-server.exe"
+    exe.write_bytes(b"bin")
+    model = _write_minimal_gguf(
+        tmp_path / "gemma-4-26B-A4B.gguf",
+        architecture="gemma4",
+        ple_dim=0,
+    )
+    mtp = _write_minimal_gguf(tmp_path / "mtp-gemma4.gguf", architecture="gemma4")
+    mgr = LlamaServerManager(
+        llama_bin=exe,
+        llama_model=model,
+        llama_mtp_model=mtp,
+        n_cpu_moe=13,
+    )
+    argv = mgr.build_command()
+    assert argv[argv.index("--load-mode") + 1] == "none"
+    assert "--lazy-mode" not in argv
+    assert "-ot" not in argv
+    assert "--chat-template-kwargs" not in argv
+    assert "--spec-draft-n-max" not in argv
+    assert argv[argv.index("-md") + 1] == str(mtp)
+    assert argv[argv.index("--spec-type") + 1] == "draft-mtp"
+
+
+def test_build_command_qwen4exp_builtin_mtp_and_lazy_engram(tmp_path: Path) -> None:
+    exe = tmp_path / "llama-server.exe"
+    exe.write_bytes(b"bin")
+    shard1 = _write_minimal_gguf(
+        tmp_path / "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+        architecture="qwen4exp",
+        ple_dim=128,
+        ngram_size=3,
+        nextn_layers=1,
+        split_count=2,
+    )
+    (tmp_path / "Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf").write_bytes(b"shard2")
+
+    mgr = LlamaServerManager(
+        llama_bin=exe,
+        llama_model=shard1,
+        llama_mtp_model=None,
+        mtp_disabled=False,
+        ram_gib_detector=lambda: 64.0,
+    )
+    argv = mgr.build_command()
+    assert argv[argv.index("--load-mode") + 1] == "mmap"
+    assert argv[argv.index("--lazy-mode") + 1] == "on"
+    assert argv[argv.index("-ot") + 1] == "per_layer_token_embd=CPU"
+    assert "--moe-cache-fit" in argv
+    assert argv[argv.index("--moe-cache-cpu-share") + 1] == "0.90"
+    assert argv[argv.index("--chat-template-kwargs") + 1] == '{"enable_thinking":false}'
+    assert argv[argv.index("--spec-type") + 1] == "draft-mtp"
+    assert argv[argv.index("--spec-draft-n-max") + 1] == "2"
+    assert "-md" not in argv
+
+
+def test_qwen4exp_mtp_disabled_omits_spec_type(tmp_path: Path) -> None:
+    exe = tmp_path / "llama-server.exe"
+    exe.write_bytes(b"bin")
+    shard1 = _write_minimal_gguf(
+        tmp_path / "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+        architecture="qwen4exp",
+        ple_dim=128,
+        nextn_layers=1,
+        split_count=2,
+    )
+    (tmp_path / "Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf").write_bytes(b"shard2")
+    mgr = LlamaServerManager(
+        llama_bin=exe,
+        llama_model=shard1,
+        llama_mtp_model=None,
+        mtp_disabled=True,
+    )
+    argv = mgr.build_command()
+    assert "--spec-type" not in argv
+    assert "--spec-draft-n-max" not in argv
+    assert "-md" not in argv
+
+
+def test_qwen4exp_ignores_non_explicit_env_gemma4_mtp_but_rejects_explicit(
+    tmp_path: Path,
+) -> None:
+    exe = tmp_path / "llama-server.exe"
+    exe.write_bytes(b"bin")
+    shard1 = _write_minimal_gguf(
+        tmp_path / "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+        architecture="qwen4exp",
+        ple_dim=128,
+        nextn_layers=1,
+        split_count=2,
+    )
+    (tmp_path / "Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf").write_bytes(b"shard2")
+    gemma_mtp = _write_minimal_gguf(tmp_path / "mtp-gemma4.gguf", architecture="gemma4")
+
+    # Non-explicit (.env fallback): ignores mismatched gemma4 MTP, uses built-in MTP
+    mgr_env = LlamaServerManager(
+        llama_bin=exe,
+        llama_model=shard1,
+        llama_mtp_model=gemma_mtp,
+        mtp_disabled=False,
+        mtp_model_explicit=False,
+        autostart=True,
+        startup_timeout_s=2.0,
+        poll_interval_s=0.0,
+        transport=httpx.MockTransport(lambda req: httpx.Response(200)),
+    )
+    argv = mgr_env.build_command()
+    assert "-md" not in argv
+    assert argv[argv.index("--spec-type") + 1] == "draft-mtp"
+    assert argv[argv.index("--spec-draft-n-max") + 1] == "2"
+
+    # Explicit CLI mismatch: fails cleanly before spawn
+    mgr_exp = LlamaServerManager(
+        llama_bin=exe,
+        llama_model=shard1,
+        llama_mtp_model=gemma_mtp,
+        mtp_disabled=False,
+        mtp_model_explicit=True,
+        autostart=True,
+        startup_timeout_s=2.0,
+        poll_interval_s=0.0,
+        transport=httpx.MockTransport(lambda req: httpx.Response(503)),
+    )
+    with pytest.raises(LlamaServerUnavailableError, match="architecture"):
+        mgr_exp.start()
+
+
+def test_split_gguf_missing_shard_2_raises_unavailable(tmp_path: Path) -> None:
+    exe = tmp_path / "llama-server.exe"
+    exe.write_bytes(b"bin")
+    shard1 = _write_minimal_gguf(
+        tmp_path / "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+        architecture="qwen4exp",
+        ple_dim=128,
+        nextn_layers=1,
+        split_count=2,
+    )
+    spawned: list[list[str]] = []
+    mgr = LlamaServerManager(
+        llama_bin=exe,
+        llama_model=shard1,
+        autostart=True,
+        startup_timeout_s=2.0,
+        poll_interval_s=0.0,
+        transport=httpx.MockTransport(lambda req: httpx.Response(503)),
+        popen_factory=lambda argv, **kw: spawned.append(argv),
+    )
+    with pytest.raises(LlamaServerUnavailableError, match="00002-of-00002"):
+        mgr.start()
+    assert spawned == []
+
+
+def test_resolve_hybrid_settings_builtin_mtp_overrides_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dich_truyen_agent.orchestrator.models import OrchestratorConfig
+
+    monkeypatch.delenv("DICH_TRUYEN_LLAMA_MTP_MODEL", raising=False)
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "DICH_TRUYEN_LLAMA_MTP_MODEL=C:/fake/mtp-gemma4.gguf\n", encoding="utf-8"
+    )
+    resolved = OrchestratorConfig.resolve_hybrid_settings(
+        explicit_llama_mtp_model="builtin",
+        env_file=env_file,
+    )
+    assert resolved["llama_mtp_model"] is None
+    assert resolved["llama_mtp_disabled"] is False
+    assert resolved["llama_mtp_model_explicit"] is True
+
+    resolved_env = OrchestratorConfig.resolve_hybrid_settings(env_file=env_file)
+    assert resolved_env["llama_mtp_model"] == "C:/fake/mtp-gemma4.gguf"
+    assert resolved_env["llama_mtp_disabled"] is False
+    assert resolved_env["llama_mtp_model_explicit"] is False
