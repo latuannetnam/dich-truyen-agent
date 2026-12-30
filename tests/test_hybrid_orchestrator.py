@@ -3837,3 +3837,51 @@ def test_bracket_fidelity_mismatch_triggers_local_repair_lines(
     assert "50" in captured_bad_lines[0][0]["reason"]
     promoted = (ws / "translations" / "0001-ch1.txt").read_text(encoding="utf-8")
     assert "[Linh thạch +50]" in promoted
+    assert pipe.hs["local_surgical_repairs"] == {"attempted": 1, "succeeded": 1}
+    assert pipe.hs["local_chunks"]["repaired"] == 1
+
+
+def test_bracket_fidelity_unresolved_after_repair_does_not_count_as_succeeded(
+    tmp_path: Path,
+) -> None:
+    raw = "第一章 山门\n林青推开山门，他看见【灵石+50】。"
+    ws = _setup_workspace(tmp_path / "bk-repair-fail", {1: raw})
+    cfg = OrchestratorConfig(
+        workspace_root=ws,
+        engine="hybrid",
+        hybrid_quality_profile="easy",
+        hybrid_quality_revision="easy-v2",
+        hybrid_glossary_mode="off",
+        seed_chapters=0,
+        stop_after="translate",
+    )
+    captured_bad_lines: list[list[dict[str, Any]]] = []
+
+    def _chat(_messages: Any, **_kw: Any) -> LocalCompletionResult:
+        return LocalCompletionResult(
+            content="# Chương 1: Sơn Môn\n\nLâm Thanh đẩy cửa sơn môn, hắn thấy [Linh thạch].",
+            wall_seconds=0.1,
+            finish_reason="stop",
+        )
+
+    def _repair(**kw: Any) -> tuple[list[dict[str, Any]], LocalCompletionResult]:
+        captured_bad_lines.append(list(kw["bad_lines"]))
+        return (
+            [
+                {
+                    "line": 3,
+                    "text": "Lâm Thanh đẩy cửa sơn môn, hắn trông thấy [Linh thạch].",
+                }
+            ],
+            LocalCompletionResult(content="{}", wall_seconds=0.1, finish_reason="stop"),
+        )
+
+    local = _EasyFakeLocalRunner(_chat, repair_fn=_repair)
+    pipe, _tracer, _journal = _make_pipeline(ws, cfg, _FakeManager(), local)
+    result = pipe.run_translation_loop()
+    assert result["status"] == "completed"
+    assert len(captured_bad_lines) == 1
+    assert "50" in captured_bad_lines[0][0]["reason"]
+    assert pipe.hs["local_surgical_repairs"]["attempted"] == 1
+    assert pipe.hs["local_surgical_repairs"]["succeeded"] == 0
+    assert pipe.hs["local_chunks"]["repaired"] == 0

@@ -1586,9 +1586,12 @@ class HybridTranslationPipeline:
                             "text": vi_first,
                         },
                     )
-            if not is_note:
+            bracket_bad = (
+                [] if is_note else find_bracket_fidelity_bad_lines(chunk_raw, text)
+            )
+            if bracket_bad:
                 existing_bad_lines = {int(b.get("line", -1)) for b in bad_lines}
-                for bk_bad in find_bracket_fidelity_bad_lines(chunk_raw, text):
+                for bk_bad in bracket_bad:
                     if bk_bad["line"] not in existing_bad_lines:
                         bad_lines.append(bk_bad)
                         existing_bad_lines.add(bk_bad["line"])
@@ -1635,7 +1638,14 @@ class HybridTranslationPipeline:
                         style_tone=style_tone,
                         chapter_id=None if is_cont else cid,
                     )
-                    if ver.ok or _is_adherence_acceptable(ver, after_repair=True):
+                    bracket_ok_after = (
+                        True
+                        if is_note
+                        else not find_bracket_fidelity_bad_lines(chunk_raw, text)
+                    )
+                    if (
+                        ver.ok or _is_adherence_acceptable(ver, after_repair=True)
+                    ) and bracket_ok_after:
                         self.hs["local_surgical_repairs"]["succeeded"] += 1
                         self.hs["local_chunks"]["repaired"] += 1
                         ch_repaired += 1
