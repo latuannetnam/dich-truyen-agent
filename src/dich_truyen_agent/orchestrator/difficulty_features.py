@@ -16,7 +16,7 @@ import unicodedata
 
 from dich_truyen_agent.orchestrator.session_budget import count_cjk_chars
 
-FEATURE_VERSION = "v2120-features-v2"
+FEATURE_VERSION = "v2130-features-v1"
 WINDOW_SIZE = 20
 LEXICON_SOURCE = "v2120-public-linguistic-cues-v2"
 
@@ -194,11 +194,15 @@ SPEECH_VERB_CUES: tuple[str, ...] = (
 )
 
 _NOTICE_TITLE_RE = re.compile(
-    r"(?:请假|通知|公告|感言|说明|单章|更新|致歉|求票|求订阅|作者有话说|番外说明|停更|加更|推书|祝大家)"
+    r"(?:请假|通知|公告|感言|说明|单章|更新|致歉|求票|求订阅|作者有话说|番外说明|停更|加更|推书|祝大家|聊聊|汇报|说一下|推本|完结感言|补更|欠更|卡文|整理大纲)"
 )
 _NOTICE_BODY_RE = re.compile(
-    r"(?:请假|今天.*更新|明日.*更新|上架感言|推荐票|月票|求订阅|感谢.*打赏|读者老爷|兄弟们|本书|各位书友|修改一下|停更)"
+    r"(?:请假|今天.*更新|明日.*更新|上架感言|完结感言|推荐票|月票|求订阅|感谢.*打赏|读者老爷|兄弟们|本书|各位书友|修改一下|停更|补更|欠更|卡文|整理大纲|推本|月初|月底|汇报|说一下|聊聊)"
 )
+_TRANSLIT_DOT_RE = re.compile(
+    r"[\u4e00-\u9fff]{1,10}[·・•][\u4e00-\u9fff]{1,10}(?:[·・•][\u4e00-\u9fff]{1,10})*"
+)
+_FOREIGN_POS = frozenset({"nrt", "nrfg"})
 _QUOTE_BLOCK_RE = re.compile(r"[“「『\"]([^”」』\"]{1,600})[”」』\"]")
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[。！？!?…])(?:[”’」』\"'》）\)\]]*)")
 _CLAUSE_SPLIT_RE = re.compile(r"[，；,;]+")
@@ -517,6 +521,8 @@ def extract_windows(rows: list[tuple[int, str]]) -> list[dict[str, Any]]:
         sentence_lengths: list[int] = []
         clause_counts: list[int] = []
         window_entities: set[str] = set()
+        window_foreign_entities: set[str] = set()
+        translit_dot_count = 0
         speaker_turns = 0
         dialogue_titles = 0
         omitted_clauses = 0
@@ -540,6 +546,7 @@ def extract_windows(rows: list[tuple[int, str]]) -> list[dict[str, Any]]:
             matched_cue_words = {norm_text[s:e] for s, e in c_spans}
             classical_count += len(c_spans)
             special_count += _detect_special_structure_count(norm_text, c_spans)
+            translit_dot_count += len(_TRANSLIT_DOT_RE.findall(norm_text))
 
             sentences = _split_sentences(norm_text)
             for sent in sentences:
@@ -561,6 +568,11 @@ def extract_windows(rows: list[tuple[int, str]]) -> list[dict[str, Any]]:
             tokens = _tokenize_pos(norm_text)
             classical_count += _count_pos_idioms(tokens, matched_cue_words)
             window_entities.update(_extract_entities(tokens))
+            window_foreign_entities.update(
+                word
+                for word, flag in tokens
+                if flag in _FOREIGN_POS and count_cjk_chars(word) >= 2
+            )
 
             om, tot = _extract_clause_subject_omission_from_tokens(tokens)
             omitted_clauses += om
@@ -581,6 +593,8 @@ def extract_windows(rows: list[tuple[int, str]]) -> list[dict[str, Any]]:
             "iqr_over_median": None,
             "omitted_subject_rate": None,
             "special_structure_per_1k": None,
+            "transliteration_dots_per_1k": None,
+            "foreign_entities_per_1k": None,
         }
 
         if total_cjk > 0 and prose_count > 0:
@@ -591,6 +605,8 @@ def extract_windows(rows: list[tuple[int, str]]) -> list[dict[str, Any]]:
             features["speaker_turns_per_1k"] = speaker_turns * scale
             features["dialogue_titles_per_1k"] = dialogue_titles * scale
             features["special_structure_per_1k"] = special_count * scale
+            features["transliteration_dots_per_1k"] = translit_dot_count * scale
+            features["foreign_entities_per_1k"] = len(window_foreign_entities) * scale
             features["median_cjk_per_chapter"] = float(median(chapter_cjk))
             features["iqr_over_median"] = _iqr_over_median(chapter_cjk)
             if sentence_lengths:

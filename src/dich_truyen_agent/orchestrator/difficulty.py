@@ -14,6 +14,10 @@ from dich_truyen_agent.orchestrator.difficulty_features import (
     GROUP_SIGNALS,
 )
 
+SUPPORTED_FEATURE_VERSIONS: tuple[str, ...] = (
+    "v2120-features-v2",
+    "v2130-features-v1",
+)
 GROUP_WEIGHTS: dict[str, int] = {
     "classical": 25,
     "sentence_structure": 20,
@@ -60,6 +64,22 @@ def _signal_values(windows: list[dict[str, Any]], signal: str) -> list[float]:
         if val is not None and isinstance(val, (int, float)) and math.isfinite(val):
             out.append(float(val))
     return out
+
+
+def _weighted_signal_quantile(
+    windows: list[dict[str, Any]], signal: str, q: float
+) -> float:
+    pairs: list[tuple[float, int]] = []
+    for win in windows:
+        w = int(win.get("prose_count", 0))
+        if w <= 0:
+            continue
+        val = (win.get("features") or {}).get(signal)
+        if val is not None and isinstance(val, (int, float)) and math.isfinite(val):
+            pairs.append((float(val), w))
+    if not pairs:
+        return 0.0
+    return weighted_quantile(pairs, q)
 
 
 def weighted_quantile(pairs: list[tuple[float, int]], q: float) -> float:
@@ -162,6 +182,18 @@ def fit_anchors(
         if not any(info["group"] == g for info in kept_signals.values())
     ]
 
+    easy_p90_dots = _weighted_signal_quantile(easy, "transliteration_dots_per_1k", 0.90)
+    hard_p90_dots = _weighted_signal_quantile(hard, "transliteration_dots_per_1k", 0.90)
+    max_p90_dots = max(easy_p90_dots, hard_p90_dots)
+    easy_med_foreign = _weighted_signal_quantile(easy, "foreign_entities_per_1k", 0.50)
+    hard_med_foreign = _weighted_signal_quantile(hard, "foreign_entities_per_1k", 0.50)
+    max_med_foreign = max(easy_med_foreign, hard_med_foreign)
+    ood_thresholds = {
+        "transliteration_dots_median": max(0.35, 2.0 * max_p90_dots),
+        "transliteration_dots_p90": max(0.50, 3.0 * max_p90_dots),
+        "foreign_entities_median": max(4.50, 2.0 * max_med_foreign),
+    }
+
     artifact: dict[str, Any] = {
         "feature_version": FEATURE_VERSION,
         "group_weights": dict(GROUP_WEIGHTS),
@@ -174,6 +206,7 @@ def fit_anchors(
         "signals": kept_signals,
         "dropped_signals": dropped_signals,
         "dropped_groups": dropped_groups,
+        "ood_thresholds": ood_thresholds,
     }
     artifact["digest"] = _canonical_digest(artifact)
     return artifact
@@ -186,9 +219,9 @@ def verify_anchors(anchors: dict[str, Any]) -> None:
     expected = anchors.get("digest")
     if not expected or expected != _canonical_digest(anchors):
         raise ValueError("stale or corrupted calibration anchors digest")
-    if anchors.get("feature_version") != FEATURE_VERSION:
+    if anchors.get("feature_version") not in SUPPORTED_FEATURE_VERSIONS:
         raise ValueError(
-            f"feature_version mismatch: expected {FEATURE_VERSION!r}, got {anchors.get('feature_version')!r}"
+            f"feature_version mismatch: expected one of {SUPPORTED_FEATURE_VERSIONS!r}, got {anchors.get('feature_version')!r}"
         )
 
 
@@ -230,12 +263,16 @@ def classify(windows: list[dict[str, Any]], anchors: dict[str, Any]) -> dict[str
     weights = anchors.get("group_weights") or GROUP_WEIGHTS
     total_possible_weight = sum(weights.values()) or 100
 
+    anchors_fv = anchors["feature_version"]
     for win in windows:
         wv = win.get("feature_version")
-        if wv is not None and wv != anchors["feature_version"]:
-            raise ValueError(
-                f"window feature_version {wv!r} does not match anchors {anchors['feature_version']!r}"
-            )
+        if wv is not None and wv != anchors_fv:
+            if not (
+                anchors_fv == "v2120-features-v2" and wv in SUPPORTED_FEATURE_VERSIONS
+            ):
+                raise ValueError(
+                    f"window feature_version {wv!r} does not match anchors {anchors_fv!r}"
+                )
 
     scored_pairs: list[tuple[float, int]] = []
     peak_candidates: list[float] = []
@@ -313,6 +350,40 @@ def classify(windows: list[dict[str, Any]], anchors: dict[str, Any]) -> dict[str
     elif label == "uncertain" and not reasons:
         reasons.append("score_in_middle_band")
 
+    ood_thresholds = anchors.get("ood_thresholds")
+    dots_med = _weighted_signal_quantile(windows, "transliteration_dots_per_1k", 0.50)
+    dots_p90 = _weighted_signal_quantile(windows, "transliteration_dots_per_1k", 0.90)
+    foreign_med = _weighted_signal_quantile(windows, "foreign_entities_per_1k", 0.50)
+    ood_reasons: list[str] = []
+    if label == "easy" and isinstance(ood_thresholds, dict):
+        if dots_med >= float(
+            ood_thresholds.get("transliteration_dots_median", math.inf)
+        ) or dots_p90 >= float(
+            ood_thresholds.get("transliteration_dots_p90", math.inf)
+        ):
+            ood_reasons.append("transliteration_dots")
+            reasons.append("ood_transliteration")
+        if foreign_med >= float(
+            ood_thresholds.get("foreign_entities_median", math.inf)
+        ):
+            ood_reasons.append("foreign_entities")
+            reasons.append("ood_foreign_entities")
+        if ood_reasons:
+            label = "uncertain"
+
+    ood_info = {
+        "triggered": bool(ood_reasons),
+        "reasons": ood_reasons,
+        "metrics": {
+            "transliteration_dots_median": dots_med,
+            "transliteration_dots_p90": dots_p90,
+            "foreign_entities_median": foreign_med,
+        },
+        "thresholds": dict(ood_thresholds)
+        if isinstance(ood_thresholds, dict)
+        else None,
+    }
+
     return {
         "score": score,
         "median": med,
@@ -325,6 +396,7 @@ def classify(windows: list[dict[str, Any]], anchors: dict[str, Any]) -> dict[str
         "reasons": reasons,
         "quartiles": quartile_stats,
         "digest": anchors["digest"],
+        "ood": ood_info,
     }
 
 

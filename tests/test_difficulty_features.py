@@ -116,3 +116,28 @@ def test_subject_omission_not_equated_with_missing_line_start_pronoun():
     without_subject = extract_windows([(1, "转身推开木门。")])
     assert without_subject[0]["features"]["omitted_subject_rate"] is not None
     assert without_subject[0]["features"]["omitted_subject_rate"] > 0.0
+
+
+def test_v2130_extracts_transliteration_dots_and_foreign_entities():
+    assert FEATURE_VERSION == "v2130-features-v1"
+    ch = (
+        "亚修·希斯走进学院大门，看见伊芙琳·克莱尔和奥古斯都·冯·贝尔正在交谈。"
+        "亚修·希斯点头示意。"
+    )
+    windows = extract_windows([(1, ch)])
+    feats = windows[0]["features"]
+    assert feats["transliteration_dots_per_1k"] is not None
+    assert feats["transliteration_dots_per_1k"] > 0.0
+    assert feats["foreign_entities_per_1k"] is not None
+    # Content-free contract preserved
+    assert "亚修" not in json.dumps(windows, ensure_ascii=False)
+
+
+def test_expanded_author_note_patterns_are_detected():
+    for sample in (
+        "聊聊近况\n各位书友今天卡文整理大纲，补更安排明天说一下，谢谢。",
+        "完结感言\n月初和月底都感谢大家，推本新书，欠更已补完。",
+    ):
+        windows = extract_windows([(1, sample)])
+        assert windows[0]["note_count"] == 1
+        assert windows[0]["prose_count"] == 0
