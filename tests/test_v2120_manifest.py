@@ -183,9 +183,9 @@ def test_v2130_suite_union_exclusions_and_historical_digest_stability():
         sizes[s["group"]] += s["end"] - s["start"] + 1
     assert sizes == {"dev": 15, "eval": 15, "cross": 15, "continuous": 40}
 
-    # Union exclusions on GOU_ZAI: 50 holdout + 15 dev + 15 eval v2120 + 15 eval v2130 + 40 continuous = 135
+    # Union exclusions on GOU_ZAI: 50 holdout + 15 dev + 15 eval v2120 + 15 eval v2130 + 15 eval v2131 + 40 continuous = 150
     excl_gz = excluded_chapters_for_book(GOU_ZAI)
-    assert len(excl_gz) == 135
+    assert len(excl_gz) == 150
     for cid in (220, 224, 950, 954, 1320, 1324, 100, 800, 1400, 1100, 1139, 1494):
         assert cid in excl_gz
 
@@ -199,13 +199,45 @@ def test_v2130_suite_union_exclusions_and_historical_digest_stability():
         suite("v9999")
 
 
-def test_check_target_allows_v2130_and_rejects_other(tmp_path: Path):
+def test_v2131_suite_union_exclusions_and_historical_digest_stability():
+    from tools.hybrid_benchmark.v2120.manifest import (
+        KIEM_LAI,
+        manifest_digest,
+    )
+
+    assert manifest_digest("v2120") == manifest_digest()
+    assert manifest_digest("v2131") != manifest_digest("v2120")
+    assert manifest_digest("v2131") != manifest_digest("v2130")
+
+    sizes = Counter()
+    for s in suite("v2131"):
+        sizes[s["group"]] += s["end"] - s["start"] + 1
+    assert sizes == {"dev": 15, "eval": 15, "cross": 15, "continuous": 40}
+
+    excl_gz = excluded_chapters_for_book(GOU_ZAI)
+    assert len(excl_gz) == 150
+    for cid in (350, 354, 520, 524, 1250, 1254):
+        assert cid in excl_gz
+    assert len(excluded_chapters_for_book(KIEM_LAI)) == 73
+
+    # Fresh v2131 eval & cross slices are blocked during dev phase
+    assert not authorize_read(GOU_ZAI, 350, "raw", "dev", {})
+    assert not authorize_read(GOU_ZAI, 520, "raw", "dev", {})
+    assert not authorize_read(GOU_ZAI, 1250, "raw", "dev", {})
+
+
+def test_check_target_allows_v2130_and_v2131_and_rejects_other(tmp_path: Path):
     from tools.hybrid_benchmark.v2120.workspace import check_target
 
     src = tmp_path / "src"
     src.mkdir()
     root_2130 = PROJECT_ROOT / ".tmp-bench" / "v2130" / f"_pytest-{tmp_path.name}"
     assert check_target(src, root_2130, root_2130 / "slice-a") == root_2130 / "slice-a"
+    root_2131 = PROJECT_ROOT / ".tmp-bench" / "v2131" / f"_pytest-{tmp_path.name}"
+    assert check_target(src, root_2131, root_2131 / "slice-a") == root_2131 / "slice-a"
     root_other = PROJECT_ROOT / ".tmp-bench" / "other" / f"_pytest-{tmp_path.name}"
-    with pytest.raises(ValueError, match="v2120 or .tmp-bench/v2130"):
+    with pytest.raises(ValueError, match="v2120.*v2130.*v2131"):
         check_target(src, root_other, root_other / "slice-a")
+    books_target = PROJECT_ROOT / "books" / f"_pytest-{tmp_path.name}"
+    with pytest.raises(ValueError, match="v2120.*v2130.*v2131"):
+        check_target(src, books_target, books_target / "slice-a")

@@ -17,7 +17,7 @@ SHU_SHI = "shu-shi-shou-ce"
 
 KIEM_DAO = "kiem-dao-de-nhat-tien"
 CROSS_BOOKS: frozenset[str] = frozenset({KHAI_CUC, KIEM_DAO, MO_RI, SHU_SHI})
-VALID_SUITES: tuple[str, ...] = ("v2120", "v2130")
+VALID_SUITES: tuple[str, ...] = ("v2120", "v2130", "v2131")
 SEALED_CONTINUOUS_RANGE: tuple[str, int, int] = (GOU_ZAI, 1100, 1139)
 
 _SUITE_V2120: tuple[dict[str, Any], ...] = (
@@ -235,9 +235,116 @@ _SUITE_V2130: tuple[dict[str, Any], ...] = (
         "notes": (),
     },
 )
+_SUITE_V2131: tuple[dict[str, Any], ...] = (
+    # dev (15)
+    {
+        "key": "gz_dev_early",
+        "book": GOU_ZAI,
+        "group": "dev",
+        "start": 4,
+        "end": 8,
+        "predecessor": 3,
+        "snapshot": 3,
+        "notes": (),
+    },
+    {
+        "key": "gz_dev_long",
+        "book": GOU_ZAI,
+        "group": "dev",
+        "start": 670,
+        "end": 674,
+        "predecessor": 669,
+        "snapshot": 640,
+        "notes": (),
+    },
+    {
+        "key": "gz_dev_probe",
+        "book": GOU_ZAI,
+        "group": "dev",
+        "start": 1450,
+        "end": 1454,
+        "predecessor": 1449,
+        "snapshot": 1420,
+        "notes": (1453,),
+    },
+    # eval fresh (15)
+    {
+        "key": "gz_eval_v3_early",
+        "book": GOU_ZAI,
+        "group": "eval",
+        "start": 350,
+        "end": 354,
+        "predecessor": 349,
+        "snapshot": 320,
+        "notes": (),
+    },
+    {
+        "key": "gz_eval_v3_mid",
+        "book": GOU_ZAI,
+        "group": "eval",
+        "start": 520,
+        "end": 524,
+        "predecessor": 519,
+        "snapshot": 490,
+        "notes": (),
+    },
+    {
+        "key": "gz_eval_v3_late",
+        "book": GOU_ZAI,
+        "group": "eval",
+        "start": 1250,
+        "end": 1254,
+        "predecessor": 1249,
+        "snapshot": 1220,
+        "notes": (),
+    },
+    # cross fresh (15)
+    {
+        "key": "kd_cross_v3",
+        "book": KIEM_DAO,
+        "group": "cross",
+        "start": 20,
+        "end": 24,
+        "predecessor": 19,
+        "snapshot": 1,
+        "notes": (),
+    },
+    {
+        "key": "mr_cross_v3",
+        "book": MO_RI,
+        "group": "cross",
+        "start": 900,
+        "end": 904,
+        "predecessor": 899,
+        "snapshot": 866,
+        "notes": (),
+    },
+    {
+        "key": "ss_cross_v3",
+        "book": SHU_SHI,
+        "group": "cross",
+        "start": 1050,
+        "end": 1054,
+        "predecessor": 1049,
+        "snapshot": 1020,
+        "notes": (),
+    },
+    # continuous sealed (40)
+    {
+        "key": "gz_continuous_40",
+        "book": GOU_ZAI,
+        "group": "continuous",
+        "start": 1100,
+        "end": 1139,
+        "predecessor": 1099,
+        "snapshot": 1099,
+        "notes": (),
+    },
+)
 _SUITES: dict[str, tuple[dict[str, Any], ...]] = {
     "v2120": _SUITE_V2120,
     "v2130": _SUITE_V2130,
+    "v2131": _SUITE_V2131,
 }
 
 
@@ -249,11 +356,11 @@ def suite(name: str = "v2120") -> tuple[dict[str, Any], ...]:
 
 
 def excluded_chapters_for_book(book: str) -> set[int]:
-    """Return union of ALL excluded chapters: Phase 3 holdouts + v2.12 + v2.13 slices."""
+    """Return union of ALL excluded chapters: Phase 3 holdouts + v2.12 + v2.13 + v2.13.1 slices."""
     excluded: set[int] = set()
     for lo, hi in HOLDOUT_RANGES.get(book, ()):
         excluded.update(range(lo, hi + 1))
-    for spec in (*_SUITE_V2120, *_SUITE_V2130):
+    for spec in (*_SUITE_V2120, *_SUITE_V2130, *_SUITE_V2131):
         if spec["book"] == book:
             excluded.update(range(spec["start"], spec["end"] + 1))
     return excluded
@@ -269,7 +376,7 @@ def manifest_digest(name: str = "v2120") -> str:
 def _in_slice_range(book: str, chapter: int, group: str) -> bool:
     return any(
         s["book"] == book and s["group"] == group and s["start"] <= chapter <= s["end"]
-        for s in (*_SUITE_V2120, *_SUITE_V2130)
+        for s in (*_SUITE_V2120, *_SUITE_V2130, *_SUITE_V2131)
     )
 
 

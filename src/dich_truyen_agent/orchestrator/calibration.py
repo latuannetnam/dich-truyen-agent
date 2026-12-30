@@ -96,7 +96,7 @@ def resolve_calibration_from_env(
 
 BUNDLED_DEFAULT_CALIBRATION_RELPATH = "templates/calibration/v2130-gemma4-26b-qat.json"
 BUNDLED_DEFAULT_CALIBRATION_DIGEST = (
-    "a0663c252e1ed8dff4cab62a01bef504d378b52bc85159416e61a50cb2957f6e"
+    "fdc742935ce32a7a4a7f18dcb6f87c83d8d4d637eb3bc874dad7088caead0bed"
 )
 
 

@@ -741,3 +741,253 @@ def test_cli_blocks_suite_manifest_mismatch(
         out = json.loads(capsys.readouterr().out.strip())
         assert rc == 3, stage
         assert out == {"status": "blocked", "error_code": "suite_manifest_mismatch"}
+
+
+def test_load_single_pass_easy_texts_verifies_snapshot_sha_and_note_fallback(
+    tmp_path: Path,
+):
+    from hashlib import sha256
+
+    from tools.hybrid_benchmark.v2120.live_runner import _load_single_pass_easy_texts
+
+    br = tmp_path / "branch-easy"
+    rid = "run-v2131"
+    snap_dir = br / "reports" / "runs" / rid / "pre_qa_snapshots"
+    trans_dir = br / "translations"
+    snap_dir.mkdir(parents=True)
+    trans_dir.mkdir(parents=True)
+
+    pre_4 = "# Chương 4: T\n\nBản pre-QA."
+    post_4 = "# Chương 4: T\n\nBản post-QA đã vá."
+    note_5 = "# Chương 5: Nghỉ\n\nHôm nay tác giả nghỉ."
+    pre_6 = "# Chương 6: T\n\nKhông có snapshot."
+    post_6 = "# Chương 6: T\n\nSau QA."
+
+    rows = []
+    for cid, post in ((4, post_4), (5, note_5), (6, post_6)):
+        fname = f"chuong-{cid:04d}.txt"
+        (trans_dir / fname).write_text(post, encoding="utf-8", newline="\n")
+        rows.append({"chapter_id": cid, "translation_filename": fname})
+    (br / "chapters.yaml").write_text(
+        yaml.safe_dump({"schema_version": 1, "chapters": rows}), encoding="utf-8"
+    )
+    (snap_dir / "ch-0004.txt").write_text(pre_4, encoding="utf-8", newline="\n")
+    (snap_dir / "ch-0005.txt").write_text("stale note", encoding="utf-8", newline="\n")
+
+    prov = {
+        "4": {
+            "revision": "easy-v2",
+            "promoted_sha256": sha256(pre_4.encode("utf-8")).hexdigest(),
+            "is_note": False,
+        },
+        "5": {
+            "revision": "easy-v2",
+            "promoted_sha256": sha256(note_5.encode("utf-8")).hexdigest(),
+            "is_note": True,
+        },
+        "6": {
+            "revision": "easy-v2",
+            "promoted_sha256": sha256(pre_6.encode("utf-8")).hexdigest(),
+            "is_note": False,
+        },
+    }
+    (br / "reports" / "easy-provenance.json").write_text(
+        json.dumps(prov), encoding="utf-8"
+    )
+
+    l_texts, h_texts = _load_single_pass_easy_texts(
+        br, rid, [4, 5, 6], {4: "prose", 5: "prose", 6: "prose"}
+    )
+    assert l_texts[4] == pre_4
+    assert h_texts[4] == post_4
+    # is_note=True falls back to translations/
+    assert l_texts[5] == note_5
+    assert h_texts[5] == note_5
+    # Missing snapshot falls back to translations/
+    assert l_texts[6] == post_6
+    assert h_texts[6] == post_6
+
+    # Label author_note also falls back to translations/ even if provenance has is_note=False
+    l_lbl, _ = _load_single_pass_easy_texts(br, rid, [4], {4: "author_note"})
+    assert l_lbl[4] == post_4
+
+    # Tampered snapshot fails SHA-256 verification
+    (snap_dir / "ch-0004.txt").write_text("tampered", encoding="utf-8", newline="\n")
+    with pytest.raises(ValueError, match="pre_qa_snapshot sha256 mismatch"):
+        _load_single_pass_easy_texts(br, rid, [4], {4: "prose"})
+
+
+def test_run_slices_stage_v2131_single_pass_calls_orchestrator_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from hashlib import sha256
+
+    from tools.hybrid_benchmark.v2120 import live_runner
+
+    books = tmp_path / "books"
+    bdir = books / SHU_SHI
+    (bdir / "raw").mkdir(parents=True)
+    (bdir / "translations").mkdir(parents=True)
+    (bdir / "checkpoints" / "glossary-snapshots").mkdir(parents=True)
+    (bdir / "book.yaml").write_text(
+        yaml.safe_dump(
+            {"schema_version": 1, "book_slug": SHU_SHI, "title": "术师手册"},
+            allow_unicode=True,
+        ),
+        encoding="utf-8",
+    )
+    (bdir / "style.yaml").write_text("name: tien_hiep\n", encoding="utf-8")
+
+    cat_rows, st_rows = [], []
+    for cid in (1049, 1050, 1051):
+        rf = bdir / "raw" / f"chuong-{cid:04d}.txt"
+        tf = bdir / "translations" / f"chuong-{cid:04d}.txt"
+        rf.write_text(f"第{cid}章\n正文测试。", encoding="utf-8")
+        tf.write_text(f"# Chương {cid}: T\n\nNội dung.", encoding="utf-8")
+        cat_rows.append(
+            {
+                "chapter_id": cid,
+                "original_title": f"C{cid}",
+                "raw_filename": rf.name,
+                "translation_filename": tf.name,
+            }
+        )
+        st_rows.append(
+            {
+                "chapter_id": cid,
+                "raw": {"status": "completed", "sha256": sha256_file(rf)},
+                "translation": {"status": "completed", "sha256": sha256_file(tf)},
+            }
+        )
+    (bdir / "chapters.yaml").write_text(
+        yaml.safe_dump({"schema_version": 1, "chapters": cat_rows}), encoding="utf-8"
+    )
+    (bdir / "state.yaml").write_text(
+        yaml.safe_dump({"schema_version": 1, "chapters": st_rows}), encoding="utf-8"
+    )
+    (bdir / "checkpoints" / "glossary-snapshots" / "chapter-1020.yaml").write_text(
+        yaml.safe_dump({"schema_version": 1, "terms": {}}), encoding="utf-8"
+    )
+
+    easy_calls: list[dict[str, object]] = []
+
+    class _FakeOrch:
+        def start(self, cfg):
+            if cfg.hybrid_quality_profile == "easy":
+                easy_calls.append(
+                    {
+                        "start_at": cfg.start_at,
+                        "stop_after": cfg.stop_after,
+                        "qa_repair": cfg.qa_repair,
+                        "revision": cfg.hybrid_quality_revision,
+                        "llama_autostart": cfg.llama_autostart,
+                    }
+                )
+            snap_dir = (
+                cfg.workspace_root
+                / "reports"
+                / "runs"
+                / cfg.run_id
+                / "pre_qa_snapshots"
+            )
+            snap_dir.mkdir(parents=True, exist_ok=True)
+            prov = {}
+            for cid in (1050, 1051):
+                pre = f"# Chương {cid}: T\n\nPre {cid}."
+                post = f"# Chương {cid}: T\n\nPost {cid}."
+                (
+                    cfg.workspace_root / "translations" / f"chuong-{cid:04d}.txt"
+                ).write_text(post, encoding="utf-8", newline="\n")
+                if cfg.hybrid_quality_profile == "easy":
+                    (snap_dir / f"ch-{cid:04d}.txt").write_text(
+                        pre, encoding="utf-8", newline="\n"
+                    )
+                    prov[str(cid)] = {
+                        "revision": "easy-v2",
+                        "promoted_sha256": sha256(pre.encode("utf-8")).hexdigest(),
+                        "is_note": False,
+                    }
+            if prov:
+                (cfg.workspace_root / "reports" / "easy-provenance.json").write_text(
+                    json.dumps(prov), encoding="utf-8"
+                )
+            return SimpleNamespace(status="completed", error_code=None)
+
+    monkeypatch.setattr(live_runner, "BookOrchestrator", _FakeOrch)
+
+    def fake_agy(prompt: str, *, model: str, phase: str):
+        u = {"input_tokens": 100, "cache_read_tokens": 0, "output_tokens": 20}
+        if phase.startswith("blind_"):
+            cands = json.loads(
+                prompt.split("<candidates>\n")[1].split("\n</candidates>")[0]
+            )
+            rating = {
+                "values": [8.5] * 5,
+                "errors": 0,
+                "findings": [],
+                "brackets_ok": True,
+            }
+            return json.dumps({"ratings": {k: rating for k in cands}}), u, 0.01
+        return json.dumps({"label": "prose"}), u, 0.01
+
+    import shutil
+
+    from tools.hybrid_benchmark.v2120.workspace import PROJECT_ROOT
+
+    stage_dir = PROJECT_ROOT / ".tmp-bench" / "v2131" / f"_pytest-sp-{tmp_path.name}"
+    try:
+        per_slice, _, _ = live_runner._run_slices_stage(
+            stage_dir=stage_dir,
+            specs=[
+                {
+                    "key": "ss_cross_v3",
+                    "book": SHU_SHI,
+                    "group": "cross",
+                    "start": 1050,
+                    "end": 1051,
+                    "predecessor": 1049,
+                    "snapshot": 1020,
+                    "notes": (),
+                }
+            ],
+            books=books,
+            locks={"eval_open": True, "freeze_digest": "f"},
+            models={
+                "global": "gemini-4-neon-high",
+                "translation": "gemini-helium-medium",
+                "escalation": "gemini-4-neon-medium",
+            },
+            llama_cfg={
+                "base_url": "http://127.0.0.1:1235",
+                "llama_model": None,
+                "hybrid_glossary_mode": "local",
+            },
+            mgr=SimpleNamespace(
+                is_healthy=lambda: True, start=lambda: None, stop=lambda: None
+            ),
+            local=SimpleNamespace(),
+            agy_call=fake_agy,
+            use_orchestrator=True,
+            seed_prefix="v2131-test",
+            presealed_labels={"ss_cross_v3": {1050: "prose", 1051: "prose"}},
+            suite_name="v2131",
+        )
+        assert easy_calls == [
+            {
+                "start_at": "translate",
+                "stop_after": "qa",
+                "qa_repair": "auto",
+                "revision": "easy-v2",
+                "llama_autostart": False,
+            }
+        ]
+        assert (stage_dir / "private" / "ss_cross_v3" / "L" / "ch-1050.txt").read_text(
+            encoding="utf-8"
+        ) == "# Chương 1050: T\n\nPre 1050."
+        assert (stage_dir / "private" / "ss_cross_v3" / "H" / "ch-1050.txt").read_text(
+            encoding="utf-8"
+        ) == "# Chương 1050: T\n\nPost 1050."
+        assert per_slice["ss_cross_v3"]["complete"] is True
+    finally:
+        if stage_dir.exists():
+            shutil.rmtree(stage_dir, ignore_errors=True)

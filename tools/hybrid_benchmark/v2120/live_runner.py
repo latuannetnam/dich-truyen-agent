@@ -772,6 +772,48 @@ def _load_branch_translations(branch_ws: Path, cids: list[int]) -> dict[int, str
     return out
 
 
+def _load_single_pass_easy_texts(
+    branch_ws: Path,
+    run_id: str,
+    cids: list[int],
+    labels: dict[int, str],
+) -> tuple[dict[int, str], dict[int, str]]:
+    """Load pre-QA (L) and post-QA (H) chapter texts from a single-pass easy run.
+
+    For non-note chapters, verifies ``reports/runs/<run_id>/pre_qa_snapshots/ch-<cid:04d>.txt``
+    against ``reports/easy-provenance.json[str(cid)]["promoted_sha256"]``. Falls back
+    to ``translations/`` when ``is_note`` is ``True`` (provenance or label) or when the
+    snapshot file is missing.
+    """
+    h_texts = _load_branch_translations(branch_ws, cids)
+    prov_path = branch_ws / "reports" / "easy-provenance.json"
+    prov: dict[str, Any] = {}
+    if prov_path.is_file():
+        loaded = json.loads(prov_path.read_text(encoding="utf-8"))
+        if isinstance(loaded, dict):
+            prov = loaded
+    snap_dir = branch_ws / "reports" / "runs" / run_id / "pre_qa_snapshots"
+    l_texts: dict[int, str] = {}
+    for cid in cids:
+        entry = prov.get(str(cid))
+        entry_dict = entry if isinstance(entry, dict) else {}
+        is_note = bool(
+            entry_dict.get("is_note") is True or labels.get(cid) == "author_note"
+        )
+        snap_path = snap_dir / f"ch-{cid:04d}.txt"
+        if is_note or not snap_path.is_file():
+            l_texts[cid] = h_texts[cid]
+            continue
+        snap_text = snap_path.read_text(encoding="utf-8")
+        expected_sha = str(entry_dict.get("promoted_sha256") or "")
+        if expected_sha and _sha256_text(snap_text) != expected_sha:
+            raise ValueError(
+                f"pre_qa_snapshot sha256 mismatch for ch.{cid} in run {run_id}"
+            )
+        l_texts[cid] = snap_text
+    return l_texts, h_texts
+
+
 def _write_checkpoint(
     ckpt_path: Path,
     *,
@@ -837,7 +879,7 @@ def run_dev_15(
     reuse_baselines_from: Path | None = None,
 ) -> dict[str, Any]:
     """Run the 15-chapter dev acceptance suite on real GPU/agy with strict ownership cleanup."""
-    easy_revision = "easy-v2" if suite_name == "v2130" else "easy-v1"
+    easy_revision = "easy-v2" if suite_name in ("v2130", "v2131") else "easy-v1"
     out_root = Path(root)
     dev_dir = out_root / "dev"
     private_dir = dev_dir / "private"
@@ -1353,131 +1395,198 @@ def run_dev_15(
                 branch_e = _prepare_orchestrator_branch_clone(
                     clone, clones_dir / spec["key"] / "branch-easy"
                 )
-                run_id_e1 = str(uuid4())
-                t0_e1 = time.monotonic()
-                out_e1 = BookOrchestrator().start(
-                    OrchestratorConfig(
-                        run_id=run_id_e1,
-                        workspace_root=branch_e,
-                        engine="hybrid",
-                        requested_engine="hybrid",
-                        effective_engine="hybrid",
-                        hybrid_quality_profile="easy",
-                        hybrid_quality_revision=easy_revision,
-                        hybrid_glossary_mode="local",
-                        seed_chapters=0,
-                        start_at="translate",
-                        stop_after="translate",
-                        global_model=models["global"],
-                        translation_model=models["translation"],
-                        escalation_model=models["escalation"],
-                        llama_url=llama_cfg["base_url"],
-                        llama_model=llama_cfg["llama_model"],
-                        llama_autostart=False,
-                    )
-                )
-                wall_e1 = time.monotonic() - t0_e1
-                if out_e1.status != "completed":
-                    raise RuntimeError(
-                        f"BookOrchestrator easy translate failed on {spec['key']}: {out_e1.status} ({out_e1.error_message})"
-                    )
-                tok_e1, unk_e1, sec_e1 = _read_orchestrator_run_telemetry(
-                    branch_e, run_id_e1, wall_fallback=wall_e1
-                )
-                l_texts = _load_branch_translations(branch_e, slice_cids)
-                for cid in slice_cids:
-                    rel_d = f"D/ch-{cid:04d}.txt"
-                    _save_private(private_dir, rel_d, l_texts[cid])
-                    chapter_ckpt.setdefault(str(cid), {})["D"] = {
-                        "path": rel_d,
-                        "hash": _sha256_text(l_texts[cid]),
-                        "sec": 0.0,
-                        "preroute_tok": 0,
-                        "preroute_unk": 0,
-                    }
-                _flush_ckpt()
-
-                # Prune predecessor entry (raw not copied per §8) so BookOrchestrator qa checks slice chapters only
-                _prune_predecessor_for_slice_qa(branch_e, int(spec["predecessor"]))
-
-                # Mark pure author_note chapters as already audited so batched prose QA skips them
-                prov_p = branch_e / "reports" / "easy-provenance.json"
-                if prov_p.is_file():
-                    prov_d = json.loads(prov_p.read_text(encoding="utf-8"))
-                    cat_e = (
-                        yaml.safe_load(
-                            (branch_e / "chapters.yaml").read_text(encoding="utf-8")
+                if suite_name == "v2131":
+                    run_id_e = str(uuid4())
+                    t0_e = time.monotonic()
+                    out_e = BookOrchestrator().start(
+                        OrchestratorConfig(
+                            run_id=run_id_e,
+                            workspace_root=branch_e,
+                            engine="hybrid",
+                            requested_engine="hybrid",
+                            effective_engine="hybrid",
+                            hybrid_quality_profile="easy",
+                            hybrid_quality_revision=easy_revision,
+                            hybrid_glossary_mode="local",
+                            qa_repair="auto",
+                            auto_approve=True,
+                            seed_chapters=0,
+                            start_at="translate",
+                            stop_after="qa",
+                            global_model=models["global"],
+                            translation_model=models["translation"],
+                            escalation_model=models["escalation"],
+                            llama_url=llama_cfg["base_url"],
+                            llama_model=llama_cfg["llama_model"],
+                            llama_autostart=False,
                         )
-                        or {}
                     )
-                    by_id_e = {
-                        int(r["chapter_id"]): r for r in (cat_e.get("chapters") or [])
-                    }
+                    wall_e = time.monotonic() - t0_e
+                    if out_e.status not in ("completed", "paused") and not (
+                        out_e.status == "blocked" and out_e.error_code == "needs_repair"
+                    ):
+                        raise RuntimeError(
+                            f"BookOrchestrator easy translate+qa failed on {spec['key']}: {out_e.status} ({out_e.error_message})"
+                        )
+                    l_texts, h_texts = _load_single_pass_easy_texts(
+                        branch_e, run_id_e, slice_cids, labels
+                    )
                     for cid in slice_cids:
-                        if labels.get(cid) == "author_note" and str(cid) in prov_d:
-                            tf_n = (
-                                branch_e
-                                / "translations"
-                                / str(by_id_e[cid]["translation_filename"])
-                            )
-                            if tf_n.is_file():
-                                prov_d[str(cid)]["qa_audited_sha256"] = sha256_file(
-                                    tf_n
-                                )
-                    atomic_write_text(
-                        prov_p, json.dumps(prov_d, indent=2, sort_keys=True)
+                        rel_d = f"D/ch-{cid:04d}.txt"
+                        _save_private(private_dir, rel_d, l_texts[cid])
+                        chapter_ckpt.setdefault(str(cid), {})["D"] = {
+                            "path": rel_d,
+                            "hash": _sha256_text(l_texts[cid]),
+                            "sec": 0.0,
+                            "preroute_tok": 0,
+                            "preroute_unk": 0,
+                        }
+                    _flush_ckpt()
+                    qa_err_count = 0
+                    qa_rep_p = branch_e / "reports" / "qa-report.yaml"
+                    if qa_rep_p.is_file():
+                        qa_rep_d = (
+                            yaml.safe_load(qa_rep_p.read_text(encoding="utf-8")) or {}
+                        )
+                        slice_id_set = set(slice_cids)
+                        qa_err_count = sum(
+                            1
+                            for f in (qa_rep_d.get("findings") or [])
+                            if isinstance(f, dict)
+                            and str(f.get("severity") or "").lower() == "error"
+                            and int(f.get("chapter_id", -1)) in slice_id_set
+                        )
+                    tot_tok_e, tot_unk_e, tot_sec_e = _read_orchestrator_run_telemetry(
+                        branch_e, run_id_e, wall_fallback=wall_e
                     )
+                else:
+                    run_id_e1 = str(uuid4())
+                    t0_e1 = time.monotonic()
+                    out_e1 = BookOrchestrator().start(
+                        OrchestratorConfig(
+                            run_id=run_id_e1,
+                            workspace_root=branch_e,
+                            engine="hybrid",
+                            requested_engine="hybrid",
+                            effective_engine="hybrid",
+                            hybrid_quality_profile="easy",
+                            hybrid_quality_revision=easy_revision,
+                            hybrid_glossary_mode="local",
+                            seed_chapters=0,
+                            start_at="translate",
+                            stop_after="translate",
+                            global_model=models["global"],
+                            translation_model=models["translation"],
+                            escalation_model=models["escalation"],
+                            llama_url=llama_cfg["base_url"],
+                            llama_model=llama_cfg["llama_model"],
+                            llama_autostart=False,
+                        )
+                    )
+                    wall_e1 = time.monotonic() - t0_e1
+                    if out_e1.status != "completed":
+                        raise RuntimeError(
+                            f"BookOrchestrator easy translate failed on {spec['key']}: {out_e1.status} ({out_e1.error_message})"
+                        )
+                    tok_e1, unk_e1, sec_e1 = _read_orchestrator_run_telemetry(
+                        branch_e, run_id_e1, wall_fallback=wall_e1
+                    )
+                    l_texts = _load_branch_translations(branch_e, slice_cids)
+                    for cid in slice_cids:
+                        rel_d = f"D/ch-{cid:04d}.txt"
+                        _save_private(private_dir, rel_d, l_texts[cid])
+                        chapter_ckpt.setdefault(str(cid), {})["D"] = {
+                            "path": rel_d,
+                            "hash": _sha256_text(l_texts[cid]),
+                            "sec": 0.0,
+                            "preroute_tok": 0,
+                            "preroute_unk": 0,
+                        }
+                    _flush_ckpt()
 
-                run_id_e2 = str(uuid4())
-                t0_e2 = time.monotonic()
-                out_e2 = BookOrchestrator().start(
-                    OrchestratorConfig(
-                        run_id=run_id_e2,
-                        workspace_root=branch_e,
-                        engine="hybrid",
-                        requested_engine="hybrid",
-                        effective_engine="hybrid",
-                        hybrid_quality_profile="easy",
-                        hybrid_quality_revision=easy_revision,
-                        qa_repair="auto",
-                        auto_approve=True,
-                        seed_chapters=0,
-                        start_at="qa",
-                        stop_after="qa",
-                        global_model=models["global"],
-                        translation_model=models["translation"],
-                        escalation_model=models["escalation"],
-                        llama_autostart=False,
+                    # Prune predecessor entry (raw not copied per §8) so BookOrchestrator qa checks slice chapters only
+                    _prune_predecessor_for_slice_qa(branch_e, int(spec["predecessor"]))
+
+                    # Mark pure author_note chapters as already audited so batched prose QA skips them
+                    prov_p = branch_e / "reports" / "easy-provenance.json"
+                    if prov_p.is_file():
+                        prov_d = json.loads(prov_p.read_text(encoding="utf-8"))
+                        cat_e = (
+                            yaml.safe_load(
+                                (branch_e / "chapters.yaml").read_text(encoding="utf-8")
+                            )
+                            or {}
+                        )
+                        by_id_e = {
+                            int(r["chapter_id"]): r
+                            for r in (cat_e.get("chapters") or [])
+                        }
+                        for cid in slice_cids:
+                            if labels.get(cid) == "author_note" and str(cid) in prov_d:
+                                tf_n = (
+                                    branch_e
+                                    / "translations"
+                                    / str(by_id_e[cid]["translation_filename"])
+                                )
+                                if tf_n.is_file():
+                                    prov_d[str(cid)]["qa_audited_sha256"] = sha256_file(
+                                        tf_n
+                                    )
+                        atomic_write_text(
+                            prov_p, json.dumps(prov_d, indent=2, sort_keys=True)
+                        )
+
+                    run_id_e2 = str(uuid4())
+                    t0_e2 = time.monotonic()
+                    out_e2 = BookOrchestrator().start(
+                        OrchestratorConfig(
+                            run_id=run_id_e2,
+                            workspace_root=branch_e,
+                            engine="hybrid",
+                            requested_engine="hybrid",
+                            effective_engine="hybrid",
+                            hybrid_quality_profile="easy",
+                            hybrid_quality_revision=easy_revision,
+                            qa_repair="auto",
+                            auto_approve=True,
+                            seed_chapters=0,
+                            start_at="qa",
+                            stop_after="qa",
+                            global_model=models["global"],
+                            translation_model=models["translation"],
+                            escalation_model=models["escalation"],
+                            llama_autostart=False,
+                        )
                     )
-                )
-                wall_e2 = time.monotonic() - t0_e2
-                qa_err_count = 0
-                qa_rep_p = branch_e / "reports" / "qa-report.yaml"
-                if qa_rep_p.is_file():
-                    qa_rep_d = (
-                        yaml.safe_load(qa_rep_p.read_text(encoding="utf-8")) or {}
+                    wall_e2 = time.monotonic() - t0_e2
+                    qa_err_count = 0
+                    qa_rep_p = branch_e / "reports" / "qa-report.yaml"
+                    if qa_rep_p.is_file():
+                        qa_rep_d = (
+                            yaml.safe_load(qa_rep_p.read_text(encoding="utf-8")) or {}
+                        )
+                        slice_id_set = set(slice_cids)
+                        qa_err_count = sum(
+                            1
+                            for f in (qa_rep_d.get("findings") or [])
+                            if isinstance(f, dict)
+                            and str(f.get("severity") or "").lower() == "error"
+                            and int(f.get("chapter_id", -1)) in slice_id_set
+                        )
+                    if out_e2.status not in ("completed", "paused") and not (
+                        out_e2.status == "blocked"
+                        and out_e2.error_code == "needs_repair"
+                    ):
+                        raise RuntimeError(
+                            f"BookOrchestrator easy qa failed on {spec['key']}: {out_e2.status} ({out_e2.error_message})"
+                        )
+                    tok_e2, unk_e2, sec_e2 = _read_orchestrator_run_telemetry(
+                        branch_e, run_id_e2, wall_fallback=wall_e2
                     )
-                    slice_id_set = set(slice_cids)
-                    qa_err_count = sum(
-                        1
-                        for f in (qa_rep_d.get("findings") or [])
-                        if isinstance(f, dict)
-                        and str(f.get("severity") or "").lower() == "error"
-                        and int(f.get("chapter_id", -1)) in slice_id_set
-                    )
-                if out_e2.status not in ("completed", "paused") and not (
-                    out_e2.status == "blocked" and out_e2.error_code == "needs_repair"
-                ):
-                    raise RuntimeError(
-                        f"BookOrchestrator easy qa failed on {spec['key']}: {out_e2.status} ({out_e2.error_message})"
-                    )
-                tok_e2, unk_e2, sec_e2 = _read_orchestrator_run_telemetry(
-                    branch_e, run_id_e2, wall_fallback=wall_e2
-                )
-                h_texts = _load_branch_translations(branch_e, slice_cids)
-                tot_sec_e = sec_e1 + sec_e2
-                tot_tok_e = tok_e1 + tok_e2
-                tot_unk_e = unk_e1 + unk_e2
+                    h_texts = _load_branch_translations(branch_e, slice_cids)
+                    tot_sec_e = sec_e1 + sec_e2
+                    tot_tok_e = tok_e1 + tok_e2
+                    tot_unk_e = unk_e1 + unk_e2
                 for idx_c, (cid, raw) in enumerate(chapters):
                     final_h = h_texts[cid]
                     draft_d = l_texts[cid]
@@ -1770,7 +1879,7 @@ def run_dev_15(
                 seed = int(sha256(f"v2120-dev-{cid}".encode()).hexdigest(), 16) % (
                     2**31
                 )
-                if suite_name == "v2130":
+                if suite_name in ("v2130", "v2131"):
                     products = {
                         "L0": branch_records["L0"][cid]["final"],
                         "A": branch_records["A"][cid]["final"],
@@ -1798,7 +1907,7 @@ def run_dev_15(
                     seed=seed,
                     glossary_text=_format_glossary_text(locked_terms, raw),
                 )
-                if suite_name == "v2130":
+                if suite_name in ("v2130", "v2131"):
                     graded["full_L"] = dict(graded["selective_L"])
                     graded["full_H"] = dict(graded["selective_H"])
                 for b_name, g_res in graded.items():
@@ -2034,7 +2143,7 @@ def _decide_book_route(
         choice = "hybrid"
     elif label == "hard":
         choice = "agy"
-    elif suite_name == "v2130":
+    elif suite_name in ("v2130", "v2131"):
         from dich_truyen_agent.orchestrator.book_router import (
             evaluate_probe_results,
             select_source_samples,
@@ -2401,7 +2510,7 @@ def _decide_book_route(
         "probe_tokens": probe_tok,
         "probe_seconds": round(probe_sec, 2),
     }
-    if suite_name == "v2130":
+    if suite_name in ("v2130", "v2131"):
         out_decision["ood"] = ood_info
         out_decision["source_review"] = source_review
         out_decision["probe_verdict"] = probe_verdict
@@ -2425,7 +2534,7 @@ def _run_slices_stage(
     suite_name: str = "v2120",
 ) -> tuple[dict[str, dict[str, Any]], bool, bool]:
     """Execute A, L0, easy-v1/easy-v2, and isolated blind grading across a list of slice specs."""
-    easy_revision = "easy-v2" if suite_name == "v2130" else "easy-v1"
+    easy_revision = "easy-v2" if suite_name in ("v2130", "v2131") else "easy-v1"
     private_dir = stage_dir / "private"
     clones_dir = stage_dir / "clones"
     for d in (stage_dir, private_dir, clones_dir):
@@ -2604,118 +2713,180 @@ def _run_slices_stage(
                     br_e = _prepare_orchestrator_branch_clone(
                         clone, clones_dir / skey / "branch-easy"
                     )
-                    rid_e1 = str(uuid4())
-                    t0 = time.monotonic()
-                    out_e1 = BookOrchestrator().start(
-                        OrchestratorConfig(
-                            run_id=rid_e1,
-                            workspace_root=br_e,
-                            engine="hybrid",
-                            requested_engine="hybrid",
-                            effective_engine="hybrid",
-                            hybrid_quality_profile="easy",
-                            hybrid_quality_revision=easy_revision,
-                            hybrid_glossary_mode="local",
-                            seed_chapters=0,
-                            start_at="translate",
-                            stop_after="translate",
-                            global_model=models["global"],
-                            translation_model=models["translation"],
-                            escalation_model=models["escalation"],
-                            llama_url=llama_cfg["base_url"],
-                            llama_model=llama_cfg["llama_model"],
-                            llama_autostart=False,
-                        )
-                    )
-                    wall_e1 = time.monotonic() - t0
-                    if out_e1.status != "completed":
-                        raise RuntimeError(
-                            f"easy translate failed on {skey}: {out_e1.status}"
-                        )
-                    tok_e1, unk_e1, sec_e1 = _read_orchestrator_run_telemetry(
-                        br_e, rid_e1, wall_fallback=wall_e1
-                    )
-                    l_texts = _load_branch_translations(br_e, slice_cids)
-                    _prune_predecessor_for_slice_qa(br_e, int(spec["predecessor"]))
-
-                    # Mark pure author_note chapters as audited so batched prose QA skips them
-                    prov_p = br_e / "reports" / "easy-provenance.json"
-                    if prov_p.is_file():
-                        prov_d = json.loads(prov_p.read_text(encoding="utf-8"))
-                        cat_e = (
-                            yaml.safe_load(
-                                (br_e / "chapters.yaml").read_text(encoding="utf-8")
+                    if suite_name == "v2131":
+                        rid_e = str(uuid4())
+                        t0 = time.monotonic()
+                        out_e = BookOrchestrator().start(
+                            OrchestratorConfig(
+                                run_id=rid_e,
+                                workspace_root=br_e,
+                                engine="hybrid",
+                                requested_engine="hybrid",
+                                effective_engine="hybrid",
+                                hybrid_quality_profile="easy",
+                                hybrid_quality_revision=easy_revision,
+                                hybrid_glossary_mode="local",
+                                qa_repair="auto",
+                                auto_approve=True,
+                                seed_chapters=0,
+                                start_at="translate",
+                                stop_after="qa",
+                                global_model=models["global"],
+                                translation_model=models["translation"],
+                                escalation_model=models["escalation"],
+                                llama_url=llama_cfg["base_url"],
+                                llama_model=llama_cfg["llama_model"],
+                                llama_autostart=False,
                             )
-                            or {}
                         )
-                        by_id_e = {
-                            int(r["chapter_id"]): r
-                            for r in (cat_e.get("chapters") or [])
-                        }
-                        for cid in slice_cids:
-                            if (
-                                s_labels.get(cid) == "author_note"
-                                and str(cid) in prov_d
-                            ):
-                                tf_n = (
-                                    br_e
-                                    / "translations"
-                                    / str(by_id_e[cid]["translation_filename"])
-                                )
-                                if tf_n.is_file():
-                                    prov_d[str(cid)]["qa_audited_sha256"] = sha256_file(
-                                        tf_n
-                                    )
-                        atomic_write_text(
-                            prov_p, json.dumps(prov_d, indent=2, sort_keys=True)
+                        wall_e = time.monotonic() - t0
+                        if out_e.status not in ("completed", "paused") and not (
+                            out_e.status == "blocked"
+                            and out_e.error_code == "needs_repair"
+                        ):
+                            raise RuntimeError(
+                                f"easy translate+qa failed on {skey}: {out_e.status}"
+                            )
+                        l_texts, h_texts = _load_single_pass_easy_texts(
+                            br_e, rid_e, slice_cids, s_labels
                         )
+                        qa_err_count = 0
+                        qa_rep_p = br_e / "reports" / "qa-report.yaml"
+                        if qa_rep_p.is_file():
+                            qa_rep_d = (
+                                yaml.safe_load(qa_rep_p.read_text(encoding="utf-8"))
+                                or {}
+                            )
+                            slice_set = set(slice_cids)
+                            qa_err_count = sum(
+                                1
+                                for f in (qa_rep_d.get("findings") or [])
+                                if isinstance(f, dict)
+                                and str(f.get("severity") or "").lower() == "error"
+                                and int(f.get("chapter_id", -1)) in slice_set
+                            )
+                        tok_e, unk_e, sec_e = _read_orchestrator_run_telemetry(
+                            br_e, rid_e, wall_fallback=wall_e
+                        )
+                    else:
+                        rid_e1 = str(uuid4())
+                        t0 = time.monotonic()
+                        out_e1 = BookOrchestrator().start(
+                            OrchestratorConfig(
+                                run_id=rid_e1,
+                                workspace_root=br_e,
+                                engine="hybrid",
+                                requested_engine="hybrid",
+                                effective_engine="hybrid",
+                                hybrid_quality_profile="easy",
+                                hybrid_quality_revision=easy_revision,
+                                hybrid_glossary_mode="local",
+                                seed_chapters=0,
+                                start_at="translate",
+                                stop_after="translate",
+                                global_model=models["global"],
+                                translation_model=models["translation"],
+                                escalation_model=models["escalation"],
+                                llama_url=llama_cfg["base_url"],
+                                llama_model=llama_cfg["llama_model"],
+                                llama_autostart=False,
+                            )
+                        )
+                        wall_e1 = time.monotonic() - t0
+                        if out_e1.status != "completed":
+                            raise RuntimeError(
+                                f"easy translate failed on {skey}: {out_e1.status}"
+                            )
+                        tok_e1, unk_e1, sec_e1 = _read_orchestrator_run_telemetry(
+                            br_e, rid_e1, wall_fallback=wall_e1
+                        )
+                        l_texts = _load_branch_translations(br_e, slice_cids)
+                        _prune_predecessor_for_slice_qa(br_e, int(spec["predecessor"]))
 
-                    rid_e2 = str(uuid4())
-                    t0 = time.monotonic()
-                    out_e2 = BookOrchestrator().start(
-                        OrchestratorConfig(
-                            run_id=rid_e2,
-                            workspace_root=br_e,
-                            engine="hybrid",
-                            requested_engine="hybrid",
-                            effective_engine="hybrid",
-                            hybrid_quality_profile="easy",
-                            hybrid_quality_revision=easy_revision,
-                            qa_repair="auto",
-                            auto_approve=True,
-                            seed_chapters=0,
-                            start_at="qa",
-                            stop_after="qa",
-                            global_model=models["global"],
-                            translation_model=models["translation"],
-                            escalation_model=models["escalation"],
-                            llama_autostart=False,
+                        # Mark pure author_note chapters as audited so batched prose QA skips them
+                        prov_p = br_e / "reports" / "easy-provenance.json"
+                        if prov_p.is_file():
+                            prov_d = json.loads(prov_p.read_text(encoding="utf-8"))
+                            cat_e = (
+                                yaml.safe_load(
+                                    (br_e / "chapters.yaml").read_text(encoding="utf-8")
+                                )
+                                or {}
+                            )
+                            by_id_e = {
+                                int(r["chapter_id"]): r
+                                for r in (cat_e.get("chapters") or [])
+                            }
+                            for cid in slice_cids:
+                                if (
+                                    s_labels.get(cid) == "author_note"
+                                    and str(cid) in prov_d
+                                ):
+                                    tf_n = (
+                                        br_e
+                                        / "translations"
+                                        / str(by_id_e[cid]["translation_filename"])
+                                    )
+                                    if tf_n.is_file():
+                                        prov_d[str(cid)]["qa_audited_sha256"] = (
+                                            sha256_file(tf_n)
+                                        )
+                            atomic_write_text(
+                                prov_p, json.dumps(prov_d, indent=2, sort_keys=True)
+                            )
+
+                        rid_e2 = str(uuid4())
+                        t0 = time.monotonic()
+                        out_e2 = BookOrchestrator().start(
+                            OrchestratorConfig(
+                                run_id=rid_e2,
+                                workspace_root=br_e,
+                                engine="hybrid",
+                                requested_engine="hybrid",
+                                effective_engine="hybrid",
+                                hybrid_quality_profile="easy",
+                                hybrid_quality_revision=easy_revision,
+                                qa_repair="auto",
+                                auto_approve=True,
+                                seed_chapters=0,
+                                start_at="qa",
+                                stop_after="qa",
+                                global_model=models["global"],
+                                translation_model=models["translation"],
+                                escalation_model=models["escalation"],
+                                llama_autostart=False,
+                            )
                         )
-                    )
-                    wall_e2 = time.monotonic() - t0
-                    if out_e2.status not in ("completed", "paused") and not (
-                        out_e2.status == "blocked"
-                        and out_e2.error_code == "needs_repair"
-                    ):
-                        raise RuntimeError(f"easy qa failed on {skey}: {out_e2.status}")
-                    qa_err_count = 0
-                    qa_rep_p = br_e / "reports" / "qa-report.yaml"
-                    if qa_rep_p.is_file():
-                        qa_rep_d = (
-                            yaml.safe_load(qa_rep_p.read_text(encoding="utf-8")) or {}
+                        wall_e2 = time.monotonic() - t0
+                        if out_e2.status not in ("completed", "paused") and not (
+                            out_e2.status == "blocked"
+                            and out_e2.error_code == "needs_repair"
+                        ):
+                            raise RuntimeError(
+                                f"easy qa failed on {skey}: {out_e2.status}"
+                            )
+                        qa_err_count = 0
+                        qa_rep_p = br_e / "reports" / "qa-report.yaml"
+                        if qa_rep_p.is_file():
+                            qa_rep_d = (
+                                yaml.safe_load(qa_rep_p.read_text(encoding="utf-8"))
+                                or {}
+                            )
+                            slice_set = set(slice_cids)
+                            qa_err_count = sum(
+                                1
+                                for f in (qa_rep_d.get("findings") or [])
+                                if isinstance(f, dict)
+                                and str(f.get("severity") or "").lower() == "error"
+                                and int(f.get("chapter_id", -1)) in slice_set
+                            )
+                        tok_e2, unk_e2, sec_e2 = _read_orchestrator_run_telemetry(
+                            br_e, rid_e2, wall_fallback=wall_e2
                         )
-                        slice_set = set(slice_cids)
-                        qa_err_count = sum(
-                            1
-                            for f in (qa_rep_d.get("findings") or [])
-                            if isinstance(f, dict)
-                            and str(f.get("severity") or "").lower() == "error"
-                            and int(f.get("chapter_id", -1)) in slice_set
-                        )
-                    tok_e2, unk_e2, sec_e2 = _read_orchestrator_run_telemetry(
-                        br_e, rid_e2, wall_fallback=wall_e2
-                    )
-                    h_texts = _load_branch_translations(br_e, slice_cids)
+                        h_texts = _load_branch_translations(br_e, slice_cids)
+                        tok_e = tok_e1 + tok_e2
+                        unk_e = unk_e1 + unk_e2
+                        sec_e = sec_e1 + sec_e2
                     for cid in slice_cids:
                         _save_private(
                             private_dir, f"{skey}/L/ch-{cid:04d}.txt", l_texts[cid]
@@ -2725,9 +2896,9 @@ def _run_slices_stage(
                         )
                     s_state.update(
                         easy_done=True,
-                        tok_e=tok_e1 + tok_e2,
-                        unk_e=unk_e1 + unk_e2,
-                        sec_e=sec_e1 + sec_e2,
+                        tok_e=tok_e,
+                        unk_e=unk_e,
+                        sec_e=sec_e,
                         qa_errors=qa_err_count,
                     )
                     atomic_write_text(
@@ -3019,7 +3190,7 @@ def run_eval_and_cross(
         )
         pending_books = [b for b in by_book if b not in router_decisions]
         if (
-            suite_name == "v2130"
+            suite_name in ("v2130", "v2131")
             and use_orchestrator
             and pending_books
             and not mgr.is_healthy()
