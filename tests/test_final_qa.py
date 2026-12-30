@@ -1112,3 +1112,101 @@ def test_graph_qa_batch_uses_probe_and_evaluate_quota_guard(tmp_path: Path):
     res = orch.start(cfg)
     assert res.status == "paused"
     assert "probe" in graph_calls and "evaluate" in graph_calls
+
+
+def test_failed_retry_does_not_resolve_stale_truncated_chapter_finding(tmp_path: Path):
+    from dich_truyen_agent.orchestrator.final_qa import (
+        _format_interleaved_bilingual_with_last_region,
+        run_batched_bilingual_qa,
+    )
+
+    wf = build_crawl_approved_workspace(tmp_path / "retry-fail-bqa", chapter_count=3)
+    cat = load_yaml_model(wf.catalog, ChapterCatalog)
+    st = load_yaml_model(wf.state, BookState).model_copy(
+        update={"easy_revision_managed": True}
+    )
+    expected_last = {}
+    for i, ch in enumerate(cat.chapters):
+        raw = f"第{ch.chapter_id}章 山门\n林青走进山门，说道：“不错。”\n"
+        vi = f"# Chương {ch.chapter_id}: Sơn Môn\n\nLâm Thanh bước vào sơn môn.\n"
+        rf = wf.root / "raw" / ch.raw_filename
+        rf.write_text(raw, encoding="utf-8")
+        tf = wf.root / "translations" / ch.translation_filename
+        tf.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_text(tf, vi)
+        st.chapters[i].translation = StageRecord(
+            status=StageStatus.COMPLETED,
+            canonical_path=f"translations/{ch.translation_filename}",
+            sha256=sha256_file(tf),
+        )
+        _, last_r = _format_interleaved_bilingual_with_last_region(raw, vi)
+        expected_last[ch.chapter_id] = last_r
+    atomic_write_yaml(wf.state, st)
+
+    scope = "r" * 64
+    store = RoutingStore(wf.root / "reports" / "runs" / "run-retry-fail")
+    for ch in cat.chapters:
+        tf = wf.root / "translations" / ch.translation_filename
+        store.record_finding(
+            scope_digest=scope,
+            chapter_id=ch.chapter_id,
+            content_hash=sha256_file(tf),
+            source_hash="s",
+            severity="error",
+            reason_code="confirmation_serious_defect",
+            payload={"errors": 1},
+        )
+
+    phases: list[str] = []
+
+    def fake_agy(prompt: str, *, model: str, phase: str):
+        phases.append(phase)
+        if phase.startswith("final_qa_batch_"):
+            return {
+                "status": "ok",
+                "result": {
+                    "chapters": {
+                        "1": {
+                            "checked_last_region": expected_last[1],
+                            "defects": [],
+                            "patches": [],
+                        },
+                        "2": {
+                            "checked_last_region": expected_last[2],
+                            "defects": [],
+                            "patches": [],
+                        },
+                        # Chapter 3 is truncated with empty defects/patches
+                        "3": {
+                            "checked_last_region": "r1",
+                            "defects": [],
+                            "patches": [],
+                        },
+                    }
+                },
+                "usage": {
+                    "input_tokens": 50,
+                    "cache_read_tokens": 0,
+                    "output_tokens": 10,
+                },
+                "duration_seconds": 0.1,
+            }
+        # Retry fails transiently
+        return {"status": "error", "error_code": "transient_timeout"}
+
+    res = run_batched_bilingual_qa(
+        wf.root,
+        store=store,
+        scope_digest=scope,
+        epoch=0,
+        chapter_ids=[1, 2, 3],
+        agy_batch_call=fake_agy,
+        model="gemini-4-neon-medium",
+    )
+    assert res["status"] == "ok"
+    assert phases == ["final_qa_batch_1", "final_qa_retry_3"]
+    # Chapters 1 and 2 resolved cleanly; chapter 3 MUST remain unresolved
+    unresolved_cids = sorted(
+        int(f["chapter_id"]) for f in store.list_findings(scope, include_resolved=False)
+    )
+    assert unresolved_cids == [3]

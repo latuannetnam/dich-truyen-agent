@@ -1054,6 +1054,10 @@ def run_batched_bilingual_qa(
                 )
             )
             if missing_key or bad_last_region:
+                # Drop any stale truncated entry so a failed/empty retry cannot
+                # falsely mark the chapter clean and resolve open findings.
+                ch_results.pop(str(cid), None)
+                ch_results.pop(cid, None)
                 incomplete_chs.append(ch)
 
         for retry_ch in incomplete_chs:
