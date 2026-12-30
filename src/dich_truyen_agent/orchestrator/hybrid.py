@@ -391,9 +391,11 @@ class HybridTranslationPipeline:
         llama_runner: Any = None,
         observer: Callable[..., None] | None = None,
         easy_monitor_runner: Any = None,
+        streaming_qa_coordinator: Any = None,
     ) -> None:
         self.observer = observer
         self.easy_monitor_runner = easy_monitor_runner
+        self.streaming_qa_coordinator = streaming_qa_coordinator
         self._benchmark_prompt: Callable | None = None
         self._prompt_meta: dict = {}
         self.config = config
@@ -2356,6 +2358,7 @@ class HybridTranslationPipeline:
         easy_first_fail: int | None = None
         easy_conf_pending: dict[str, Any] | None = None
         easy_locked_to_agy = False
+        drained_streaming_qa = False
         if self.easy:
             from dich_truyen_agent.orchestrator.routing_store import RoutingStore
 
@@ -2408,6 +2411,16 @@ class HybridTranslationPipeline:
                     }
                 work_data = work_res.data
                 if work_data.get("state") == "completed":
+                    if self.streaming_qa_coordinator is not None:
+                        drain_res = self.streaming_qa_coordinator.finish_and_drain()
+                        drained_streaming_qa = True
+                        if drain_res.get("status") in _PAUSE_STATUSES:
+                            return {
+                                "status": str(drain_res["status"]),
+                                "phase": "translate",
+                                "error_code": drain_res.get("error_code"),
+                                "error_message": "Streaming QA paused on quota",
+                            }
                     return {
                         "status": (
                             "completed"
@@ -3038,6 +3051,48 @@ class HybridTranslationPipeline:
                                     json.dumps(prov_data, indent=2, sort_keys=True),
                                 )
                                 self._prev_easy_was_note = bool(is_easy_note)
+                                if self.streaming_qa_coordinator is not None:
+                                    from dich_truyen_agent.orchestrator.final_qa import (
+                                        _load_glossary_summary,
+                                    )
+
+                                    gloss_excerpt, rejected_aliases = (
+                                        _load_glossary_summary(
+                                            self.workspace_root, raw_text
+                                        )
+                                    )
+                                    self.streaming_qa_coordinator.enqueue_chapter(
+                                        chapter_id=cid,
+                                        raw=raw_text,
+                                        vi=canonical_chapter_text(joined, cid),
+                                        promoted_sha256=prom_hash,
+                                        cjk=raw_cjk,
+                                        revision=str(
+                                            self.config.hybrid_quality_revision
+                                            or "easy-v2"
+                                        ),
+                                        gloss_excerpt=gloss_excerpt,
+                                        rejected_aliases=rejected_aliases,
+                                        is_note=bool(is_easy_note),
+                                    )
+                                    self.streaming_qa_coordinator.commit_ready_batches()
+                                    q_stop = (
+                                        self.streaming_qa_coordinator.has_quota_stop()
+                                    )
+                                    if q_stop is not None:
+                                        drain_res = self.streaming_qa_coordinator.finish_and_drain()
+                                        drained_streaming_qa = True
+                                        return {
+                                            "status": str(
+                                                drain_res.get("status")
+                                                or q_stop.get("status")
+                                                or "paused"
+                                            ),
+                                            "phase": "translate",
+                                            "error_code": drain_res.get("error_code")
+                                            or q_stop.get("error_code"),
+                                            "error_message": "Streaming QA paused on quota",
+                                        }
                             elif self.config.hybrid_glossary_mode == "local":
                                 self._mine_local_chapter_glossary(cid, raw_text)
                             self.tracer.write_summary()
@@ -3085,6 +3140,8 @@ class HybridTranslationPipeline:
         except _Collision as exc:
             return _blocked(str(exc), "glossary_alias_collision")
         finally:
+            if self.streaming_qa_coordinator is not None and not drained_streaming_qa:
+                self.streaming_qa_coordinator.finish_and_drain()
             self._close_aux_sessions()
             self.llama_manager.stop()
             self.tracer.write_summary()

@@ -787,6 +787,90 @@ def _combine_error_text(res: Any, res_data: dict[str, Any] | None = None) -> str
     return "\n".join(parts)
 
 
+def make_agy_qa_batch_callable(
+    *,
+    runner: Any,
+    workspace_root: Path,
+    run_id: str,
+    run_dir: Path,
+    quota_guard: Any = None,
+    auto_wait_5h: bool = True,
+) -> Callable[..., dict[str, Any]]:
+    """Build a quota-guarded, read-only agy batch QA callable shared by translate and qa nodes."""
+    from dich_truyen_agent.orchestrator.quality_agent import _check_quota
+    from dich_truyen_agent.orchestrator.runners.llama_server import (
+        _extract_json_object,
+    )
+
+    qa_settings = json.dumps(
+        {
+            "useG1Credits": False,
+            "agentMode": "accept-edits",
+            "toolPermission": "request-review",
+            "allowNonWorkspaceAccess": False,
+            "permissions": {
+                "allow": [],
+                "deny": [
+                    "command(*)",
+                    "mcp(*)",
+                    "read_url(*)",
+                    "execute_url(*)",
+                    "write_file(*)",
+                ],
+            },
+        },
+        separators=(",", ":"),
+    )
+
+    def _agy_qa_batch(prompt: str, *, model: str, phase: str) -> dict[str, Any]:
+        del phase
+        q_block = _check_quota(
+            quota_guard,
+            model,
+            auto_wait_5h=bool(auto_wait_5h),
+        )
+        if q_block is not None:
+            return {
+                "status": q_block["status"],
+                "error_code": q_block.get("error_code") or q_block.get("reason"),
+            }
+        sess = runner.open_translation_session(
+            workspace=workspace_root,
+            model=model,
+            run_id=run_id,
+            settings_json=qa_settings,
+            timeout_seconds=600,
+            log_dir=run_dir / "harness",
+        )
+        try:
+            res = sess.send_turn(prompt, timeout_seconds=600)
+        finally:
+            try:
+                sess.close()
+            except Exception:
+                pass
+        if res.exit_code != 0:
+            return {"status": "error", "error_code": res.failure_detail}
+        data = res.data if isinstance(res.data, dict) else {}
+        raw_txt = str(
+            data.get("response") or data.get("result") or data.get("text") or ""
+        )
+        parsed = _extract_json_object(raw_txt) or {}
+        dur = (
+            (res.ended_at - res.started_at).total_seconds()
+            if res.ended_at and res.started_at
+            else 0.0
+        )
+        return {
+            "status": "ok",
+            "result": parsed,
+            "usage": data.get("usage") if isinstance(data.get("usage"), dict) else {},
+            "duration_seconds": max(0.0, dur),
+        }
+
+    return _agy_qa_batch
+
+
 def build_orchestrator_graph(
     ops: WorkspaceOps,
     runner: HarnessRunner,
@@ -1524,28 +1608,85 @@ def build_orchestrator_graph(
 
         if effective_config is not None and chosen_engine == "hybrid":
             from dich_truyen_agent.orchestrator.hybrid import HybridTranslationPipeline
+            from dich_truyen_agent.orchestrator.routing_store import RoutingStore
+            from dich_truyen_agent.orchestrator.streaming_qa import (
+                StreamingEasyQACoordinator,
+                should_enable_streaming_qa,
+            )
 
             active_j = journal or AttemptJournal(run_dir / "attempts.json")
+            active_tracer = tracer or ActivityTracer(
+                run_dir,
+                RunSummary(
+                    run_id=run_id,
+                    start_at=config.start_at,
+                    stop_after=config.stop_after,
+                    selected_span=(config.start_at, config.stop_after),
+                    current_phase="translate",
+                    requested_formats=config.formats,
+                ),
+            )
+            streaming_qa_coordinator = None
+            is_easy_managed = effective_config.hybrid_quality_profile == "easy"
+            if should_enable_streaming_qa(
+                effective_config,
+                is_easy_managed=is_easy_managed,
+                agy_runner=runner,
+            ):
+                qa_store = RoutingStore(run_dir)
+                qa_scope_digest = (
+                    sha256_file(paths.source_scope)
+                    if paths.source_scope.is_file()
+                    else (
+                        sha256_file(paths.chapters) if paths.chapters.is_file() else ""
+                    )
+                )
+                style_name = ""
+                tone = ""
+                if paths.style.is_file():
+                    try:
+                        st_y = yaml.safe_load(paths.style.read_text(encoding="utf-8"))
+                        if isinstance(st_y, dict):
+                            style_name = str(st_y.get("name") or "")
+                            tone = str(st_y.get("tone") or "")
+                    except Exception:
+                        style_name = ""
+                        tone = ""
+                esc_model = (
+                    getattr(effective_config, "escalation_model", None)
+                    or "gemini-4-neon-medium"
+                )
+                streaming_qa_coordinator = StreamingEasyQACoordinator(
+                    workspace_root=workspace_root,
+                    run_dir=run_dir,
+                    store=qa_store,
+                    scope_digest=qa_scope_digest,
+                    epoch=int(state.get("routing_epoch", 0)),
+                    agy_batch_call=make_agy_qa_batch_callable(
+                        runner=runner,
+                        workspace_root=workspace_root,
+                        run_id=run_id,
+                        run_dir=run_dir,
+                        quota_guard=active_quota_guard,
+                        auto_wait_5h=bool(
+                            getattr(effective_config, "quota_auto_wait_5h", True)
+                        ),
+                    ),
+                    model=esc_model,
+                    style_name=style_name,
+                    tone=tone,
+                    tracer=active_tracer,
+                )
             hybrid_pipe = HybridTranslationPipeline(
                 config=effective_config,
                 workspace_root=workspace_root,
                 run_dir=run_dir,
-                tracer=tracer
-                or ActivityTracer(
-                    run_dir,
-                    RunSummary(
-                        run_id=run_id,
-                        start_at=config.start_at,
-                        stop_after=config.stop_after,
-                        selected_span=(config.start_at, config.stop_after),
-                        current_phase="translate",
-                        requested_formats=config.formats,
-                    ),
-                ),
+                tracer=active_tracer,
                 journal=active_j,
                 agy_runner=runner,
                 quota_guard=active_quota_guard,
                 observer=hybrid_observer,
+                streaming_qa_coordinator=streaming_qa_coordinator,
             )
             return hybrid_pipe.run_translation_loop()
 
@@ -2539,9 +2680,6 @@ def build_orchestrator_graph(
                 run_final_qa,
             )
             from dich_truyen_agent.orchestrator.routing_store import RoutingStore
-            from dich_truyen_agent.orchestrator.runners.llama_server import (
-                _extract_json_object,
-            )
 
             run_dir = Path(state["run_dir"])
             store = RoutingStore(run_dir)
@@ -2637,84 +2775,14 @@ def build_orchestrator_graph(
                     easy_cids.append(ch.chapter_id)
                 if easy_cids:
                     ran_batched_bqa = True
-
-                    def _agy_qa_batch(
-                        prompt: str, *, model: str, phase: str
-                    ) -> dict[str, Any]:
-                        from dich_truyen_agent.orchestrator.quality_agent import (
-                            _check_quota,
-                        )
-
-                        q_block = _check_quota(
-                            active_quota_guard,
-                            model,
-                            auto_wait_5h=bool(
-                                getattr(config, "quota_auto_wait_5h", True)
-                            ),
-                        )
-                        if q_block is not None:
-                            return {
-                                "status": q_block["status"],
-                                "error_code": q_block.get("error_code")
-                                or q_block.get("reason"),
-                            }
-                        qa_settings = json.dumps(
-                            {
-                                "useG1Credits": False,
-                                "agentMode": "accept-edits",
-                                "toolPermission": "request-review",
-                                "allowNonWorkspaceAccess": False,
-                                "permissions": {
-                                    "allow": [],
-                                    "deny": [
-                                        "command(*)",
-                                        "mcp(*)",
-                                        "read_url(*)",
-                                        "execute_url(*)",
-                                        "write_file(*)",
-                                    ],
-                                },
-                            },
-                            separators=(",", ":"),
-                        )
-                        sess = runner.open_translation_session(
-                            workspace=workspace_root,
-                            model=model,
-                            run_id=state["run_id"],
-                            settings_json=qa_settings,
-                            timeout_seconds=600,
-                            log_dir=run_dir / "harness",
-                        )
-                        try:
-                            res = sess.send_turn(prompt, timeout_seconds=600)
-                        finally:
-                            try:
-                                sess.close()
-                            except Exception:
-                                pass
-                        if res.exit_code != 0:
-                            return {"status": "error", "error_code": res.failure_detail}
-                        data = res.data if isinstance(res.data, dict) else {}
-                        raw_txt = str(
-                            data.get("response")
-                            or data.get("result")
-                            or data.get("text")
-                            or ""
-                        )
-                        parsed = _extract_json_object(raw_txt) or {}
-                        dur = (
-                            (res.ended_at - res.started_at).total_seconds()
-                            if res.ended_at and res.started_at
-                            else 0.0
-                        )
-                        return {
-                            "status": "ok",
-                            "result": parsed,
-                            "usage": data.get("usage")
-                            if isinstance(data.get("usage"), dict)
-                            else {},
-                            "duration_seconds": max(0.0, dur),
-                        }
+                    _agy_qa_batch = make_agy_qa_batch_callable(
+                        runner=runner,
+                        workspace_root=workspace_root,
+                        run_id=state["run_id"],
+                        run_dir=run_dir,
+                        quota_guard=active_quota_guard,
+                        auto_wait_5h=bool(getattr(config, "quota_auto_wait_5h", True)),
+                    )
 
                     bqa_res = run_batched_bilingual_qa(
                         workspace_root,

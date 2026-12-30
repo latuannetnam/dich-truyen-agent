@@ -371,3 +371,413 @@ def test_validate_bilingual_patch_with_meta_blocks_archaic_modern_pronoun_on_bod
     assert lines[0] == "# Chương 1: Chuyện của tôi"
     assert lines[2] == "Hắn lắc đầu."
     assert lines[3] == "Hắn đứng dậy."
+
+
+def test_should_enable_streaming_qa_respects_stop_after_and_flags():
+    from types import SimpleNamespace
+
+    from dich_truyen_agent.orchestrator.streaming_qa import (
+        should_enable_streaming_qa,
+    )
+
+    runner = SimpleNamespace(open_translation_session=lambda **_kw: None)
+    cfg_translate = SimpleNamespace(
+        stop_after="translate",
+        qa_repair="auto",
+        qa_repair_manifest=None,
+    )
+    assert (
+        should_enable_streaming_qa(
+            cfg_translate, is_easy_managed=True, agy_runner=runner
+        )
+        is False
+    )
+
+    cfg_crawl = SimpleNamespace(
+        stop_after="crawl",
+        qa_repair="auto",
+        qa_repair_manifest=None,
+    )
+    assert (
+        should_enable_streaming_qa(cfg_crawl, is_easy_managed=True, agy_runner=runner)
+        is False
+    )
+
+    cfg_qa = SimpleNamespace(
+        stop_after="qa",
+        qa_repair="auto",
+        qa_repair_manifest=None,
+    )
+    assert (
+        should_enable_streaming_qa(cfg_qa, is_easy_managed=True, agy_runner=runner)
+        is True
+    )
+    assert (
+        should_enable_streaming_qa(cfg_qa, is_easy_managed=False, agy_runner=runner)
+        is False
+    )
+    assert (
+        should_enable_streaming_qa(cfg_qa, is_easy_managed=True, agy_runner=None)
+        is False
+    )
+    assert (
+        should_enable_streaming_qa(
+            cfg_qa, is_easy_managed=True, agy_runner=SimpleNamespace()
+        )
+        is False
+    )
+
+    cfg_report = SimpleNamespace(
+        stop_after="qa",
+        qa_repair="report",
+        qa_repair_manifest=None,
+    )
+    assert (
+        should_enable_streaming_qa(cfg_report, is_easy_managed=True, agy_runner=runner)
+        is False
+    )
+
+
+def test_streaming_qa_coordinator_single_writer_snapshots_and_zero_duplicate_qa_node(
+    tmp_path, monkeypatch
+):
+    import json
+    import threading
+    from types import SimpleNamespace
+
+    from dich_truyen_agent.checkpoints import approve_full_crawl
+    from dich_truyen_agent.models import (
+        BookState,
+        ChapterCatalog,
+        CrawlReport,
+        StageRecord,
+        StageStatus,
+    )
+    from dich_truyen_agent.orchestrator import BookOrchestrator
+    from dich_truyen_agent.orchestrator.models import OrchestratorConfig
+    from dich_truyen_agent.orchestrator.routing_store import RoutingStore
+    import dich_truyen_agent.orchestrator.streaming_qa as streaming_qa_mod
+    from dich_truyen_agent.orchestrator.streaming_qa import (
+        PRE_QA_SNAPSHOTS_DIRNAME,
+        StreamingEasyQACoordinator,
+        save_pre_qa_snapshot,
+    )
+    from dich_truyen_agent.storage import (
+        atomic_write_text,
+        atomic_write_yaml,
+        load_yaml_model,
+        sha256_file,
+    )
+    from orchestrator_support import build_crawl_approved_workspace
+
+    wf = build_crawl_approved_workspace(tmp_path / "stream-book", chapter_count=2)
+    cat = load_yaml_model(wf.catalog, ChapterCatalog)
+    st = load_yaml_model(wf.state, BookState).model_copy(
+        update={"easy_revision_managed": True}
+    )
+    run_dir = wf.root / "reports" / "runs" / "run-stream"
+    run_dir.mkdir(parents=True, exist_ok=True)
+    prov_path = wf.root / "reports" / "easy-provenance.json"
+    prov_data: dict[str, Any] = {}
+    vi_texts: dict[int, str] = {}
+    raw_texts: dict[int, str] = {}
+    shas: dict[int, str] = {}
+
+    for i, ch in enumerate(cat.chapters):
+        cid = ch.chapter_id
+        rf = wf.root / "raw" / ch.raw_filename
+        tf = wf.root / "translations" / ch.translation_filename
+        tf.parent.mkdir(parents=True, exist_ok=True)
+        raw_txt = f"第{cid}章 测试\n林青摇头。\n"
+        vi_txt = f"# Chương {cid}: Thử\n\nLâm Thanh lắc đầu.\n"
+        atomic_write_text(rf, raw_txt)
+        atomic_write_text(tf, vi_txt)
+        sha = sha256_file(tf)
+        raw_texts[cid] = raw_txt
+        vi_texts[cid] = vi_txt
+        shas[cid] = sha
+        prov_data[str(cid)] = {
+            "revision": "easy-v2",
+            "promoted_sha256": sha,
+            "is_note": False,
+        }
+        st.chapters[i].raw.sha256 = sha256_file(rf)
+        st.chapters[i].translation = StageRecord(
+            status=StageStatus.COMPLETED,
+            canonical_path=f"translations/{ch.translation_filename}",
+            sha256=sha,
+        )
+    atomic_write_yaml(wf.state, st)
+    approve_full_crawl(wf.root, load_yaml_model(wf.report, CrawlReport))
+    atomic_write_text(prov_path, json.dumps(prov_data, indent=2, sort_keys=True))
+    atomic_write_text(
+        wf.root / "reports" / "routing-pointer.json",
+        json.dumps({"run_id": "run-stream"}),
+    )
+
+    main_tid = threading.get_ident()
+    worker_tids: list[int] = []
+    revision_tids: list[int] = []
+    traced_invs: list[dict[str, Any]] = []
+
+    orig_begin = streaming_qa_mod.begin_revision
+
+    def tracked_begin(*args: Any, **kwargs: Any) -> Any:
+        revision_tids.append(threading.get_ident())
+        return orig_begin(*args, **kwargs)
+
+    monkeypatch.setattr(streaming_qa_mod, "begin_revision", tracked_begin)
+
+    def fake_agy(prompt: str, *, model: str, phase: str) -> dict[str, Any]:
+        worker_tids.append(threading.get_ident())
+        last_r_1 = _format_interleaved_bilingual_with_last_region(
+            raw_texts[1], vi_texts[1]
+        )[1]
+        last_r_2 = _format_interleaved_bilingual_with_last_region(
+            raw_texts[2], vi_texts[2]
+        )[1]
+        return {
+            "status": "ok",
+            "duration_seconds": 0.2,
+            "usage": {"input_tokens": 50, "cache_read_tokens": 0, "output_tokens": 10},
+            "result": {
+                "chapters": {
+                    "1": {
+                        "checked_last_region": last_r_1,
+                        "defects": [
+                            {
+                                "code": "major_mistranslation",
+                                "line": 3,
+                                "source_ids": ["s2"],
+                            }
+                        ],
+                        "patches": [{"line": 3, "text": "Lâm Thanh gật đầu."}],
+                    },
+                    "2": {
+                        "checked_last_region": last_r_2,
+                        "defects": [],
+                        "patches": [],
+                    },
+                }
+            },
+        }
+
+    store = RoutingStore(run_dir)
+    tracer = SimpleNamespace(record_invocation=traced_invs.append)
+    coord = StreamingEasyQACoordinator(
+        workspace_root=wf.root,
+        run_dir=run_dir,
+        store=store,
+        scope_digest="s" * 64,
+        epoch=0,
+        agy_batch_call=fake_agy,
+        model="gemini-4-neon-medium",
+        style_name="tien_hiep",
+        tone="archaic",
+        tracer=tracer,
+        max_workers=2,
+        max_chapters=2,
+        max_cjk=6800,
+    )
+
+    for cid in (1, 2):
+        coord.enqueue_chapter(
+            chapter_id=cid,
+            raw=raw_texts[cid],
+            vi=vi_texts[cid],
+            promoted_sha256=shas[cid],
+            cjk=10,
+            revision="easy-v2",
+            gloss_excerpt="",
+            rejected_aliases=set(),
+            is_note=False,
+        )
+
+    # Snapshot files written before QA finishes and skip overwrite if already present
+    snap1 = run_dir / PRE_QA_SNAPSHOTS_DIRNAME / "ch-0001.txt"
+    snap2 = run_dir / PRE_QA_SNAPSHOTS_DIRNAME / "ch-0002.txt"
+    assert snap1.is_file() and snap2.is_file()
+    assert snap1.read_text(encoding="utf-8") == vi_texts[1]
+    save_pre_qa_snapshot(run_dir, 1, "SHOULD NOT OVERWRITE")
+    assert snap1.read_text(encoding="utf-8") == vi_texts[1]
+
+    res = coord.finish_and_drain()
+    assert res["status"] == "ok"
+    assert sorted(res["audited_cids"]) == [1, 2]
+    assert len(res["revisions"]) == 1
+    assert worker_tids and all(tid != main_tid for tid in worker_tids)
+    assert revision_tids and all(tid == main_tid for tid in revision_tids)
+    assert len(traced_invs) == 1
+
+    tf1 = wf.root / "translations" / cat.chapters[0].translation_filename
+    tf2 = wf.root / "translations" / cat.chapters[1].translation_filename
+    assert "Lâm Thanh gật đầu." in tf1.read_text(encoding="utf-8")
+    updated_prov = json.loads(prov_path.read_text(encoding="utf-8"))
+    assert updated_prov["1"]["qa_audited_sha256"] == sha256_file(tf1)
+    assert updated_prov["2"]["qa_audited_sha256"] == sha256_file(tf2)
+
+    # Running qa_node afterward must make ZERO duplicate cloud calls
+    cloud_calls = 0
+
+    def fail_if_called(**_kw: Any) -> Any:
+        nonlocal cloud_calls
+        cloud_calls += 1
+        raise AssertionError("qa_node made a duplicate cloud QA call")
+
+    cfg = OrchestratorConfig(
+        workspace_root=wf.root,
+        engine="hybrid",
+        requested_engine="hybrid",
+        effective_engine="hybrid",
+        hybrid_quality_profile="easy",
+        hybrid_quality_revision="easy-v2",
+        start_at="qa",
+        stop_after="qa",
+        qa_repair="auto",
+        auto_approve=True,
+    )
+    qa_runner = SimpleNamespace(open_translation_session=fail_if_called)
+    orch = BookOrchestrator(runner=qa_runner)
+    qa_out = orch.start(cfg)
+    assert cloud_calls == 0
+    assert qa_out.status == "completed"
+
+
+def test_streaming_qa_coordinator_quota_stop_commits_completed_and_skips_new(tmp_path):
+    import json
+    import threading
+
+    from dich_truyen_agent.models import ChapterCatalog
+    from dich_truyen_agent.orchestrator.routing_store import RoutingStore
+    from dich_truyen_agent.orchestrator.streaming_qa import (
+        StreamingEasyQACoordinator,
+    )
+    from dich_truyen_agent.storage import (
+        atomic_write_text,
+        load_yaml_model,
+        sha256_file,
+    )
+    from orchestrator_support import build_crawl_approved_workspace
+
+    wf = build_crawl_approved_workspace(tmp_path / "quota-book", chapter_count=5)
+    cat = load_yaml_model(wf.catalog, ChapterCatalog)
+    run_dir = wf.root / "reports" / "runs" / "run-q"
+    run_dir.mkdir(parents=True, exist_ok=True)
+    prov_path = wf.root / "reports" / "easy-provenance.json"
+    prov_data: dict[str, Any] = {}
+    raw_texts: dict[int, str] = {}
+    vi_texts: dict[int, str] = {}
+    shas: dict[int, str] = {}
+
+    for ch in cat.chapters:
+        cid = ch.chapter_id
+        tf = wf.root / "translations" / ch.translation_filename
+        tf.parent.mkdir(parents=True, exist_ok=True)
+        raw_txt = f"第{cid}章 测试\n林青走。\n"
+        vi_txt = f"# Chương {cid}: Đi\n\nLâm Thanh đi.\n"
+        atomic_write_text(tf, vi_txt)
+        sha = sha256_file(tf)
+        raw_texts[cid] = raw_txt
+        vi_texts[cid] = vi_txt
+        shas[cid] = sha
+        prov_data[str(cid)] = {
+            "revision": "easy-v2",
+            "promoted_sha256": sha,
+            "is_note": False,
+        }
+    atomic_write_text(prov_path, json.dumps(prov_data, indent=2, sort_keys=True))
+
+    called_phases: list[str] = []
+    call_lock = threading.Lock()
+
+    def quota_agy(prompt: str, *, model: str, phase: str) -> dict[str, Any]:
+        with call_lock:
+            called_phases.append(phase)
+        if phase == "final_qa_batch_1":
+            last_r_1 = _format_interleaved_bilingual_with_last_region(
+                raw_texts[1], vi_texts[1]
+            )[1]
+            last_r_2 = _format_interleaved_bilingual_with_last_region(
+                raw_texts[2], vi_texts[2]
+            )[1]
+            return {
+                "status": "ok",
+                "duration_seconds": 0.1,
+                "usage": {
+                    "input_tokens": 10,
+                    "cache_read_tokens": 0,
+                    "output_tokens": 5,
+                },
+                "result": {
+                    "chapters": {
+                        "1": {
+                            "checked_last_region": last_r_1,
+                            "defects": [],
+                            "patches": [],
+                        },
+                        "2": {
+                            "checked_last_region": last_r_2,
+                            "defects": [],
+                            "patches": [],
+                        },
+                    }
+                },
+            }
+        return {"status": "quota_wait_5h", "error_code": "quota_5h"}
+
+    store = RoutingStore(run_dir)
+    coord = StreamingEasyQACoordinator(
+        workspace_root=wf.root,
+        run_dir=run_dir,
+        store=store,
+        scope_digest="q" * 64,
+        epoch=0,
+        agy_batch_call=quota_agy,
+        model="gemini-4-neon-medium",
+        style_name="tien_hiep",
+        tone="archaic",
+        max_workers=1,
+        max_chapters=2,
+        max_cjk=6800,
+    )
+
+    for cid in (1, 2, 3, 4):
+        coord.enqueue_chapter(
+            chapter_id=cid,
+            raw=raw_texts[cid],
+            vi=vi_texts[cid],
+            promoted_sha256=shas[cid],
+            cjk=10,
+            revision="easy-v2",
+            gloss_excerpt="",
+            rejected_aliases=set(),
+            is_note=False,
+        )
+
+    # Wait for batch 1 & batch 2 to finish with max_workers=1
+    drain_res = coord.finish_and_drain()
+    # Now enqueue chapter 5 after quota_stop is set -> must NOT submit new batch
+    coord.enqueue_chapter(
+        chapter_id=5,
+        raw=raw_texts[5],
+        vi=vi_texts[5],
+        promoted_sha256=shas[5],
+        cjk=10,
+        revision="easy-v2",
+        gloss_excerpt="",
+        rejected_aliases=set(),
+        is_note=False,
+    )
+
+    assert coord.has_quota_stop() is not None
+    assert drain_res["status"] == "quota_wait_5h"
+    assert drain_res["error_code"] == "quota_5h"
+    assert sorted(drain_res["audited_cids"]) == [1, 2]
+    assert "final_qa_batch_3" not in called_phases
+
+    updated_prov = json.loads(prov_path.read_text(encoding="utf-8"))
+    assert updated_prov["1"]["qa_audited_sha256"] == shas[1]
+    assert updated_prov["2"]["qa_audited_sha256"] == shas[2]
+    assert "qa_audited_sha256" not in updated_prov["3"]
+    assert "qa_audited_sha256" not in updated_prov["4"]
+    assert "qa_audited_sha256" not in updated_prov["5"]
