@@ -3644,3 +3644,196 @@ def test_maybe_mine_local_window_subbatch_80_and_focused_excerpt(
     calls_100 = _run_case("win-100", 100)
     assert [c[0] for c in calls_100] == [80, 20]
     assert all(c[1] <= 20 for c in calls_100)
+
+
+class _EasyFakeLocalRunner(_FakeLocalRunner):
+    ctx_size = 16384
+
+    def __init__(
+        self,
+        chat_fn: Any,
+        translate_fn: Any = None,
+        repair_fn: Any = None,
+    ) -> None:
+        super().__init__(
+            translate_fn=translate_fn
+            or (lambda **kw: LocalCompletionResult(content="", wall_seconds=0.1)),
+            repair_fn=repair_fn,
+        )
+        self._chat_fn = chat_fn
+
+    def observed_slot_context(self) -> int:
+        return 16384
+
+    def _ensure_cjk_logit_bias(self) -> None:
+        return None
+
+    def _chat_complete(self, messages: Any, **_kw: Any) -> LocalCompletionResult:
+        return self._chat_fn(messages, **_kw)
+
+
+def test_author_note_local_retry_fixes_missing_number_without_escalation(
+    tmp_path: Path,
+) -> None:
+    from types import SimpleNamespace
+
+    note_raw = "更新通知\n明天加更，感谢第90位盟主。"
+    ws = _setup_workspace(tmp_path / "note-fix", {1: note_raw})
+    cfg = OrchestratorConfig(
+        workspace_root=ws,
+        engine="hybrid",
+        hybrid_quality_profile="easy",
+        hybrid_quality_revision="easy-v2",
+        hybrid_glossary_mode="off",
+        seed_chapters=0,
+        stop_after="translate",
+    )
+    retry_prompts: list[str] = []
+    agy_calls = 0
+
+    def _chat(_messages: Any, **_kw: Any) -> LocalCompletionResult:
+        return LocalCompletionResult(
+            content="# Chương 1: Thông báo\n\nNgày mai đăng thêm, cảm ơn minh chủ.",
+            wall_seconds=0.1,
+            finish_reason="stop",
+        )
+
+    def _retry(**kw: Any) -> LocalCompletionResult:
+        retry_prompts.append(kw["raw_text"])
+        return LocalCompletionResult(
+            content="# Chương 1: Thông báo\n\nNgày mai đăng thêm, cảm ơn minh chủ thứ 90.",
+            wall_seconds=0.1,
+            finish_reason="stop",
+        )
+
+    def _agy_send(_prompt: str, **_kw: Any) -> Any:
+        nonlocal agy_calls
+        agy_calls += 1
+        raise AssertionError("Should not escalate to agy when local retry fixes note")
+
+    agy = SimpleNamespace(
+        open_translation_session=lambda **_kw: SimpleNamespace(
+            send_turn=_agy_send, close=lambda: None
+        )
+    )
+    local = _EasyFakeLocalRunner(_chat, translate_fn=_retry)
+    pipe, _tracer, _journal = _make_pipeline(
+        ws, cfg, _FakeManager(), local, agy_runner=agy
+    )
+    result = pipe.run_translation_loop()
+    assert result["status"] == "completed"
+    assert len(retry_prompts) == 1
+    assert "90" in retry_prompts[0]
+    assert agy_calls == 0
+    assert pipe.hs["local_surgical_repairs"] == {"attempted": 1, "succeeded": 1}
+    assert pipe.hs["local_chunks"]["repaired"] == 1
+    promoted = (ws / "translations" / "0001-ch1.txt").read_text(encoding="utf-8")
+    assert "90" in promoted
+
+
+def test_author_note_persistent_failure_escalates_after_one_local_retry(
+    tmp_path: Path,
+) -> None:
+    import re
+    from types import SimpleNamespace
+
+    note_raw = "更新通知\n明天加更，感谢第90位盟主。"
+    ws = _setup_workspace(tmp_path / "note-esc", {1: note_raw})
+    cfg = OrchestratorConfig(
+        workspace_root=ws,
+        engine="hybrid",
+        hybrid_quality_profile="easy",
+        hybrid_quality_revision="easy-v2",
+        hybrid_glossary_mode="off",
+        seed_chapters=0,
+        stop_after="translate",
+    )
+    retry_calls = 0
+    agy_calls = 0
+
+    def _chat(_messages: Any, **_kw: Any) -> LocalCompletionResult:
+        return LocalCompletionResult(
+            content="# Chương 1: Thông báo\n\nNgày mai đăng thêm, cảm ơn minh chủ.",
+            wall_seconds=0.1,
+            finish_reason="stop",
+        )
+
+    def _retry(**_kw: Any) -> LocalCompletionResult:
+        nonlocal retry_calls
+        retry_calls += 1
+        return LocalCompletionResult(
+            content="# Chương 1: Thông báo\n\nNgày mai đăng thêm, cảm ơn các bạn.",
+            wall_seconds=0.1,
+            finish_reason="stop",
+        )
+
+    def _agy_send(prompt: str, **_kw: Any) -> Any:
+        nonlocal agy_calls
+        agy_calls += 1
+        m = re.search(r"(?:output_txt|staged_txt):\s*(\S+)", prompt)
+        assert m is not None
+        Path(m.group(1)).write_text(
+            "# Chương 1: Thông báo cập nhật\n\nNgày mai đăng thêm, cảm ơn minh chủ thứ 90.",
+            encoding="utf-8",
+        )
+        return _make_turn_result()
+
+    agy = SimpleNamespace(
+        open_translation_session=lambda **_kw: SimpleNamespace(
+            send_turn=_agy_send, close=lambda: None
+        )
+    )
+    local = _EasyFakeLocalRunner(_chat, translate_fn=_retry)
+    pipe, _tracer, _journal = _make_pipeline(
+        ws, cfg, _FakeManager(), local, agy_runner=agy
+    )
+    result = pipe.run_translation_loop()
+    assert result["status"] == "completed"
+    assert retry_calls == 1
+    assert agy_calls == 1
+    assert pipe.hs["local_surgical_repairs"] == {"attempted": 1, "succeeded": 0}
+
+
+def test_bracket_fidelity_mismatch_triggers_local_repair_lines(
+    tmp_path: Path,
+) -> None:
+    raw = "第一章 山门\n林青推开山门，他看见【灵石+50】。"
+    ws = _setup_workspace(tmp_path / "bk-repair", {1: raw})
+    cfg = OrchestratorConfig(
+        workspace_root=ws,
+        engine="hybrid",
+        hybrid_quality_profile="easy",
+        hybrid_quality_revision="easy-v2",
+        hybrid_glossary_mode="off",
+        seed_chapters=0,
+        stop_after="translate",
+    )
+    captured_bad_lines: list[list[dict[str, Any]]] = []
+
+    def _chat(_messages: Any, **_kw: Any) -> LocalCompletionResult:
+        return LocalCompletionResult(
+            content="# Chương 1: Sơn Môn\n\nLâm Thanh đẩy cửa sơn môn, hắn thấy [Linh thạch].",
+            wall_seconds=0.1,
+            finish_reason="stop",
+        )
+
+    def _repair(**kw: Any) -> tuple[list[dict[str, Any]], LocalCompletionResult]:
+        captured_bad_lines.append(list(kw["bad_lines"]))
+        return (
+            [
+                {
+                    "line": 3,
+                    "text": "Lâm Thanh đẩy cửa sơn môn, hắn thấy [Linh thạch +50].",
+                }
+            ],
+            LocalCompletionResult(content="{}", wall_seconds=0.1, finish_reason="stop"),
+        )
+
+    local = _EasyFakeLocalRunner(_chat, repair_fn=_repair)
+    pipe, _tracer, _journal = _make_pipeline(ws, cfg, _FakeManager(), local)
+    result = pipe.run_translation_loop()
+    assert result["status"] == "completed"
+    assert len(captured_bad_lines) == 1
+    assert "50" in captured_bad_lines[0][0]["reason"]
+    promoted = (ws / "translations" / "0001-ch1.txt").read_text(encoding="utf-8")
+    assert "[Linh thạch +50]" in promoted

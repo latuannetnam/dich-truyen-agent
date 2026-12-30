@@ -292,11 +292,18 @@ def _fit_span(
             return messages, planned, dropped
 
 
-def verify_author_note_fidelity(raw: str, vi: str, *, chapter_id: int) -> list[str]:
-    """Verify deterministic header, number, and completeness fidelity for author notes."""
+_SRC_BK_EXTRACT_RE = re.compile(r"【([^】]*)】")
+_TGT_BK_EXTRACT_RE = re.compile(r"\[([^\]]*)\]")
+
+
+def describe_author_note_fidelity_issues(
+    raw: str, vi: str, *, chapter_id: int
+) -> tuple[list[str], str]:
+    """Return fidelity error codes plus actionable Vietnamese repair guidance."""
     from dich_truyen_agent.text_norm import EAST_ASIAN_SCRIPT_RE
 
     errors: list[str] = []
+    tips: list[str] = []
     raw_lines = [
         ln.strip()
         for ln in dedup_leading_chapter_headers(raw or "").splitlines()
@@ -310,6 +317,9 @@ def verify_author_note_fidelity(raw: str, vi: str, *, chapter_id: int) -> list[s
         flags=re.IGNORECASE,
     ) or EAST_ASIAN_SCRIPT_RE.search(vi_first):
         errors.append("missing_note_header")
+        tips.append(
+            f"Dòng 1 BẮT BUỘC ghi `# Chương {chapter_id}: <Tiêu đề dịch tiếng Việt đầy đủ>`, không sót chữ Hán."
+        )
 
     raw_body = "\n".join(raw_lines[1:]) if len(raw_lines) > 1 else ""
     vi_body = "\n".join(vi_lines[1:]).strip()
@@ -317,13 +327,99 @@ def verify_author_note_fidelity(raw: str, vi: str, *, chapter_id: int) -> list[s
     vi_norm = _CLOCK_ZERO_MIN_RE.sub(r"\1", vi_body)
     raw_nums = {n.replace(",", ".") for n in _NOTE_NUM_RE.findall(raw_norm)}
     vi_nums = {n.replace(",", ".") for n in _NOTE_NUM_RE.findall(vi_norm)}
-    if raw_nums and not raw_nums.issubset(vi_nums):
+    missing_nums = sorted(raw_nums - vi_nums)
+    if missing_nums:
         errors.append("missing_note_numbers")
+        tips.append(
+            "Bảo toàn NGUYÊN VẸN các con số đang bị thiếu sau trong phần thân: "
+            + ", ".join(missing_nums)
+            + "."
+        )
 
     raw_body_cjk = count_cjk_chars(raw_body)
     if raw_body_cjk > 0 and len(vi_body) < max(12, raw_body_cjk):
         errors.append("truncated_note_body")
-    return errors
+        tips.append("Dịch ĐẦY ĐỦ từng câu trong thông báo, không tóm tắt hay bỏ đoạn.")
+    return errors, " ".join(tips)
+
+
+def verify_author_note_fidelity(raw: str, vi: str, *, chapter_id: int) -> list[str]:
+    """Verify deterministic header, number, and completeness fidelity for author notes."""
+    return describe_author_note_fidelity_issues(raw, vi, chapter_id=chapter_id)[0]
+
+
+def find_bracket_fidelity_bad_lines(
+    raw_span: str, vi_text: str
+) -> list[dict[str, Any]]:
+    """Identify 1-indexed lines with residual 【…】, missing […], or dropped bracket numbers."""
+    from collections import Counter
+
+    src_bks = _SRC_BK_EXTRACT_RE.findall(raw_span or "")
+    if not src_bks:
+        return []
+    vi_lines = (vi_text or "").splitlines()
+    if not vi_lines:
+        return []
+
+    bad: list[dict[str, Any]] = []
+    seen_lines: set[int] = set()
+    for idx, line in enumerate(vi_lines, start=1):
+        if "【" in line or "】" in line:
+            bad.append(
+                {
+                    "line": idx,
+                    "reason": "residual_cjk_bracket: đổi toàn bộ cặp `【…】` thành `[…]`",
+                    "text": line.strip(),
+                }
+            )
+            seen_lines.add(idx)
+
+    tgt_bks = _TGT_BK_EXTRACT_RE.findall(vi_text or "")
+    src_nums = Counter(
+        n.replace(",", ".")
+        for bk in src_bks
+        for n in _NOTE_NUM_RE.findall(_CLOCK_ZERO_MIN_RE.sub(r"\1", bk))
+    )
+    tgt_nums = Counter(
+        n.replace(",", ".")
+        for bk in tgt_bks
+        for n in _NOTE_NUM_RE.findall(_CLOCK_ZERO_MIN_RE.sub(r"\1", bk))
+    )
+    missing_num_counter = src_nums - tgt_nums
+    missing_nums = sorted(missing_num_counter.elements())
+    missing_count = len(src_bks) - len(tgt_bks)
+
+    if missing_count > 0 or missing_nums:
+        reasons: list[str] = []
+        if missing_count > 0:
+            reasons.append(
+                f"thiếu {missing_count} cặp ngoặc `[…]` (nguồn có {len(src_bks)} cặp `【…】`, bản dịch có {len(tgt_bks)} cặp `[…]`)"
+            )
+        if missing_nums:
+            reasons.append("thiếu con số bên trong `[…]`: " + ", ".join(missing_nums))
+        reason_str = "bracket_fidelity: " + "; ".join(reasons)
+        candidate_idxs = [
+            idx
+            for idx, line in enumerate(vi_lines, start=1)
+            if any(ch in line for ch in ("[", "]", "【", "】"))
+        ]
+        if not candidate_idxs:
+            last_nonempty = max(
+                (i for i, ln in enumerate(vi_lines, start=1) if ln.strip()),
+                default=len(vi_lines),
+            )
+            candidate_idxs = [last_nonempty]
+        for idx in candidate_idxs:
+            if idx not in seen_lines:
+                bad.append(
+                    {
+                        "line": idx,
+                        "reason": reason_str,
+                        "text": vi_lines[idx - 1].strip(),
+                    }
+                )
+                seen_lines.add(idx)
+    return bad
 
 
 def _bracket_depth_balanced(text: str) -> bool:

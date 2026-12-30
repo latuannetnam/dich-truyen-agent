@@ -279,3 +279,53 @@ def test_verify_author_note_fidelity_normalizes_on_the_hour_clock_only():
         "# Chương 12: Thông báo cảm ơn\n\nCảm ơn đã ủng hộ nhiệt tình hôm nay nhé.",
         chapter_id=12,
     ) == ["missing_note_numbers"]
+
+
+def test_describe_author_note_fidelity_issues_lists_missing_numbers():
+    from dich_truyen_agent.orchestrator.easy_prompt import (
+        describe_author_note_fidelity_issues,
+    )
+
+    errs, guidance = describe_author_note_fidelity_issues(
+        "更新通知\n明天加更，感谢第90位盟主。",
+        "# Chương 1322: Thông báo\n\nNgày mai đăng thêm, cảm ơn minh chủ.",
+        chapter_id=1322,
+    )
+    assert errs == ["missing_note_numbers"]
+    assert "90" in guidance
+
+
+def test_find_bracket_fidelity_bad_lines_detects_cjk_bracket_count_and_number():
+    from dich_truyen_agent.orchestrator.easy_prompt import (
+        find_bracket_fidelity_bad_lines,
+    )
+
+    # Clean match returns empty list
+    assert (
+        find_bracket_fidelity_bad_lines(
+            "他看见【灵石+50】。",
+            "Hắn thấy [Linh thạch +50].",
+        )
+        == []
+    )
+    # Missing number inside bracket flags the bracket line
+    bad_num = find_bracket_fidelity_bad_lines(
+        "他看见【灵石+50】。",
+        "Hắn thấy [Linh thạch].",
+    )
+    assert len(bad_num) == 1
+    assert bad_num[0]["line"] == 1
+    assert "50" in bad_num[0]["reason"]
+    # Residual full-width bracket flags exact line
+    bad_fw = find_bracket_fidelity_bad_lines(
+        "提示：【经验+10】",
+        "Thông báo:\n【Kinh nghiệm +10】",
+    )
+    assert any(b["line"] == 2 for b in bad_fw)
+    # Missing bracket altogether falls back to last non-empty line
+    bad_miss = find_bracket_fidelity_bad_lines(
+        "提示：【经验+10】",
+        "Thông báo: Kinh nghiệm tăng mười.",
+    )
+    assert len(bad_miss) == 1
+    assert bad_miss[0]["line"] == 1

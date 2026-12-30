@@ -9,10 +9,11 @@ from uuid import uuid4
 from dich_truyen_agent.hybrid_warnings import QualityRecord
 from .easy_prompt import (
     EASY_SAMPLING,
+    describe_author_note_fidelity_issues,
+    find_bracket_fidelity_bad_lines,
     is_runtime_author_note,
     plan_easy,
     render_easy_span,
-    verify_author_note_fidelity,
 )
 from .easy_terms import sanitize_archaic_pronoun_fields
 from .hybrid_budget import is_cut
@@ -1585,6 +1586,12 @@ class HybridTranslationPipeline:
                             "text": vi_first,
                         },
                     )
+            if not is_note:
+                existing_bad_lines = {int(b.get("line", -1)) for b in bad_lines}
+                for bk_bad in find_bracket_fidelity_bad_lines(chunk_raw, text):
+                    if bk_bad["line"] not in existing_bad_lines:
+                        bad_lines.append(bk_bad)
+                        existing_bad_lines.add(bk_bad["line"])
             has_bad = 0 < len(bad_lines) <= MAX_SURGICAL_BAD_LINES
             if (
                 (not ver.ok or len(bad_lines) > len(ver.bad_lines))
@@ -1634,14 +1641,66 @@ class HybridTranslationPipeline:
                         ch_repaired += 1
 
             if is_note and not is_chunked:
-                note_errs = verify_author_note_fidelity(chunk_raw, text, chapter_id=cid)
+                note_errs, note_guidance = describe_author_note_fidelity_issues(
+                    chunk_raw, text, chapter_id=cid
+                )
                 if note_errs:
-                    logging.getLogger(__name__).warning(
-                        "Author note fidelity check failed for chapter %s; escalating: %s",
-                        cid,
-                        note_errs,
+                    self.hs["local_surgical_repairs"]["attempted"] += 1
+                    retry_prompt_raw = (
+                        f"{chunk_raw}\n\n"
+                        f"[YÊU CẦU SỬA LỖI BẮT BUỘC — KHÔNG DỊCH DÒNG NÀY]: {note_guidance}"
                     )
-                    return [], ch_repaired, ch_warnings, True, None
+                    rep_note_out, stop = self._call_local_with_crash_breaker(
+                        lambda rt=retry_prompt_raw: self.llama_runner.translate_text(
+                            chapter_id=cid,
+                            style_data=style_data,
+                            glossary_context_text=_format_local_glossary_compact(
+                                ctx_chunk
+                            ),
+                            prev_tail_text="",
+                            raw_text=rt,
+                        )
+                    )
+                    if stop is not None:
+                        return [], ch_repaired, ch_warnings, False, stop
+                    self._record_local_invocation(
+                        chapter_id=cid, subphase="local_repair", res=rep_note_out
+                    )
+                    cand_text = self._postprocess_chunk_text(
+                        rep_note_out.content,
+                        chapter_id=cid,
+                        is_continuation=False,
+                        ctx=ctx_chunk,
+                        raw_text=chunk_raw,
+                    )
+                    cand_errs, _ = describe_author_note_fidelity_issues(
+                        chunk_raw, cand_text, chapter_id=cid
+                    )
+                    cand_ver = verify_chunk_translation(
+                        chunk_raw,
+                        cand_text,
+                        ctx_chunk,
+                        is_continuation=False,
+                        style_tone=style_tone,
+                        chapter_id=cid,
+                    )
+                    if (
+                        not cand_errs
+                        and cand_ver.length_ratio_ok
+                        and cand_ver.cjk_char_count == 0
+                    ):
+                        text = cand_text
+                        ver = cand_ver
+                        self.hs["local_surgical_repairs"]["succeeded"] += 1
+                        self.hs["local_chunks"]["repaired"] += 1
+                        ch_repaired += 1
+                    else:
+                        logging.getLogger(__name__).warning(
+                            "Author note fidelity check failed for chapter %s after local retry; escalating: %s",
+                            cid,
+                            cand_errs or note_errs,
+                        )
+                        return [], ch_repaired, ch_warnings, True, None
             if not ver.length_ratio_ok or ver.cjk_char_count > 0:
                 return [], ch_repaired, ch_warnings, True, None
             text, replaced = replace_residual_multiword_rejected_aliases(
