@@ -217,7 +217,7 @@ def test_auto_pins_easy() -> None:
     from dich_truyen_agent.orchestrator.models import resolve_easy_policy
 
     p = resolve_easy_policy({}, {"engine": "auto"}, resume=False)
-    assert (p["hybrid_quality_revision"], p["qa_mode"]) == ("easy-v1", "selective")
+    assert (p["hybrid_quality_revision"], p["qa_mode"]) == ("easy-v2", "selective")
     assert (
         resolve_easy_policy(p, {}, resume=True)["policy_digest"] == p["policy_digest"]
     )
@@ -297,7 +297,7 @@ def test_resolve_easy_policy_matrix(monkeypatch) -> None:
         {"hybrid_quality_profile": "easy"},
         resume=True,
     )
-    assert fixed["hybrid_quality_revision"] == "easy-v1"
+    assert fixed["hybrid_quality_revision"] == "easy-v2"
 
     # 8. Provenance preserved for MTP/LoRA and chunk overrides
     prov = resolve_easy_policy(
@@ -330,3 +330,35 @@ def test_resolve_easy_policy_matrix(monkeypatch) -> None:
             },
             resume=False,
         )
+
+
+def test_resume_preserves_pinned_easy_v1_revision() -> None:
+    from dich_truyen_agent.orchestrator.models import (
+        SUPPORTED_EASY_REVISIONS,
+        resolve_easy_policy,
+        resolve_quality_policy,
+    )
+
+    assert SUPPORTED_EASY_REVISIONS == frozenset({"easy-v1", "easy-v2"})
+
+    saved_v1 = {
+        "engine": "auto",
+        "requested_engine": "auto",
+        "hybrid_quality_profile": "easy",
+        "hybrid_quality_revision": "easy-v1",
+        "qa_mode": "selective",
+        "qa_repair": "auto",
+    }
+    resumed = resolve_easy_policy(saved_v1, {}, resume=True)
+    assert resumed["hybrid_quality_revision"] == "easy-v1"
+
+    q_res = resolve_quality_policy(saved_v1, {})
+    assert q_res["hybrid_quality_revision"] == "easy-v1"
+
+    fresh = resolve_easy_policy({}, {"engine": "auto"}, resume=False)
+    assert fresh["hybrid_quality_revision"] == "easy-v2"
+
+    upgraded = resolve_easy_policy(
+        saved_v1, {"hybrid_quality_profile": "easy"}, resume=True
+    )
+    assert upgraded["hybrid_quality_revision"] == "easy-v2"

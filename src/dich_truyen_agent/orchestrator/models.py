@@ -41,8 +41,9 @@ def _read_env_value(key: str, env_file: Path | None = None) -> str | None:
 QUALITY_REVISIONS = {
     "legacy": "legacy-v2112",
     "balanced": "balanced-v1",
-    "easy": "easy-v1",
+    "easy": "easy-v2",
 }
+SUPPORTED_EASY_REVISIONS: frozenset[str] = frozenset({"easy-v1", "easy-v2"})
 DEFAULT_QUALITY_PROFILE = "legacy"
 DEFAULT_QA_MODE = "selective"
 VALID_ENGINES = ("agy", "hybrid", "auto")
@@ -77,14 +78,15 @@ def resolve_quality_policy(saved: dict, overrides: dict) -> dict:
         raise ValueError(
             f"Invalid hybrid quality profile {profile!r}. Choose --hybrid-quality-profile legacy, balanced, or easy"
         )
+    saved_rev = saved.get("hybrid_quality_revision")
     revision = QUALITY_REVISIONS[profile]
-    if (
-        key not in overrides
-        and saved.get("hybrid_quality_revision", revision) != revision
-    ):
-        raise ValueError(
-            f"Unsupported hybrid quality revision {saved['hybrid_quality_revision']!r}. Select --hybrid-quality-profile legacy, balanced, or easy explicitly"
-        )
+    if key not in overrides and saved_rev is not None and saved_rev != revision:
+        if profile == "easy" and saved_rev in SUPPORTED_EASY_REVISIONS:
+            revision = saved_rev
+        else:
+            raise ValueError(
+                f"Unsupported hybrid quality revision {saved_rev!r}. Select --hybrid-quality-profile legacy, balanced, or easy explicitly"
+            )
     result = {key: profile, "hybrid_quality_revision": revision}
     for name in CHUNK_DEFAULTS:
         number = f"hybrid_chunk_{name}_cjk"
@@ -162,6 +164,7 @@ def resolve_easy_policy(
         explicit_profile_override is None
         and saved_profile in QUALITY_REVISIONS
         and saved_revision != QUALITY_REVISIONS[saved_profile]
+        and not (saved_profile == "easy" and saved_revision in SUPPORTED_EASY_REVISIONS)
     ):
         raise ValueError(
             f"Unsupported hybrid quality revision {saved_revision!r}. Select --hybrid-quality-profile legacy, balanced, or easy explicitly"
@@ -210,7 +213,15 @@ def resolve_easy_policy(
             profile = DEFAULT_QUALITY_PROFILE
             profile_explicit = False
 
-    revision = QUALITY_REVISIONS[profile]
+    if (
+        profile == "easy"
+        and explicit_profile_override is None
+        and resume
+        and saved.get("hybrid_quality_revision") in SUPPORTED_EASY_REVISIONS
+    ):
+        revision = str(saved["hybrid_quality_revision"])
+    else:
+        revision = QUALITY_REVISIONS[profile]
     is_easy_or_auto = requested_engine == "auto" or profile == "easy"
 
     # Reject explicit legacy hybrid_glossary_mode combined with auto/easy

@@ -6,6 +6,8 @@ from hashlib import sha256
 import json
 from typing import Any
 
+from dich_truyen_agent.orchestrator.models import SUPPORTED_EASY_REVISIONS
+
 _NON_REPAIRABLE_CODES: frozenset[str] = frozenset(
     {
         "infra_error",
@@ -108,8 +110,10 @@ def build_queue(
                 f"stale finding hash for chapter {cid}: expected {current_hash}, got {finding_hash}"
             )
 
-        # Only verified easy-v1 chapters are eligible for automated post-save repair.
-        if meta.get("revision") != "easy-v1" or not meta.get("verified", True):
+        # Only verified easy-v1/easy-v2 chapters are eligible for automated post-save repair.
+        if meta.get("revision") not in SUPPORTED_EASY_REVISIONS or not meta.get(
+            "verified", True
+        ):
             continue
 
         dedup_key = (cid, code, f.get("source_hash") or "", current_hash)
@@ -183,7 +187,8 @@ def build_queue(
         items = by_chapter[cid]
         has_critical = any(it["severity"] == "critical" for it in items)
         requires_agy = any(
-            chapter_prov.get(d, {}).get("revision") != "easy-v1" for d in group_chapters
+            chapter_prov.get(d, {}).get("revision") not in SUPPORTED_EASY_REVISIONS
+            for d in group_chapters
         )
         jobs.append(
             {

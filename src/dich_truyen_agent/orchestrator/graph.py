@@ -1490,11 +1490,22 @@ def build_orchestrator_graph(
                 }
             chosen_engine = route_res["effective_engine"]
             if chosen_engine == "hybrid":
+                from dich_truyen_agent.orchestrator.models import (
+                    QUALITY_REVISIONS,
+                    SUPPORTED_EASY_REVISIONS,
+                )
+
                 target_profile = route_res.get("hybrid_quality_profile") or "easy"
                 target_revision = (
-                    "easy-v1"
+                    effective_config.hybrid_quality_revision
                     if target_profile == "easy"
-                    else effective_config.hybrid_quality_revision
+                    and effective_config.hybrid_quality_revision
+                    in SUPPORTED_EASY_REVISIONS
+                    else (
+                        QUALITY_REVISIONS["easy"]
+                        if target_profile == "easy"
+                        else effective_config.hybrid_quality_revision
+                    )
                 )
                 if (
                     effective_config.hybrid_quality_profile != target_profile
@@ -2582,6 +2593,10 @@ def build_orchestrator_graph(
                     except Exception:
                         prov_map = {}
 
+                from dich_truyen_agent.orchestrator.models import (
+                    SUPPORTED_EASY_REVISIONS,
+                )
+
                 easy_cids: list[int] = []
                 for ch in cat_for_qa.chapters if cat_for_qa else []:
                     rf = paths.raw / ch.raw_filename
@@ -2605,7 +2620,7 @@ def build_orchestrator_graph(
                         entry = prov_map.get(str(ch.chapter_id))
                         if (
                             not isinstance(entry, dict)
-                            or entry.get("revision") != "easy-v1"
+                            or entry.get("revision") not in SUPPORTED_EASY_REVISIONS
                         ):
                             continue
                         if entry.get("is_note") is True:

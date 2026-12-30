@@ -179,3 +179,32 @@ def test_queue_dedup_warnings_ambiguous_and_stale_block():
     assert merged.summary["warning_count"] == 1
     assert merged.summary["error_count"] == 1
     assert any(f.details.get("reason_code") == "stale_hash" for f in merged.findings)
+
+
+def test_build_queue_accepts_both_easy_v1_and_easy_v2() -> None:
+    from dich_truyen_agent.qa_queue import build_queue
+
+    prov = {
+        "scope": [1, 2],
+        "chapters": {
+            1: {"revision": "easy-v1", "verified": True, "content_hash": "h1"},
+            2: {"revision": "easy-v2", "verified": True, "content_hash": "h2"},
+        },
+    }
+    findings = [
+        {
+            "chapter_id": 1,
+            "severity": "error",
+            "reason_code": "negation_flip",
+            "content_hash": "h1",
+        },
+        {
+            "chapter_id": 2,
+            "severity": "error",
+            "reason_code": "role_reversal",
+            "content_hash": "h2",
+        },
+    ]
+    jobs = build_queue(findings, prov, round_no=1)
+    assert [job["chapter_id"] for job in jobs] == [1, 2]
+    assert all(job["requires_agy_verify"] is False for job in jobs)

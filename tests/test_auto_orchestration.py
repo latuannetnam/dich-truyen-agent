@@ -330,7 +330,7 @@ def test_graph_translate_node_auto_classifies_workspace_and_projects_difficulty(
     assert len(hybrid_invoked) == 1
     assert hybrid_invoked[0]["workspace"] == easy_ws.root.name
     assert hybrid_invoked[0]["profile"] == "easy"
-    assert hybrid_invoked[0]["revision"] == "easy-v1"
+    assert hybrid_invoked[0]["revision"] == "easy-v2"
 
 
 def test_build_auto_routing_context_source_review_uses_agy_session_contract(

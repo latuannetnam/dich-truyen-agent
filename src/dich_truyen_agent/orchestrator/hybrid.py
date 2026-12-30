@@ -86,7 +86,10 @@ from dich_truyen_agent.orchestrator.hybrid_quality import (
     strip_duplicate_continuation_header,
     verify_chunk_translation,
 )
-from dich_truyen_agent.orchestrator.models import OrchestratorConfig
+from dich_truyen_agent.orchestrator.models import (
+    OrchestratorConfig,
+    SUPPORTED_EASY_REVISIONS,
+)
 from dich_truyen_agent.orchestrator.quota import (
     UltraQuotaGuard,
     is_quota_exhaustion_error,
@@ -2861,7 +2864,10 @@ class HybridTranslationPipeline:
                                     op_k,
                                     {
                                         "promotion_hash": prom_hash,
-                                        "revision": "easy-v1",
+                                        "revision": str(
+                                            self.config.hybrid_quality_revision
+                                            or "easy-v2"
+                                        ),
                                         "next_engine": (
                                             "agy" if easy_locked_to_agy else "hybrid"
                                         ),
@@ -2897,7 +2903,9 @@ class HybridTranslationPipeline:
                                     except Exception:
                                         prov_data = {}
                                 prov_data[str(cid)] = {
-                                    "revision": "easy-v1",
+                                    "revision": str(
+                                        self.config.hybrid_quality_revision or "easy-v2"
+                                    ),
                                     "promoted_sha256": prom_hash,
                                     "is_note": bool(is_easy_note),
                                 }
@@ -3090,7 +3098,10 @@ class HybridTranslationPipeline:
             if not str(cid_str).isdigit() or not isinstance(info, dict):
                 continue
             cid = int(cid_str)
-            if cid >= current_cid or info.get("revision") != "easy-v1":
+            if (
+                cid >= current_cid
+                or info.get("revision") not in SUPPORTED_EASY_REVISIONS
+            ):
                 continue
             if info.get("is_note"):
                 continue

@@ -15,6 +15,7 @@ import yaml
 
 from dich_truyen_agent.models import QAFinding, QAFindingType, QAReport
 from dich_truyen_agent.orchestrator.easy_repair import _apply_line_patch
+from dich_truyen_agent.orchestrator.models import SUPPORTED_EASY_REVISIONS
 from dich_truyen_agent.orchestrator.qa_alignment import (
     align,
     dedup_leading_chapter_headers,
@@ -444,7 +445,8 @@ def run_final_qa(
             agy_deps = [
                 d
                 for d in dep_ids
-                if chapter_prov.get(d, {}).get("revision") != "easy-v1"
+                if chapter_prov.get(d, {}).get("revision")
+                not in SUPPORTED_EASY_REVISIONS
             ]
             # Never send pure-agy dependent chapters to Gemma; fail closed if verifier missing.
             if agy_deps:
