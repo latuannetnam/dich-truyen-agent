@@ -334,12 +334,24 @@ def test_orchestrator_resume_reloads_env_after_calibration_remediation(
         BUNDLED_DEFAULT_CALIBRATION_DIGEST,
         BUNDLED_DEFAULT_CALIBRATION_RELPATH,
         resolve_auto_calibration as real_resolve_auto_calibration,
+        resolve_calibration_from_env as real_resolve_calibration_from_env,
     )
     from dich_truyen_agent.orchestrator.models import OrchestratorConfig
     from dich_truyen_agent.orchestrator.orchestrator import BookOrchestrator
     from dich_truyen_agent.orchestrator.runners.mock import MockRunner
     from dich_truyen_agent.storage import atomic_write_yaml, load_yaml_model
     from orchestrator_support import build_crawl_approved_workspace
+
+    # Isolate from any developer .env on disk so test is deterministic in every checkout
+    isolated_env = tmp_path / "missing.env"
+    monkeypatch.setattr(
+        "dich_truyen_agent.orchestrator.calibration.resolve_calibration_from_env",
+        lambda *, resume, saved_policy=None, env_file=None: (
+            real_resolve_calibration_from_env(
+                resume=resume, saved_policy=saved_policy, env_file=isolated_env
+            )
+        ),
+    )
 
     wf = build_crawl_approved_workspace(tmp_path / "cal-remed-book", chapter_count=1)
     meta = load_yaml_model(wf.root / "book.yaml", BookMetadata).model_copy(
