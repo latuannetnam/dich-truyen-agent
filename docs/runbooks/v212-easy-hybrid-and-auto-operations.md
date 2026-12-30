@@ -29,7 +29,7 @@ When `DICH_TRUYEN_DIFFICULTY_CALIBRATION` and `DICH_TRUYEN_DIFFICULTY_DIGEST` ar
 
 ```dotenv
 DICH_TRUYEN_DIFFICULTY_CALIBRATION=templates/calibration/v2130-gemma4-26b-qat.json
-DICH_TRUYEN_DIFFICULTY_DIGEST=5338dd93321e6e41b87783dd69dcdfb5844d2c9e3ad066a80728c5c2f1f54646
+DICH_TRUYEN_DIFFICULTY_DIGEST=a0663c252e1ed8dff4cab62a01bef504d378b52bc85159416e61a50cb2957f6e
 ```
 
 This artifact uses `v2130-features-v1`, `cross_reads = 0`, and an anchor-only OOD gate on `transliteration_dots_per_1k` (`median >= 0.35`, `p90 >= 0.5`) and `foreign_entities_per_1k` (`median >= 4.5`). Relative paths resolve against the repository root (`$PWD`), so `run_summary.json` and SQLite checkpoints remain free of machine-specific paths.
