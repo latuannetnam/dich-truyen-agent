@@ -311,6 +311,7 @@ def test_run_batched_bilingual_qa_validates_commits_and_handles_quota_pause(
 ):
     from dich_truyen_agent.orchestrator.final_qa import (
         SEVERE_DEFECT_CODES,
+        _format_interleaved_bilingual_with_last_region,
         run_batched_bilingual_qa,
     )
 
@@ -320,23 +321,23 @@ def test_run_batched_bilingual_qa_validates_commits_and_handles_quota_pause(
     st = load_yaml_model(wf.state, BookState).model_copy(
         update={"easy_revision_managed": True}
     )
+    expected_last = {}
     for i, ch in enumerate(cat.chapters):
+        raw_txt = f"第{ch.chapter_id}章 山门\n第{ch.chapter_id}章 山门\n他没有答应，【获得灵石100块】。"
+        vi_txt = f"# Chương {ch.chapter_id}: Sơn Môn\n\nHắn đã đồng ý, [Nhận được linh thạch 100].\n"
         rf = wf.root / "raw" / ch.raw_filename
-        rf.write_text(
-            f"第{ch.chapter_id}章 山门\n第{ch.chapter_id}章 山门\n他没有答应，【获得灵石100块】。",
-            encoding="utf-8",
-        )
+        rf.write_text(raw_txt, encoding="utf-8")
         tf = wf.root / "translations" / ch.translation_filename
         tf.parent.mkdir(parents=True, exist_ok=True)
-        atomic_write_text(
-            tf,
-            f"# Chương {ch.chapter_id}: Sơn Môn\n\nHắn đã đồng ý, [Nhận được linh thạch 100].\n",
-        )
+        atomic_write_text(tf, vi_txt)
         st.chapters[i].translation = StageRecord(
             status=StageStatus.COMPLETED,
             canonical_path=f"translations/{ch.translation_filename}",
             sha256=sha256_file(tf),
         )
+        expected_last[ch.chapter_id] = _format_interleaved_bilingual_with_last_region(
+            raw_txt, vi_txt
+        )[1]
     atomic_write_yaml(wf.state, st)
     (wf.root / "style.yaml").write_text(
         "name: tien_hiep\ntone: archaic\n", encoding="utf-8"
@@ -355,6 +356,7 @@ def test_run_batched_bilingual_qa_validates_commits_and_handles_quota_pause(
             "result": {
                 "chapters": {
                     "1": {
+                        "checked_last_region": expected_last[1],
                         "defects": [
                             {"code": "negation_flip", "line": 3, "source_ids": ["s2"]}
                         ],
@@ -366,6 +368,7 @@ def test_run_batched_bilingual_qa_validates_commits_and_handles_quota_pause(
                         ],
                     },
                     "2": {
+                        "checked_last_region": expected_last[2],
                         "defects": [
                             {"code": "negation_flip", "line": 3, "source_ids": ["s2"]}
                         ],
@@ -392,7 +395,8 @@ def test_run_batched_bilingual_qa_validates_commits_and_handles_quota_pause(
         model="gemini-4-neon-medium",
     )
     assert res["status"] == "ok"
-    assert len(calls) == 1  # both chapters audited in ONE batched turn!
+    # Both chapters audited in one Pass-1 batch turn; Ch 2's dropped patch triggers Pass-2 outlier polish
+    assert calls == ["final_qa_batch_1", "final_qa_outlier_polish_2"]
     # Ch 1 committed atomically and updated state.yaml sha256
     ch1_path = wf.root / "translations" / cat.chapters[0].translation_filename
     assert "Hắn không đồng ý" in ch1_path.read_text(encoding="utf-8")
@@ -431,12 +435,13 @@ def test_format_interleaved_bilingual_chapter_and_concurrent_batched_qa(
         DEFAULT_QA_BATCH_MAX_CHAPTERS,
         DEFAULT_QA_BATCH_MAX_CJK,
         DEFAULT_QA_MAX_WORKERS,
+        _format_interleaved_bilingual_with_last_region,
         format_interleaved_bilingual_chapter,
         run_batched_bilingual_qa,
     )
 
-    assert DEFAULT_QA_BATCH_MAX_CHAPTERS == 3
-    assert DEFAULT_QA_BATCH_MAX_CJK == 7_500
+    assert DEFAULT_QA_BATCH_MAX_CHAPTERS == 2
+    assert DEFAULT_QA_BATCH_MAX_CJK == 6_800
     assert DEFAULT_QA_MAX_WORKERS == 5
 
     raw = "第一章 山门\n林青走进山门。\n【获得灵石100块】\n他微微点头。"
@@ -463,19 +468,26 @@ def test_format_interleaved_bilingual_chapter_and_concurrent_batched_qa(
     st = load_yaml_model(wf.state, BookState).model_copy(
         update={"easy_revision_managed": True}
     )
+    (wf.root / "style.yaml").write_text(
+        "name: tien_hiep\ntone: archaic\n", encoding="utf-8"
+    )
+    expected_last = {}
     for i, ch in enumerate(cat.chapters):
+        raw_txt = f"第{ch.chapter_id}章 试炼\n他没有答应。"
+        vi_txt = f"# Chương {ch.chapter_id}: Thí Luyện\n\nHắn đã đồng ý.\n"
         rf = wf.root / "raw" / ch.raw_filename
-        rf.write_text(f"第{ch.chapter_id}章 试炼\n他没有答应。", encoding="utf-8")
+        rf.write_text(raw_txt, encoding="utf-8")
         tf = wf.root / "translations" / ch.translation_filename
         tf.parent.mkdir(parents=True, exist_ok=True)
-        atomic_write_text(
-            tf, f"# Chương {ch.chapter_id}: Thí Luyện\n\nHắn đã đồng ý.\n"
-        )
+        atomic_write_text(tf, vi_txt)
         st.chapters[i].translation = StageRecord(
             status=StageStatus.COMPLETED,
             canonical_path=f"translations/{ch.translation_filename}",
             sha256=sha256_file(tf),
         )
+        expected_last[ch.chapter_id] = _format_interleaved_bilingual_with_last_region(
+            raw_txt, vi_txt
+        )[1]
     atomic_write_yaml(wf.state, st)
     run_dir = wf.root / "reports" / "runs" / "run-conc-1"
     store = RoutingStore(run_dir)
@@ -495,12 +507,13 @@ def test_format_interleaved_bilingual_chapter_and_concurrent_batched_qa(
             "result": {
                 "chapters": {
                     k: {
+                        "checked_last_region": expected_last[v],
                         "defects": [
                             {"code": "negation_flip", "line": 3, "source_ids": ["s2"]}
                         ],
                         "patches": [{"line": 3, "text": "Hắn không đồng ý."}],
                     }
-                    for k in batch_chs
+                    for k, v in batch_chs.items()
                 }
             },
             "usage": {"input_tokens": 100, "cache_read_tokens": 0, "output_tokens": 40},
@@ -782,13 +795,17 @@ def test_batch_easy_chapters_rebalances_orphan_tail_and_pairs_3k_chapters():
 
     # [3, 1] -> [2, 2]
     b4 = batch_easy_chapters_for_qa(
-        [{"chapter_id": i, "cjk": 2200} for i in range(1, 5)]
+        [{"chapter_id": i, "cjk": 2200} for i in range(1, 5)],
+        max_chapters=3,
+        max_cjk=7_500,
     )
     assert [[c["chapter_id"] for c in b] for b in b4] == [[1, 2], [3, 4]]
 
     # [3, 3, 1] -> [3, 2, 2]
     b7 = batch_easy_chapters_for_qa(
-        [{"chapter_id": i, "cjk": 2200} for i in range(1, 8)]
+        [{"chapter_id": i, "cjk": 2200} for i in range(1, 8)],
+        max_chapters=3,
+        max_cjk=7_500,
     )
     assert [[c["chapter_id"] for c in b] for b in b7] == [[1, 2, 3], [4, 5], [6, 7]]
 
@@ -899,6 +916,8 @@ def test_triple_batch_retries_missing_or_short_checked_last_region_and_injects_s
         chapter_ids=[1, 2, 3],
         agy_batch_call=fake_agy,
         model="gemini-4-neon-medium",
+        max_chapters=3,
+        max_cjk=7_500,
         chapter_revisions={1: "easy-v2", 2: "easy-v2", 3: "easy-v2"},
     )
     assert res["status"] == "ok"
@@ -949,6 +968,8 @@ def test_triple_batch_retries_missing_or_short_checked_last_region_and_injects_s
         chapter_ids=[1, 2, 3],
         agy_batch_call=fake_agy_v1,
         model="gemini-4-neon-medium",
+        max_chapters=3,
+        max_cjk=7_500,
         chapter_revisions={1: "easy-v1", 2: "easy-v1", 3: "easy-v1"},
     )
     assert v1_prompts and all(
@@ -957,26 +978,33 @@ def test_triple_batch_retries_missing_or_short_checked_last_region_and_injects_s
 
 
 def test_double_batch_retries_missing_chapter_key(tmp_path: Path):
-    from dich_truyen_agent.orchestrator.final_qa import run_batched_bilingual_qa
+    from dich_truyen_agent.orchestrator.final_qa import (
+        _format_interleaved_bilingual_with_last_region,
+        run_batched_bilingual_qa,
+    )
 
     wf = build_crawl_approved_workspace(tmp_path / "double-missing", chapter_count=2)
     cat = load_yaml_model(wf.catalog, ChapterCatalog)
     st = load_yaml_model(wf.state, BookState).model_copy(
         update={"easy_revision_managed": True}
     )
+    expected_last = {}
     for i, ch in enumerate(cat.chapters):
+        raw_txt = f"第{ch.chapter_id}章 山门\n林青点头。"
+        vi_txt = f"# Chương {ch.chapter_id}: Sơn Môn\n\nLâm Thanh gật đầu.\n"
         rf = wf.root / "raw" / ch.raw_filename
-        rf.write_text(f"第{ch.chapter_id}章 山门\n林青点头。", encoding="utf-8")
+        rf.write_text(raw_txt, encoding="utf-8")
         tf = wf.root / "translations" / ch.translation_filename
         tf.parent.mkdir(parents=True, exist_ok=True)
-        atomic_write_text(
-            tf, f"# Chương {ch.chapter_id}: Sơn Môn\n\nLâm Thanh gật đầu.\n"
-        )
+        atomic_write_text(tf, vi_txt)
         st.chapters[i].translation = StageRecord(
             status=StageStatus.COMPLETED,
             canonical_path=f"translations/{ch.translation_filename}",
             sha256=sha256_file(tf),
         )
+        expected_last[ch.chapter_id] = _format_interleaved_bilingual_with_last_region(
+            raw_txt, vi_txt
+        )[1]
     atomic_write_yaml(wf.state, st)
     store = RoutingStore(wf.root / "reports" / "runs" / "run-double-missing")
     phases: list[str] = []
@@ -987,7 +1015,15 @@ def test_double_batch_retries_missing_chapter_key(tmp_path: Path):
             # Omit chapter 2 from response
             return {
                 "status": "ok",
-                "result": {"chapters": {"1": {"defects": [], "patches": []}}},
+                "result": {
+                    "chapters": {
+                        "1": {
+                            "checked_last_region": expected_last[1],
+                            "defects": [],
+                            "patches": [],
+                        }
+                    }
+                },
                 "usage": {
                     "input_tokens": 20,
                     "cache_read_tokens": 0,
@@ -1202,6 +1238,8 @@ def test_failed_retry_does_not_resolve_stale_truncated_chapter_finding(tmp_path:
         chapter_ids=[1, 2, 3],
         agy_batch_call=fake_agy,
         model="gemini-4-neon-medium",
+        max_chapters=3,
+        max_cjk=7_500,
     )
     assert res["status"] == "ok"
     assert phases == ["final_qa_batch_1", "final_qa_retry_3"]
