@@ -17,6 +17,7 @@ import re
 import shutil
 from statistics import fmean
 import subprocess
+import tempfile
 import time
 from typing import Any
 from uuid import uuid4
@@ -583,18 +584,33 @@ def _prepare_orchestrator_branch_clone(slice_clone: Path, branch_ws: Path) -> Pa
     if branch_ws.exists():
         shutil.rmtree(branch_ws, ignore_errors=True)
     shutil.copytree(slice_clone, branch_ws)
+    cat = (
+        yaml.safe_load((branch_ws / "chapters.yaml").read_text(encoding="utf-8")) or {}
+    )
+    cids = sorted(
+        int(e["chapter_id"])
+        for e in (cat.get("chapters") or [])
+        if isinstance(e, dict) and e.get("chapter_id") is not None
+    )
+    is_mid_book = len(cids) >= 2 and cids[1] > 1
     book_yaml = branch_ws / "book.yaml"
     if book_yaml.is_file():
         bdata = yaml.safe_load(book_yaml.read_text(encoding="utf-8")) or {}
         if isinstance(bdata, dict):
             bdata["scope_managed"] = False
+            if is_mid_book and not str(bdata.get("translated_title") or "").strip():
+                bdata["translated_title"] = str(
+                    bdata.get("title") or bdata.get("book_slug") or "Benchmark Slice"
+                )
+                if (
+                    bdata.get("author")
+                    and not str(bdata.get("translated_author") or "").strip()
+                ):
+                    bdata["translated_author"] = str(bdata["author"])
             book_yaml.write_text(
                 yaml.safe_dump(bdata, allow_unicode=True, sort_keys=False),
                 encoding="utf-8",
             )
-    cat = (
-        yaml.safe_load((branch_ws / "chapters.yaml").read_text(encoding="utf-8")) or {}
-    )
     raw_rels: list[str] = []
     for entry in cat.get("chapters") or []:
         rname = str(entry.get("raw_filename") or "").strip()
@@ -668,6 +684,27 @@ def _parse_iso_dt(value: Any) -> datetime | None:
         return datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
     except ValueError:
         return None
+
+
+def _enforce_benchmark_quota(guard: Any, model: str) -> None:
+    """Enforce UltraQuotaGuard via _check_quota (probe + evaluate)."""
+    if guard is None:
+        return
+    from dich_truyen_agent.orchestrator.quality_agent import _check_quota
+
+    while True:
+        q_block = _check_quota(guard, model, auto_wait_5h=True)
+        if q_block is None:
+            return
+        if q_block.get("status") == "quota_wait_5h":
+            reset_dt = _parse_iso_dt(q_block.get("reset_time"))
+            if reset_dt is not None:
+                wait_s = max(5.0, (reset_dt - datetime.now(UTC)).total_seconds() + 5.0)
+                time.sleep(min(wait_s, 18_000.0))
+                continue
+        raise RuntimeError(
+            f"quota_paused:{q_block.get('error_code') or q_block.get('status')}:{q_block.get('reason')}"
+        )
 
 
 def _read_orchestrator_run_telemetry(
@@ -796,8 +833,11 @@ def run_dev_15(
     quota_guard: UltraQuotaGuard | None = None,
     reuse_baselines: bool = False,
     refresh_l0: bool = False,
+    suite_name: str = "v2120",
+    reuse_baselines_from: Path | None = None,
 ) -> dict[str, Any]:
     """Run the 15-chapter dev acceptance suite on real GPU/agy with strict ownership cleanup."""
+    easy_revision = "easy-v2" if suite_name == "v2130" else "easy-v1"
     out_root = Path(root)
     dev_dir = out_root / "dev"
     private_dir = dev_dir / "private"
@@ -844,10 +884,7 @@ def run_dev_15(
     ) -> tuple[str, dict[str, int] | None, float]:
         if agy_call_override is not None:
             return agy_call_override(prompt, model=model, phase=phase)
-        if guard is not None and hasattr(guard, "check"):
-            q_dec = guard.check(model)
-            if getattr(q_dec, "action", "proceed") != "proceed":
-                raise RuntimeError(f"quota_paused:{q_dec.action}:{q_dec.reason}")
+        _enforce_benchmark_quota(guard, model)
         return _default_agy_call(
             agy,
             scratch_ws,
@@ -860,7 +897,7 @@ def run_dev_15(
     started_by_run = False
     server_stopped = False
 
-    dev_specs = [s for s in suite() if s["key"] in _DEV_SLICE_KEYS]
+    dev_specs = [s for s in suite(suite_name) if s["key"] in _DEV_SLICE_KEYS]
     labels: dict[int, str] = {}
     branch_records: dict[str, dict[int, dict[str, Any]]] = {
         "L0": {},
@@ -878,6 +915,64 @@ def run_dev_15(
     completed_slices: set[str] = set()
     chapter_ckpt: dict[str, dict[str, Any]] = {}
     ckpt_path = dev_dir / "dev_checkpoint.json"
+    if reuse_baselines_from is not None and not ckpt_path.is_file():
+        src_dev = Path(reuse_baselines_from) / "dev"
+        src_ckpt = src_dev / "dev_checkpoint.json"
+        if not src_ckpt.is_file():
+            raise ValueError(
+                f"missing source dev_checkpoint.json for reuse_baselines_from: {src_ckpt}"
+            )
+        cat_cache: dict[str, dict[int, dict[str, Any]]] = {}
+        st_cache: dict[str, dict[int, dict[str, Any]]] = {}
+        for spec in dev_specs:
+            bname = str(spec["book"])
+            bdir = Path(books) / bname
+            if bname not in cat_cache:
+                c_raw = (
+                    yaml.safe_load((bdir / "chapters.yaml").read_text(encoding="utf-8"))
+                    or {}
+                )
+                s_raw = (
+                    yaml.safe_load((bdir / "state.yaml").read_text(encoding="utf-8"))
+                    or {}
+                )
+                cat_cache[bname] = {
+                    int(r["chapter_id"]): r for r in (c_raw.get("chapters") or [])
+                }
+                st_cache[bname] = {
+                    int(r["chapter_id"]): r for r in (s_raw.get("chapters") or [])
+                }
+            for cid in range(int(spec["start"]), int(spec["end"]) + 1):
+                c_row = cat_cache[bname].get(cid)
+                s_row = st_cache[bname].get(cid)
+                if not c_row or not s_row:
+                    raise ValueError(
+                        f"missing chapter {cid} metadata for reuse verification in {bname}"
+                    )
+                raw_file = bdir / "raw" / str(c_row["raw_filename"])
+                if not raw_file.is_file():
+                    raise ValueError(
+                        f"missing raw file for reuse verification: {raw_file.name}"
+                    )
+                expected_sha = str((s_row.get("raw") or {}).get("sha256") or "")
+                actual_sha = sha256_file(raw_file)
+                if not expected_sha or actual_sha != expected_sha:
+                    raise ValueError(
+                        f"raw sha256 mismatch for {bname} ch.{cid} during cross-root baseline reuse"
+                    )
+        shutil.copy2(src_ckpt, ckpt_path)
+        for spec in dev_specs:
+            lbl_src = src_dev / "private" / f"{spec['key']}-labels.json"
+            if lbl_src.is_file():
+                shutil.copy2(lbl_src, private_dir / lbl_src.name)
+        for sub in ("A", "L0"):
+            src_sub = src_dev / "private" / sub
+            dst_sub = private_dir / sub
+            if src_sub.is_dir():
+                if dst_sub.exists():
+                    shutil.rmtree(dst_sub, ignore_errors=True)
+                shutil.copytree(src_sub, dst_sub)
+        reuse_baselines = True
     if ckpt_path.is_file():
         ckpt = json.loads(ckpt_path.read_text(encoding="utf-8"))
         labels.update({int(k): v for k, v in (ckpt.get("labels") or {}).items()})
@@ -1268,7 +1363,7 @@ def run_dev_15(
                         requested_engine="hybrid",
                         effective_engine="hybrid",
                         hybrid_quality_profile="easy",
-                        hybrid_quality_revision="easy-v1",
+                        hybrid_quality_revision=easy_revision,
                         hybrid_glossary_mode="local",
                         seed_chapters=0,
                         start_at="translate",
@@ -1343,7 +1438,7 @@ def run_dev_15(
                         requested_engine="hybrid",
                         effective_engine="hybrid",
                         hybrid_quality_profile="easy",
-                        hybrid_quality_revision="easy-v1",
+                        hybrid_quality_revision=easy_revision,
                         qa_repair="auto",
                         auto_approve=True,
                         seed_chapters=0,
@@ -1675,14 +1770,22 @@ def run_dev_15(
                 seed = int(sha256(f"v2120-dev-{cid}".encode()).hexdigest(), 16) % (
                     2**31
                 )
-                products = {
-                    "L0": branch_records["L0"][cid]["final"],
-                    "A": branch_records["A"][cid]["final"],
-                    "selective_L": branch_records["selective"][cid]["L"],
-                    "selective_H": branch_records["selective"][cid]["H"],
-                    "full_L": branch_records["full"][cid]["L"],
-                    "full_H": branch_records["full"][cid]["H"],
-                }
+                if suite_name == "v2130":
+                    products = {
+                        "L0": branch_records["L0"][cid]["final"],
+                        "A": branch_records["A"][cid]["final"],
+                        "selective_L": branch_records["selective"][cid]["L"],
+                        "selective_H": branch_records["selective"][cid]["H"],
+                    }
+                else:
+                    products = {
+                        "L0": branch_records["L0"][cid]["final"],
+                        "A": branch_records["A"][cid]["final"],
+                        "selective_L": branch_records["selective"][cid]["L"],
+                        "selective_H": branch_records["selective"][cid]["H"],
+                        "full_L": branch_records["full"][cid]["L"],
+                        "full_H": branch_records["full"][cid]["H"],
+                    }
                 graded = _grade_single_blind(
                     cid,
                     raw,
@@ -1695,6 +1798,9 @@ def run_dev_15(
                     seed=seed,
                     glossary_text=_format_glossary_text(locked_terms, raw),
                 )
+                if suite_name == "v2130":
+                    graded["full_L"] = dict(graded["selective_L"])
+                    graded["full_H"] = dict(graded["selective_H"])
                 for b_name, g_res in graded.items():
                     if b_name in branch_records:
                         branch_records[b_name][cid]["grade"] = g_res
@@ -1862,8 +1968,11 @@ def _decide_book_route(
     agy_call: Callable[..., tuple[str, dict[str, int] | None, float]],
     local: Any,
     models: dict[str, str],
+    suite_name: str = "v2120",
+    out_root: Path | None = None,
+    use_orchestrator: bool = False,
 ) -> dict[str, Any]:
-    """Compute pre-score difficulty classification and optional 1-ch probe decision."""
+    """Compute pre-score difficulty classification and optional probe decision."""
     bdir = Path(books) / book
     cat_raw = yaml.safe_load((bdir / "chapters.yaml").read_text(encoding="utf-8")) or {}
     st_raw = yaml.safe_load((bdir / "state.yaml").read_text(encoding="utf-8")) or {}
@@ -1916,10 +2025,289 @@ def _decide_book_route(
     label = str(cls_out.get("label") or "uncertain")
     probe_tok = 0
     probe_sec = 0.0
+    ood_info = cls_out.get("ood")
+    source_review: dict[str, Any] | None = None
+    probe_verdict: dict[str, Any] | None = None
     if label == "easy":
         choice = "hybrid"
     elif label == "hard":
         choice = "agy"
+    elif suite_name == "v2130":
+        from dich_truyen_agent.orchestrator.book_router import (
+            evaluate_probe_results,
+            select_source_samples,
+        )
+        from tools.hybrid_benchmark.v2120.workspace import _filter_snapshot_glossary
+
+        eval_cids: set[int] = set()
+        for sp in specs_for_book:
+            eval_cids.update(range(int(sp["start"]), int(sp["end"]) + 1))
+        source_rows = [(cid, txt) for cid, txt in rows if cid not in eval_cids]
+        samples = select_source_samples(source_rows)
+        sample_ids = [s["sample_id"] for s in samples]
+        src_prompt = (
+            "Evaluate the literary difficulty of these Chinese novel excerpts for a "
+            "local 26B QAT translation model. Return ONLY strict JSON: "
+            '{"role":"source","label":"easy"|"hard"|"uncertain",'
+            '"confidence":"high"|"medium"|"low","insufficient_data":false,"sample_ids":[...]}.\n\n'
+            + json.dumps(
+                {"sample_ids": sample_ids, "samples": samples}, ensure_ascii=False
+            )
+        )
+        sr_txt, sr_u, sr_el = agy_call(
+            src_prompt, model=models["escalation"], phase=f"source_review_{book}"
+        )
+        probe_sec += float(sr_el)
+        sr_tok = inclusive_tokens(sr_u)
+        if sr_tok is not None:
+            probe_tok += sr_tok
+        source_review = _parse_json_from_text(sr_txt) or {}
+        if source_review.get("insufficient_data") or (
+            source_review.get("label") == "hard"
+            and source_review.get("confidence") == "high"
+        ):
+            return {
+                "book": book,
+                "classification_label": label,
+                "score": cls_out.get("score"),
+                "router_choice": "agy",
+                "probe_tokens": probe_tok,
+                "probe_seconds": round(probe_sec, 2),
+                "ood": ood_info,
+                "source_review": source_review,
+                "probe_verdict": None,
+            }
+
+        probe_cids = list(range(4, 9))
+        probe_pred = 3
+        can_probe = (
+            probe_pred in cat_by_id
+            and authorize_read(book, probe_pred, "translation", "eval", locks)
+            and (
+                bdir
+                / "translations"
+                / str(cat_by_id[probe_pred]["translation_filename"])
+            ).is_file()
+            and all(
+                cid in cat_by_id
+                and authorize_read(book, cid, "raw", "eval", locks)
+                and (bdir / "raw" / str(cat_by_id[cid]["raw_filename"])).is_file()
+                for cid in probe_cids
+            )
+        )
+        if not can_probe:
+            probe_verdict = {
+                "status": "decided",
+                "passed": False,
+                "reason": "probe_chapters_unavailable",
+            }
+            choice = "agy"
+        else:
+            probe_clone_root = (
+                (out_root or Path(tempfile.gettempdir()))
+                / "eval"
+                / "probe_clones"
+                / book
+            )
+            if probe_clone_root.exists():
+                shutil.rmtree(probe_clone_root, ignore_errors=True)
+            probe_raw_ws = probe_clone_root / "raw_slice"
+            (probe_raw_ws / "raw").mkdir(parents=True, exist_ok=True)
+            (probe_raw_ws / "translations").mkdir(parents=True, exist_ok=True)
+            (probe_raw_ws / "reports").mkdir(parents=True, exist_ok=True)
+            for meta_name in ("book.yaml", "style.yaml"):
+                mp = bdir / meta_name
+                if mp.is_file():
+                    shutil.copy2(mp, probe_raw_ws / meta_name)
+            snap_p = (
+                bdir
+                / "checkpoints"
+                / "glossary-snapshots"
+                / f"chapter-{probe_pred:04d}.yaml"
+            )
+            gloss_data: dict[str, Any] = {"schema_version": 1, "terms": {}}
+            if snap_p.is_file():
+                raw_gd = yaml.safe_load(snap_p.read_text(encoding="utf-8")) or {}
+                gloss_data = _filter_snapshot_glossary(raw_gd, probe_pred)
+            (probe_raw_ws / "glossary.yaml").write_text(
+                yaml.safe_dump(gloss_data, allow_unicode=True, sort_keys=False),
+                encoding="utf-8",
+            )
+            pred_name = str(cat_by_id[probe_pred]["translation_filename"])
+            shutil.copy2(
+                bdir / "translations" / pred_name,
+                probe_raw_ws / "translations" / pred_name,
+            )
+            slice_cat = [cat_by_id[probe_pred]]
+            slice_st = [st_by_id[probe_pred]]
+            for cid in probe_cids:
+                rname = str(cat_by_id[cid]["raw_filename"])
+                shutil.copy2(bdir / "raw" / rname, probe_raw_ws / "raw" / rname)
+                slice_cat.append(cat_by_id[cid])
+                slice_st.append(
+                    {
+                        **st_by_id[cid],
+                        "translation": {"status": "pending"},
+                    }
+                )
+            (probe_raw_ws / "chapters.yaml").write_text(
+                yaml.safe_dump(
+                    {"schema_version": 1, "chapters": slice_cat},
+                    allow_unicode=True,
+                    sort_keys=False,
+                ),
+                encoding="utf-8",
+            )
+            (probe_raw_ws / "state.yaml").write_text(
+                yaml.safe_dump(
+                    {"schema_version": 1, "chapters": slice_st},
+                    allow_unicode=True,
+                    sort_keys=False,
+                ),
+                encoding="utf-8",
+            )
+
+            probe_drafts: dict[int, str] = {}
+            if use_orchestrator:
+                probe_branch = _prepare_orchestrator_branch_clone(
+                    probe_raw_ws, probe_clone_root / "branch-easy"
+                )
+                llama_url = (
+                    getattr(local, "base_url", None)
+                    or OrchestratorConfig.resolve_hybrid_settings(
+                        explicit_engine="hybrid", explicit_quality_profile="easy"
+                    )["llama_url"]
+                )
+                llama_model = (
+                    getattr(local, "llama_model", None)
+                    or OrchestratorConfig.resolve_hybrid_settings(
+                        explicit_engine="hybrid", explicit_quality_profile="easy"
+                    )["llama_model"]
+                )
+                out_p = BookOrchestrator().start(
+                    OrchestratorConfig(
+                        run_id=str(uuid4()),
+                        workspace_root=probe_branch,
+                        engine="hybrid",
+                        requested_engine="hybrid",
+                        effective_engine="hybrid",
+                        hybrid_quality_profile="easy",
+                        hybrid_quality_revision="easy-v2",
+                        hybrid_glossary_mode="local",
+                        seed_chapters=0,
+                        start_at="translate",
+                        stop_after="translate",
+                        global_model=models["global"],
+                        translation_model=models["translation"],
+                        escalation_model=models["escalation"],
+                        llama_url=str(llama_url),
+                        llama_model=str(llama_model),
+                        llama_autostart=False,
+                    )
+                )
+                if out_p.status != "completed":
+                    probe_verdict = {
+                        "status": "decided",
+                        "passed": False,
+                        "reason": f"probe_orchestrator_{out_p.status}",
+                    }
+                    choice = "agy"
+                else:
+                    probe_drafts = _load_branch_translations(probe_branch, probe_cids)
+            else:
+                style_p = (
+                    yaml.safe_load(
+                        (probe_raw_ws / "style.yaml").read_text(encoding="utf-8")
+                    )
+                    if (probe_raw_ws / "style.yaml").is_file()
+                    else {"name": "general"}
+                ) or {"name": "general"}
+                gloss_terms = dict(gloss_data.get("terms") or {})
+                p_tail = (probe_raw_ws / "translations" / pred_name).read_text(
+                    encoding="utf-8"
+                )
+                for cid in probe_cids:
+                    raw_p = dedup_leading_chapter_headers(
+                        (
+                            probe_raw_ws / "raw" / str(cat_by_id[cid]["raw_filename"])
+                        ).read_text(encoding="utf-8")
+                    )
+                    probe_plans = plan_easy(
+                        raw_p,
+                        cid,
+                        {
+                            "style": style_p,
+                            "tail": p_tail,
+                            "glossary": gloss_terms,
+                            "note": False,
+                            "observed_slot": 16384,
+                            "overrides": {},
+                        },
+                        16384,
+                    )
+                    cand_parts: list[str] = []
+                    for p_item in probe_plans:
+                        if p_item["route"] == "local" and hasattr(
+                            local, "_chat_complete"
+                        ):
+                            r_probe = local._chat_complete(  # noqa: SLF001
+                                p_item["messages"],
+                                max_tokens=min(
+                                    8192, max(512, int(p_item["max_tokens"]))
+                                ),
+                                temperature=EASY_SAMPLING["temperature"],
+                                top_p=EASY_SAMPLING["top_p"],
+                                top_k=EASY_SAMPLING["top_k"],
+                                min_p=EASY_SAMPLING["min_p"],
+                                cache_prompt=True,
+                                logit_bias=local._ensure_cjk_logit_bias(),  # noqa: SLF001
+                            )
+                            cand_parts.append(
+                                normalize_cjk_punctuation(r_probe.content)
+                            )
+                    cand_vi = "\n\n".join(cand_parts).strip()
+                    probe_drafts[cid] = cand_vi
+                    p_tail = cand_vi
+
+            if probe_verdict is None:
+                probe_rows: list[dict[str, Any]] = []
+                for cid in probe_cids:
+                    raw_p = dedup_leading_chapter_headers(
+                        (
+                            probe_raw_ws / "raw" / str(cat_by_id[cid]["raw_filename"])
+                        ).read_text(encoding="utf-8")
+                    )
+                    cand_vi = probe_drafts[cid]
+                    probe_prompt = (
+                        f"Score this local Vietnamese draft for chapter {cid} against the Chinese source (0..10). "
+                        "Return ONLY strict JSON: "
+                        f'{{"role":"probe","chapter_id":{cid},"local_score":float,"hybrid_score":float,'
+                        '"final_errors":int,"note_passed":true|false}.\n\n'
+                        f"<source>\n{raw_p[:6000]}\n</source>\n\n"
+                        f"<candidate>\n{cand_vi[:12000]}\n</candidate>"
+                    )
+                    txt, u_p, el_p = agy_call(
+                        probe_prompt,
+                        model=models["escalation"],
+                        phase=f"probe_{book}_ch{cid}",
+                    )
+                    probe_sec += float(el_p)
+                    tok = inclusive_tokens(u_p)
+                    if tok is not None:
+                        probe_tok += tok
+                    parsed = _parse_json_from_text(txt) or {}
+                    probe_rows.append(
+                        {
+                            "chapter_id": cid,
+                            "local_score": parsed.get("local_score"),
+                            "hybrid_score": parsed.get("hybrid_score"),
+                            "final_errors": int(parsed.get("final_errors") or 0),
+                            "note_passed": bool(parsed.get("note_passed", True)),
+                            "is_note": bool(parsed.get("is_note", False)),
+                        }
+                    )
+                probe_verdict = evaluate_probe_results(probe_rows)
+                choice = "hybrid" if probe_verdict.get("passed") else "agy"
     else:
         # Run a 1-chapter disposable local draft + isolated agy monitor probe
         first_cid = int(specs_for_book[0]["start"])
@@ -1979,7 +2367,7 @@ def _decide_book_route(
         p_brk = bool(parsed.get("brackets_ok", False))
         choice = "hybrid" if (p_score >= 8.0 and p_err == 0 and p_brk) else "agy"
 
-    return {
+    out_decision: dict[str, Any] = {
         "book": book,
         "classification_label": label,
         "score": cls_out.get("score"),
@@ -1987,6 +2375,11 @@ def _decide_book_route(
         "probe_tokens": probe_tok,
         "probe_seconds": round(probe_sec, 2),
     }
+    if suite_name == "v2130":
+        out_decision["ood"] = ood_info
+        out_decision["source_review"] = source_review
+        out_decision["probe_verdict"] = probe_verdict
+    return out_decision
 
 
 def _run_slices_stage(
@@ -2003,8 +2396,10 @@ def _run_slices_stage(
     use_orchestrator: bool,
     seed_prefix: str,
     presealed_labels: dict[str, dict[int, str]] | None = None,
+    suite_name: str = "v2120",
 ) -> tuple[dict[str, dict[str, Any]], bool, bool]:
-    """Execute A, L0, easy-v1, and isolated blind grading across a list of slice specs."""
+    """Execute A, L0, easy-v1/easy-v2, and isolated blind grading across a list of slice specs."""
+    easy_revision = "easy-v2" if suite_name == "v2130" else "easy-v1"
     private_dir = stage_dir / "private"
     clones_dir = stage_dir / "clones"
     for d in (stage_dir, private_dir, clones_dir):
@@ -2178,7 +2573,7 @@ def _run_slices_stage(
                         ckpt_path, json.dumps(per_slice, indent=2, sort_keys=True)
                     )
 
-                # 3. Easy-v1 (translate -> L/H0, qa -> H)
+                # 3. Easy-v1/Easy-v2 (translate -> L/H0, qa -> H)
                 if not l_texts or not h_texts:
                     br_e = _prepare_orchestrator_branch_clone(
                         clone, clones_dir / skey / "branch-easy"
@@ -2193,7 +2588,7 @@ def _run_slices_stage(
                             requested_engine="hybrid",
                             effective_engine="hybrid",
                             hybrid_quality_profile="easy",
-                            hybrid_quality_revision="easy-v1",
+                            hybrid_quality_revision=easy_revision,
                             hybrid_glossary_mode="local",
                             seed_chapters=0,
                             start_at="translate",
@@ -2259,7 +2654,7 @@ def _run_slices_stage(
                             requested_engine="hybrid",
                             effective_engine="hybrid",
                             hybrid_quality_profile="easy",
-                            hybrid_quality_revision="easy-v1",
+                            hybrid_quality_revision=easy_revision,
                             qa_repair="auto",
                             auto_approve=True,
                             seed_chapters=0,
@@ -2530,6 +2925,7 @@ def run_eval_and_cross(
     agy_call_override: Callable[..., tuple[str, dict[str, int] | None, float]]
     | None = None,
     quota_guard: UltraQuotaGuard | None = None,
+    suite_name: str = "v2120",
 ) -> dict[str, Any]:
     """Run Task 27 eval (15) + cross (15) with pre-score router decisions and per-book gating."""
     out_root = Path(root)
@@ -2569,10 +2965,7 @@ def run_eval_and_cross(
     ) -> tuple[str, dict[str, int] | None, float]:
         if agy_call_override is not None:
             return agy_call_override(prompt, model=model, phase=phase)
-        if guard is not None and hasattr(guard, "check"):
-            q_dec = guard.check(model)
-            if getattr(q_dec, "action", "proceed") != "proceed":
-                raise RuntimeError(f"quota_paused:{q_dec.action}:{q_dec.reason}")
+        _enforce_benchmark_quota(guard, model)
         return _default_agy_call(
             agy,
             scratch_ws,
@@ -2582,46 +2975,73 @@ def run_eval_and_cross(
             timeout_seconds=timeout_seconds,
         )
 
-    eval_specs = [s for s in suite() if s["group"] == "eval"]
-    cross_specs = [s for s in suite() if s["group"] == "cross"]
+    eval_specs = [s for s in suite(suite_name) if s["group"] == "eval"]
+    cross_specs = [s for s in suite(suite_name) if s["group"] == "cross"]
     all_specs = [*eval_specs, *cross_specs]
 
-    # Pre-score router decisions BEFORE any slice generation or blind grading
-    by_book: dict[str, list[dict[str, Any]]] = {}
-    for s in all_specs:
-        by_book.setdefault(s["book"], []).append(s)
-    rd_path = out_root / "router_decisions.json"
-    router_decisions: dict[str, dict[str, Any]] = (
-        json.loads(rd_path.read_text(encoding="utf-8")) if rd_path.is_file() else {}
-    )
-    for book, b_specs in by_book.items():
-        if book not in router_decisions:
-            router_decisions[book] = _decide_book_route(
-                books,
-                book,
-                b_specs,
-                anchors=cal_data.get("anchors"),
-                locks=locks,
-                agy_call=_agy_call,
-                local=local,
-                models=models,
-            )
-    atomic_write_text(rd_path, json.dumps(router_decisions, indent=2, sort_keys=True))
-
     use_orchestrator = agy_call_override is None and llama_runner is None
-    per_slice, started_by_run, server_stopped = _run_slices_stage(
-        stage_dir=eval_dir,
-        specs=all_specs,
-        books=books,
-        locks=locks,
-        models=models,
-        llama_cfg=llama_cfg,
-        mgr=mgr,
-        local=local,
-        agy_call=_agy_call,
-        use_orchestrator=use_orchestrator,
-        seed_prefix="v2120-eval",
-    )
+    probe_started_by_run = False
+    probe_server_stopped = True
+    try:
+        # Pre-score router decisions BEFORE any slice generation or blind grading
+        by_book: dict[str, list[dict[str, Any]]] = {}
+        for s in all_specs:
+            by_book.setdefault(s["book"], []).append(s)
+        rd_path = out_root / "router_decisions.json"
+        router_decisions: dict[str, dict[str, Any]] = (
+            json.loads(rd_path.read_text(encoding="utf-8")) if rd_path.is_file() else {}
+        )
+        pending_books = [b for b in by_book if b not in router_decisions]
+        if (
+            suite_name == "v2130"
+            and use_orchestrator
+            and pending_books
+            and not mgr.is_healthy()
+        ):
+            mgr.start()
+            probe_started_by_run = bool(getattr(mgr, "owned_process", True))
+        for book, b_specs in by_book.items():
+            if book not in router_decisions:
+                router_decisions[book] = _decide_book_route(
+                    books,
+                    book,
+                    b_specs,
+                    anchors=cal_data.get("anchors"),
+                    locks=locks,
+                    agy_call=_agy_call,
+                    local=local,
+                    models=models,
+                    suite_name=suite_name,
+                    out_root=out_root,
+                    use_orchestrator=use_orchestrator,
+                )
+        atomic_write_text(
+            rd_path, json.dumps(router_decisions, indent=2, sort_keys=True)
+        )
+
+        per_slice, stage_started, stage_stopped = _run_slices_stage(
+            stage_dir=eval_dir,
+            specs=all_specs,
+            books=books,
+            locks=locks,
+            models=models,
+            llama_cfg=llama_cfg,
+            mgr=mgr,
+            local=local,
+            agy_call=_agy_call,
+            use_orchestrator=use_orchestrator,
+            seed_prefix="v2120-eval",
+            suite_name=suite_name,
+        )
+    finally:
+        if probe_started_by_run:
+            try:
+                mgr.stop()
+                probe_server_stopped = True
+            except Exception:
+                probe_server_stopped = False
+    started_by_run = probe_started_by_run or stage_started
+    server_stopped = probe_server_stopped and stage_stopped
 
     eval_rows = [per_slice[s["key"]] for s in eval_specs]
     eval_metrics = _summarize_slice_subset(
@@ -2688,6 +3108,7 @@ def run_continuous_40(
     agy_call_override: Callable[..., tuple[str, dict[str, int] | None, float]]
     | None = None,
     quota_guard: UltraQuotaGuard | None = None,
+    suite_name: str = "v2120",
 ) -> dict[str, Any]:
     """Run Task 27 continuous 40-chapter acceptance (1100..1139) after main 45 passes."""
     out_root = Path(root)
@@ -2747,10 +3168,7 @@ def run_continuous_40(
     ) -> tuple[str, dict[str, int] | None, float]:
         if agy_call_override is not None:
             return agy_call_override(prompt, model=model, phase=phase)
-        if guard is not None and hasattr(guard, "check"):
-            q_dec = guard.check(model)
-            if getattr(q_dec, "action", "proceed") != "proceed":
-                raise RuntimeError(f"quota_paused:{q_dec.action}:{q_dec.reason}")
+        _enforce_benchmark_quota(guard, model)
         return _default_agy_call(
             agy,
             scratch_ws,
@@ -2760,7 +3178,7 @@ def run_continuous_40(
             timeout_seconds=timeout_seconds,
         )
 
-    cont_spec = next(s for s in suite() if s["group"] == "continuous")
+    cont_spec = next(s for s in suite(suite_name) if s["group"] == "continuous")
     # Seal source-only labels BEFORE opening continuous reads for generation
     cat_raw = (
         yaml.safe_load(
@@ -2809,6 +3227,7 @@ def run_continuous_40(
         use_orchestrator=use_orchestrator,
         seed_prefix="v2120-continuous",
         presealed_labels={cont_spec["key"]: sealed_labels},
+        suite_name=suite_name,
     )
     cont_metrics = _summarize_slice_subset(
         [per_slice[cont_spec["key"]]],
