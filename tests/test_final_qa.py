@@ -435,9 +435,9 @@ def test_format_interleaved_bilingual_chapter_and_concurrent_batched_qa(
         run_batched_bilingual_qa,
     )
 
-    assert DEFAULT_QA_BATCH_MAX_CHAPTERS == 2
-    assert DEFAULT_QA_BATCH_MAX_CJK == 5_800
-    assert DEFAULT_QA_MAX_WORKERS == 4
+    assert DEFAULT_QA_BATCH_MAX_CHAPTERS == 3
+    assert DEFAULT_QA_BATCH_MAX_CJK == 7_500
+    assert DEFAULT_QA_MAX_WORKERS == 5
 
     raw = "第一章 山门\n林青走进山门。\n【获得灵石100块】\n他微微点头。"
     vi = (
@@ -775,3 +775,340 @@ def test_batched_qa_resolves_ledger_findings_and_runs_pronoun_followup_pass(
     assert phases == ["final_qa_batch_1", "final_qa_pronoun_1"]
     assert "Lão gật đầu." in tf.read_text(encoding="utf-8")
     assert store.list_findings(scope, include_resolved=False) == []
+
+
+def test_batch_easy_chapters_rebalances_orphan_tail_and_pairs_3k_chapters():
+    from dich_truyen_agent.orchestrator.final_qa import batch_easy_chapters_for_qa
+
+    # [3, 1] -> [2, 2]
+    b4 = batch_easy_chapters_for_qa(
+        [{"chapter_id": i, "cjk": 2200} for i in range(1, 5)]
+    )
+    assert [[c["chapter_id"] for c in b] for b in b4] == [[1, 2], [3, 4]]
+
+    # [3, 3, 1] -> [3, 2, 2]
+    b7 = batch_easy_chapters_for_qa(
+        [{"chapter_id": i, "cjk": 2200} for i in range(1, 8)]
+    )
+    assert [[c["chapter_id"] for c in b] for b in b7] == [[1, 2, 3], [4, 5], [6, 7]]
+
+    # ~3k CJK chapters (like dense western fantasy) pair up instead of splitting into singles
+    b5 = batch_easy_chapters_for_qa(
+        [{"chapter_id": i, "cjk": 3000} for i in range(1, 6)]
+    )
+    assert [[c["chapter_id"] for c in b] for b in b5] == [[1, 2], [3, 4], [5]]
+
+
+def test_triple_batch_retries_missing_or_short_checked_last_region_and_injects_soft_hints(
+    tmp_path: Path,
+):
+    from dich_truyen_agent.orchestrator.final_qa import (
+        _format_interleaved_bilingual_with_last_region,
+        run_batched_bilingual_qa,
+    )
+
+    wf = build_crawl_approved_workspace(tmp_path / "triple-bqa", chapter_count=3)
+    (wf.root / "style.yaml").write_text(
+        "name: tien_hiep\ntone: archaic\n", encoding="utf-8"
+    )
+    cat = load_yaml_model(wf.catalog, ChapterCatalog)
+    st = load_yaml_model(wf.state, BookState).model_copy(
+        update={"easy_revision_managed": True}
+    )
+    expected_last = {}
+    for i, ch in enumerate(cat.chapters):
+        raw = f"第{ch.chapter_id}章 山门\n林青走进山门，说道：“不错。”\n"
+        vi = f"# Chương {ch.chapter_id}: Sơn Môn\n\nLâm Thanh bước vào sơn môn, bất quá vẫn im lặng.\n"
+        rf = wf.root / "raw" / ch.raw_filename
+        rf.write_text(raw, encoding="utf-8")
+        tf = wf.root / "translations" / ch.translation_filename
+        tf.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_text(tf, vi)
+        st.chapters[i].translation = StageRecord(
+            status=StageStatus.COMPLETED,
+            canonical_path=f"translations/{ch.translation_filename}",
+            sha256=sha256_file(tf),
+        )
+        _, last_r = _format_interleaved_bilingual_with_last_region(raw, vi)
+        expected_last[ch.chapter_id] = last_r
+    atomic_write_yaml(wf.state, st)
+
+    phases: list[str] = []
+    prompts: list[str] = []
+
+    def fake_agy(prompt: str, *, model: str, phase: str):
+        phases.append(phase)
+        prompts.append(prompt)
+        if phase.startswith("final_qa_batch_"):
+            return {
+                "status": "ok",
+                "result": {
+                    "chapters": {
+                        "1": {
+                            "checked_last_region": expected_last[1],
+                            "defects": [],
+                            "patches": [],
+                        },
+                        "2": {
+                            "checked_last_region": expected_last[2],
+                            "defects": [],
+                            "patches": [],
+                        },
+                        # Chapter 3 reports truncated region -> MUST trigger single-chapter retry
+                        "3": {
+                            "checked_last_region": "r1",
+                            "defects": [],
+                            "patches": [],
+                        },
+                    }
+                },
+                "usage": {
+                    "input_tokens": 100,
+                    "cache_read_tokens": 0,
+                    "output_tokens": 20,
+                },
+                "duration_seconds": 0.1,
+            }
+        assert phase == "final_qa_retry_3"
+        return {
+            "status": "ok",
+            "result": {
+                "chapters": {
+                    "3": {
+                        "checked_last_region": expected_last[3],
+                        "defects": [],
+                        "patches": [
+                            {
+                                "line": 3,
+                                "text": "Lâm Thanh bước vào sơn môn, có điều vẫn im lặng.",
+                            }
+                        ],
+                    }
+                }
+            },
+            "usage": {"input_tokens": 60, "cache_read_tokens": 0, "output_tokens": 20},
+            "duration_seconds": 0.1,
+        }
+
+    store = RoutingStore(wf.root / "reports" / "runs" / "run-triple")
+    res = run_batched_bilingual_qa(
+        wf.root,
+        store=store,
+        scope_digest="t" * 64,
+        epoch=0,
+        chapter_ids=[1, 2, 3],
+        agy_batch_call=fake_agy,
+        model="gemini-4-neon-medium",
+        chapter_revisions={1: "easy-v2", 2: "easy-v2", 3: "easy-v2"},
+    )
+    assert res["status"] == "ok"
+    assert res["batches"] == 1
+    assert "final_qa_retry_3" in phases
+    assert any("<archaic_diction_hints>" in p for p in prompts)
+    assert 3 in res["patched_chapters"]
+    ch3_txt = (
+        wf.root / "translations" / cat.chapters[2].translation_filename
+    ).read_text(encoding="utf-8")
+    assert "có điều vẫn im lặng" in ch3_txt
+
+    # Verify easy-v1 chapters do NOT receive <archaic_diction_hints>
+    v1_prompts: list[str] = []
+
+    def fake_agy_v1(prompt: str, *, model: str, phase: str):
+        v1_prompts.append(prompt)
+        return {
+            "status": "ok",
+            "result": {
+                "chapters": {
+                    "1": {
+                        "checked_last_region": expected_last[1],
+                        "defects": [],
+                        "patches": [],
+                    },
+                    "2": {
+                        "checked_last_region": expected_last[2],
+                        "defects": [],
+                        "patches": [],
+                    },
+                    "3": {
+                        "checked_last_region": expected_last[3],
+                        "defects": [],
+                        "patches": [],
+                    },
+                }
+            },
+            "usage": {"input_tokens": 10, "cache_read_tokens": 0, "output_tokens": 5},
+            "duration_seconds": 0.05,
+        }
+
+    run_batched_bilingual_qa(
+        wf.root,
+        store=store,
+        scope_digest="u" * 64,
+        epoch=0,
+        chapter_ids=[1, 2, 3],
+        agy_batch_call=fake_agy_v1,
+        model="gemini-4-neon-medium",
+        chapter_revisions={1: "easy-v1", 2: "easy-v1", 3: "easy-v1"},
+    )
+    assert v1_prompts and all(
+        "Gợi ý mềm từ ngữ có thể lệch sắc thái cổ trang:" not in p for p in v1_prompts
+    )
+
+
+def test_double_batch_retries_missing_chapter_key(tmp_path: Path):
+    from dich_truyen_agent.orchestrator.final_qa import run_batched_bilingual_qa
+
+    wf = build_crawl_approved_workspace(tmp_path / "double-missing", chapter_count=2)
+    cat = load_yaml_model(wf.catalog, ChapterCatalog)
+    st = load_yaml_model(wf.state, BookState).model_copy(
+        update={"easy_revision_managed": True}
+    )
+    for i, ch in enumerate(cat.chapters):
+        rf = wf.root / "raw" / ch.raw_filename
+        rf.write_text(f"第{ch.chapter_id}章 山门\n林青点头。", encoding="utf-8")
+        tf = wf.root / "translations" / ch.translation_filename
+        tf.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_text(
+            tf, f"# Chương {ch.chapter_id}: Sơn Môn\n\nLâm Thanh gật đầu.\n"
+        )
+        st.chapters[i].translation = StageRecord(
+            status=StageStatus.COMPLETED,
+            canonical_path=f"translations/{ch.translation_filename}",
+            sha256=sha256_file(tf),
+        )
+    atomic_write_yaml(wf.state, st)
+    store = RoutingStore(wf.root / "reports" / "runs" / "run-double-missing")
+    phases: list[str] = []
+
+    def fake_agy(prompt: str, *, model: str, phase: str):
+        phases.append(phase)
+        if phase.startswith("final_qa_batch_"):
+            # Omit chapter 2 from response
+            return {
+                "status": "ok",
+                "result": {"chapters": {"1": {"defects": [], "patches": []}}},
+                "usage": {
+                    "input_tokens": 20,
+                    "cache_read_tokens": 0,
+                    "output_tokens": 5,
+                },
+                "duration_seconds": 0.05,
+            }
+        return {
+            "status": "ok",
+            "result": {"chapters": {"2": {"defects": [], "patches": []}}},
+            "usage": {"input_tokens": 10, "cache_read_tokens": 0, "output_tokens": 5},
+            "duration_seconds": 0.05,
+        }
+
+    res = run_batched_bilingual_qa(
+        wf.root,
+        store=store,
+        scope_digest="m" * 64,
+        epoch=0,
+        chapter_ids=[1, 2],
+        agy_batch_call=fake_agy,
+        model="gemini-4-neon-medium",
+    )
+    assert res["status"] == "ok"
+    assert phases == ["final_qa_batch_1", "final_qa_retry_2"]
+
+
+def test_graph_qa_batch_uses_probe_and_evaluate_quota_guard(tmp_path: Path):
+    import json
+    from types import SimpleNamespace
+
+    from dich_truyen_agent.checkpoints import approve_full_crawl
+    from dich_truyen_agent.models import CrawlReport
+    from dich_truyen_agent.orchestrator import BookOrchestrator
+    from dich_truyen_agent.orchestrator.models import OrchestratorConfig
+    from dich_truyen_agent.orchestrator.quality_agent import _check_quota
+
+    calls: list[tuple[str, object]] = []
+
+    class ProbeOnlyGuard:
+        """Mirrors QuotaGuard: exposes probe() + evaluate(), NOT check()."""
+
+        def probe(self):
+            calls.append(("probe", None))
+            return {"five_hour_remaining": 0.05}
+
+        def evaluate(self, snapshot, *, model: str):
+            calls.append(("evaluate", (snapshot, model)))
+            return SimpleNamespace(action="wait_5h", reason="quota_5h_floor")
+
+    guard = ProbeOnlyGuard()
+    block = _check_quota(guard, "gemini-4-neon-medium", auto_wait_5h=True)
+    assert block is not None and block["status"] == "quota_wait_5h"
+    assert [c[0] for c in calls] == ["probe", "evaluate"]
+
+    wf = build_crawl_approved_workspace(tmp_path / "graph-quota-bqa", chapter_count=1)
+    cat = load_yaml_model(wf.catalog, ChapterCatalog)
+    st = load_yaml_model(wf.state, BookState).model_copy(
+        update={"easy_revision_managed": True}
+    )
+    ch = cat.chapters[0]
+    rf = wf.root / "raw" / ch.raw_filename
+    rf.write_text("第一章 山门\n林青点头。", encoding="utf-8")
+    tf = wf.root / "translations" / ch.translation_filename
+    tf.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_text(tf, "# Chương 1: Sơn Môn\n\nLâm Thanh gật đầu.\n")
+    st.chapters[0].raw.sha256 = sha256_file(rf)
+    st.chapters[0].translation = StageRecord(
+        status=StageStatus.COMPLETED,
+        canonical_path=f"translations/{ch.translation_filename}",
+        sha256=sha256_file(tf),
+    )
+    atomic_write_yaml(wf.state, st)
+    approve_full_crawl(wf.root, load_yaml_model(wf.report, CrawlReport))
+    (wf.root / "reports" / "easy-provenance.json").write_text(
+        json.dumps(
+            {
+                "1": {
+                    "revision": "easy-v2",
+                    "promoted_sha256": sha256_file(tf),
+                    "is_note": False,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    (wf.root / "reports" / "routing-pointer.json").write_text(
+        json.dumps({"run_id": "run-seed"}), encoding="utf-8"
+    )
+
+    graph_calls: list[str] = []
+
+    class GraphProbeGuard:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def probe(self):
+            graph_calls.append("probe")
+            return {"five_hour_remaining": 0.05}
+
+        def evaluate(self, snapshot, *, model: str):
+            graph_calls.append("evaluate")
+            return SimpleNamespace(action="pause", reason="weekly_floor")
+
+    class MustNotOpenRunner:
+        def open_translation_session(self, **_kwargs):
+            raise AssertionError("quota guard should pause before opening session")
+
+    cfg = OrchestratorConfig(
+        workspace_root=wf.root,
+        engine="hybrid",
+        requested_engine="hybrid",
+        effective_engine="hybrid",
+        hybrid_quality_profile="easy",
+        hybrid_quality_revision="easy-v2",
+        start_at="qa",
+        stop_after="qa",
+        auto_approve=True,
+        quota_auto_wait_5h=False,
+    )
+    orch = BookOrchestrator(runner=MustNotOpenRunner(), quota_guard=GraphProbeGuard())
+    res = orch.start(cfg)
+    assert res.status == "paused"
+    assert "probe" in graph_calls and "evaluate" in graph_calls

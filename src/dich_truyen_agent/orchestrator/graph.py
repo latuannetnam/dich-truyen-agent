@@ -2641,15 +2641,23 @@ def build_orchestrator_graph(
                     def _agy_qa_batch(
                         prompt: str, *, model: str, phase: str
                     ) -> dict[str, Any]:
-                        if active_quota_guard is not None and hasattr(
-                            active_quota_guard, "check"
-                        ):
-                            q_dec = active_quota_guard.check(model)
-                            if getattr(q_dec, "action", "proceed") != "proceed":
-                                return {
-                                    "status": q_dec.action,
-                                    "error_code": q_dec.reason,
-                                }
+                        from dich_truyen_agent.orchestrator.quality_agent import (
+                            _check_quota,
+                        )
+
+                        q_block = _check_quota(
+                            active_quota_guard,
+                            model,
+                            auto_wait_5h=bool(
+                                getattr(config, "quota_auto_wait_5h", True)
+                            ),
+                        )
+                        if q_block is not None:
+                            return {
+                                "status": q_block["status"],
+                                "error_code": q_block.get("error_code")
+                                or q_block.get("reason"),
+                            }
                         qa_settings = json.dumps(
                             {
                                 "useG1Credits": False,
@@ -2717,6 +2725,13 @@ def build_orchestrator_graph(
                         agy_batch_call=_agy_qa_batch,
                         model=esc_model,
                         tracer=tracer,
+                        chapter_revisions={
+                            cid: str(
+                                (prov_map.get(str(cid)) or {}).get("revision")
+                                or "easy-v2"
+                            )
+                            for cid in easy_cids
+                        },
                     )
                     if bqa_res["status"] in ("paused", "quota_wait_5h"):
                         return {
@@ -3075,6 +3090,8 @@ def build_orchestrator_graph(
         return "qa_node"
 
     def route_qa(state: BookOrchestratorState) -> str:
+        if state.get("status") in ("paused", "quota_wait_5h"):
+            return END
         if state.get("status") == "completed":
             return "done_node"
         if state.get("status") == "blocked":

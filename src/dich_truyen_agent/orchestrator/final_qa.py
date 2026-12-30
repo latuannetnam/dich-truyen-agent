@@ -21,7 +21,10 @@ from dich_truyen_agent.orchestrator.qa_alignment import (
     dedup_leading_chapter_headers,
 )
 from dich_truyen_agent.orchestrator.session_budget import count_cjk_chars
-from dich_truyen_agent.qa import _find_archaic_modern_pronoun_hits
+from dich_truyen_agent.qa import (
+    _find_archaic_diction_hints,
+    _find_archaic_modern_pronoun_hits,
+)
 from dich_truyen_agent.qa_queue import build_queue
 from dich_truyen_agent.qa_transaction import (
     begin_revision,
@@ -36,9 +39,11 @@ from dich_truyen_agent.text_norm import (
 )
 
 MAX_FINAL_QA_ROUNDS = 2
-DEFAULT_QA_BATCH_MAX_CHAPTERS = 2
-DEFAULT_QA_BATCH_MAX_CJK = 5_800
-DEFAULT_QA_MAX_WORKERS = 4
+DEFAULT_QA_BATCH_MAX_CHAPTERS = 3
+DEFAULT_QA_BATCH_PAIR_MAX_CJK = 6_800
+DEFAULT_QA_BATCH_TRIPLE_MAX_CJK = 7_500
+DEFAULT_QA_BATCH_MAX_CJK = DEFAULT_QA_BATCH_TRIPLE_MAX_CJK
+DEFAULT_QA_MAX_WORKERS = 5
 SEVERE_DEFECT_CODES: tuple[str, ...] = (
     "major_mistranslation",
     "negation_flip",
@@ -579,18 +584,29 @@ def batch_easy_chapters_for_qa(
     *,
     max_chapters: int = DEFAULT_QA_BATCH_MAX_CHAPTERS,
     max_cjk: int = DEFAULT_QA_BATCH_MAX_CJK,
+    pair_max_cjk: int | None = None,
 ) -> list[list[dict[str, Any]]]:
-    """Group prose easy-v1 chapters in ascending order respecting dual chapter & CJK caps."""
+    """Group prose easy chapters in ascending order with anti-orphan tail rebalancing."""
     ordered = sorted(
         (c for c in chapters if not c.get("is_note")),
         key=lambda item: int(item["chapter_id"]),
+    )
+    eff_pair_max = (
+        pair_max_cjk
+        if pair_max_cjk is not None
+        else (
+            DEFAULT_QA_BATCH_PAIR_MAX_CJK
+            if max_cjk == DEFAULT_QA_BATCH_TRIPLE_MAX_CJK and max_chapters >= 3
+            else max_cjk
+        )
     )
     batches: list[list[dict[str, Any]]] = []
     cur: list[dict[str, Any]] = []
     cur_cjk = 0
     for ch in ordered:
         ch_cjk = max(0, int(ch.get("cjk", 0)))
-        if cur and (len(cur) >= max_chapters or cur_cjk + ch_cjk > max_cjk):
+        cap_for_next = eff_pair_max if len(cur) == 1 else max_cjk
+        if cur and (len(cur) >= max_chapters or cur_cjk + ch_cjk > cap_for_next):
             batches.append(cur)
             cur = [ch]
             cur_cjk = ch_cjk
@@ -599,6 +615,13 @@ def batch_easy_chapters_for_qa(
             cur_cjk += ch_cjk
     if cur:
         batches.append(cur)
+
+    # Anti-orphan tail rebalance: [3, 1] -> [2, 2], [3, 3, 1] -> [3, 2, 2]
+    if len(batches) >= 2 and len(batches[-1]) == 1 and len(batches[-2]) == 3:
+        moved = batches[-2][-1]
+        if int(moved.get("cjk", 0)) + int(batches[-1][0].get("cjk", 0)) <= eff_pair_max:
+            batches[-2].pop()
+            batches[-1].insert(0, moved)
     return batches
 
 
@@ -719,7 +742,9 @@ def _load_glossary_summary(root: Path, combined_raw: str) -> tuple[str, set[str]
     return "\n".join(lines[:200]), rejected
 
 
-def format_interleaved_bilingual_chapter(raw: str, vi: str) -> str:
+def _format_interleaved_bilingual_with_last_region(
+    raw: str, vi: str
+) -> tuple[str, str | None]:
     """Interleave aligned Chinese source regions directly above exact 1-indexed Vietnamese lines."""
     regions = align(raw or "", vi or "")
     vi_lines_meta: list[tuple[int, int, int, str]] = []
@@ -734,8 +759,10 @@ def format_interleaved_bilingual_chapter(raw: str, vi: str) -> str:
 
     blocks: list[str] = []
     emitted: set[int] = set()
+    last_r_id: str | None = None
     for reg in regions:
         r_id = str(reg.get("id") or "r?")
+        last_r_id = r_id
         s_ids = ",".join(str(x) for x in (reg.get("source_ids") or [])) or "none"
         src_txt = str(reg.get("source_text") or "").strip()
         t_start, t_end = (reg.get("offsets") or {}).get("target", (0, 0))
@@ -762,7 +789,12 @@ def format_interleaved_bilingual_chapter(raw: str, vi: str) -> str:
     ]
     if extra_vi:
         blocks.append("[extra]\n" + "\n".join(extra_vi))
-    return "\n\n".join(blocks)
+    return "\n\n".join(blocks), last_r_id
+
+
+def format_interleaved_bilingual_chapter(raw: str, vi: str) -> str:
+    """Interleave aligned Chinese source regions directly above exact 1-indexed Vietnamese lines."""
+    return _format_interleaved_bilingual_with_last_region(raw, vi)[0]
 
 
 def run_batched_bilingual_qa(
@@ -779,6 +811,7 @@ def run_batched_bilingual_qa(
     max_workers: int = DEFAULT_QA_MAX_WORKERS,
     note_chapter_ids: set[int] | None = None,
     tracer: Any = None,
+    chapter_revisions: dict[int, str] | None = None,
 ) -> dict[str, Any]:
     """Run batched agy bilingual severe-error scan + deterministic surgical line-patch in final QA."""
     root = Path(root)
@@ -822,15 +855,21 @@ def run_batched_bilingual_qa(
     total_seconds = 0.0
 
     codes_str = ", ".join(SEVERE_DEFECT_CODES)
-    prepared: list[tuple[int, list[dict[str, Any]], str, set[str]]] = []
-    for b_idx, batch in enumerate(batches, start=1):
-        combined_raw = "\n".join(ch["raw"] for ch in batch)
-        gloss_excerpt, rejected_aliases = _load_glossary_summary(root, combined_raw)
+    is_archaic = str(tone or "").strip().lower() == "archaic"
+    rev_map = chapter_revisions or {}
+
+    def _build_prompt(ch_list: list[dict[str, Any]], gloss_excerpt: str) -> str:
         ch_blocks: list[str] = []
-        is_archaic = str(tone or "").strip().lower() == "archaic"
-        for ch in batch:
-            interleaved = format_interleaved_bilingual_chapter(ch["raw"], ch["vi"])
+        for ch in ch_list:
+            interleaved = ch.get("interleaved")
+            if interleaved is None:
+                interleaved, last_r_id = _format_interleaved_bilingual_with_last_region(
+                    ch["raw"], ch["vi"]
+                )
+                ch["interleaved"] = interleaved
+                ch["last_region_id"] = last_r_id
             pronoun_block = ""
+            hint_block = ""
             if is_archaic:
                 hits = _find_archaic_modern_pronoun_hits(ch["vi"])
                 if hits:
@@ -841,16 +880,30 @@ def run_batched_bilingual_qa(
                         f"sang đại từ cổ trang phù hợp ngữ cảnh (hắn/y/lão/ông ấy/người/nàng/ta...): {refs}\n"
                         "</archaic_pronoun_fixes_required>\n"
                     )
+                if rev_map.get(ch["chapter_id"], "easy-v2") == "easy-v2":
+                    diction_hints = _find_archaic_diction_hints(ch["vi"])
+                    if diction_hints:
+                        h_refs = ", ".join(
+                            f"L{ln} ('{tok}')" for ln, tok in diction_hints
+                        )
+                        hint_block = (
+                            "<archaic_diction_hints>\n"
+                            "Gợi ý mềm từ ngữ có thể lệch sắc thái cổ trang: "
+                            f"{h_refs}. Chỉ sửa trong patches nếu thực sự lạc giọng trong ngữ cảnh cổ trang; "
+                            "giữ nguyên nếu phù hợp (các chỉnh sửa tùy chọn theo gợi ý này không cần ghi vào defects).\n"
+                            "</archaic_diction_hints>\n"
+                        )
             ch_blocks.append(
                 f"=== CHAPTER {ch['chapter_id']} ===\n"
                 + pronoun_block
+                + hint_block
                 + f"<aligned_bilingual>\n{interleaved}\n</aligned_bilingual>"
             )
-        prompt = (
+        return (
             "Bạn là biên tập viên song ngữ Trung–Việt ĐỘC LẬP cho tiểu thuyết tiên hiệp. "
             "Mỗi đoạn nguyên tác `[rK | s...]` đặt ngay phía trên các dòng dịch tương ứng có đánh số 1-indexed `L<n>:`. "
             "Kiểm tra ĐẦY ĐỦ, KỸ LƯỠNG từ đoạn đầu đến đoạn cuối của MỌI chương trong lô "
-            "(tuyệt đối không bỏ sót chương thứ hai trong lô hay các đoạn đầu/giữa/cuối chương); "
+            "(tuyệt đối không bỏ sót chương thứ hai, thứ ba trong lô hay các đoạn đầu/giữa/cuối chương); "
             "diễn đạt suy nghĩ nội bộ cô đọng, không viết thuyết minh dài cho đoạn đã đúng, "
             "tập trung toàn bộ sự chú ý vào việc phát hiện đủ mọi lỗi NGHIÊM TRỌNG thuộc đúng 7 mã sau: "
             f"[{codes_str}].\n"
@@ -867,20 +920,60 @@ def run_batched_bilingual_qa(
             "7. `major_omission_or_hallucination`: bỏ sót câu/ý quan trọng hoặc thêm tình tiết không có trong nguyên tác; "
             "kiểm tra đủ mọi vế trong câu dài nhiều mệnh đề để phát hiện vế câu bị bỏ sót hoặc ghép nhầm chủ-vị giữa hai vế liền kề.\n"
             "TUYỆT ĐỐI KHÔNG sửa lỗi chọn từ phong cách nhỏ, NGOẠI TRỪ các dòng nằm trong "
-            "<archaic_pronoun_fixes_required>: riêng mọi dòng có đại từ hiện đại được liệt kê "
-            "trong <archaic_pronoun_fixes_required> thì BẮT BUỘC phải xuất vào patches để thay "
-            "đại từ hiện đại sang đại từ cổ trang phù hợp ngữ cảnh (hắn/y/lão/ông ấy/người/nàng/ta...) "
-            "kể cả khi chương đó không có lỗi ngữ nghĩa nào khác (có thể trả defects: [] kèm patches "
-            "cho các dòng đại từ này). "
+            "<archaic_pronoun_fixes_required> (bắt buộc sửa) và các chỉnh sửa tùy chọn trong "
+            "<archaic_diction_hints> (chỉ sửa nếu lạc giọng cổ trang, không cần ghi vào defects): "
+            "riêng mọi dòng có đại từ hiện đại được liệt kê trong <archaic_pronoun_fixes_required> "
+            "thì BẮT BUỘC phải xuất vào patches để thay đại từ hiện đại sang đại từ cổ trang phù hợp "
+            "ngữ cảnh (hắn/y/lão/ông ấy/người/nàng/ta...) kể cả khi chương đó không có lỗi ngữ nghĩa nào khác "
+            "(có thể trả defects: [] kèm patches cho các dòng đại từ này). "
             "Với mỗi chương có lỗi nghiêm trọng, trả về `patches` đúng số dòng 1-indexed `n` từ tiền tố `L<n>:` "
             "(KHÔNG kèm tiền tố `L<n>:` trong `text`; giữ nguyên định dạng, bảo toàn `[…]` và số liệu, không để sót chữ Hán, "
-            "không dùng đại từ hiện đại nếu tone cổ trang). Chương sạch trả `defects: [], patches: []`. "
+            "không dùng đại từ hiện đại nếu tone cổ trang). "
+            "Bắt buộc ghi `checked_last_region` đúng bằng mã vùng `r<N>` cuối cùng đã kiểm tra của từng chương. "
+            "Chương sạch trả `defects: [], patches: []`. "
             'Chỉ trả JSON nghiêm ngặt: {"chapters": {"<chapter_id>": '
-            '{"defects": [{"code": "<1 trong 7 mã>", "line": <int>, "source_ids": ["s1"]}], '
+            '{"checked_last_region": "r<N>", '
+            '"defects": [{"code": "<1 trong 7 mã>", "line": <int>, "source_ids": ["s1"]}], '
             '"patches": [{"line": <int>, "text": "<dòng đã sửa, 1 dòng duy nhất>"}]}}}.\n\n'
             + (f"<glossary>\n{gloss_excerpt}\n</glossary>\n\n" if gloss_excerpt else "")
             + "\n\n".join(ch_blocks)
         )
+
+    def _record_usage_and_trace(
+        resp_obj: dict[str, Any], *, subphase: str, cids: list[int]
+    ) -> None:
+        nonlocal total_seconds
+        usage = resp_obj.get("usage")
+        if isinstance(usage, dict):
+            for k in ("input_tokens", "cache_read_tokens", "output_tokens"):
+                v = usage.get(k)
+                if isinstance(v, int) and not isinstance(v, bool) and v >= 0:
+                    total_usage[k] += v
+        dur = resp_obj.get("duration_seconds")
+        if isinstance(dur, (int, float)) and dur >= 0:
+            total_seconds += float(dur)
+        if tracer is not None and hasattr(tracer, "record_invocation"):
+            try:
+                tracer.record_invocation(
+                    {
+                        "phase": "qa",
+                        "subphase": subphase,
+                        "backend": "agy",
+                        "model": model,
+                        "status": "ok",
+                        "duration_seconds": float(dur or 0.0),
+                        "usage": dict(usage) if isinstance(usage, dict) else {},
+                        "chapter_ids": cids,
+                    }
+                )
+            except Exception:
+                pass
+
+    prepared: list[tuple[int, list[dict[str, Any]], str, set[str]]] = []
+    for b_idx, batch in enumerate(batches, start=1):
+        combined_raw = "\n".join(ch["raw"] for ch in batch)
+        gloss_excerpt, rejected_aliases = _load_glossary_summary(root, combined_raw)
+        prompt = _build_prompt(batch, gloss_excerpt)
         prepared.append((b_idx, batch, prompt, rejected_aliases))
 
     t0 = time.monotonic()
@@ -934,38 +1027,84 @@ def run_batched_bilingual_qa(
             }
         if not isinstance(resp, dict) or resp.get("status") != "ok":
             continue
-        usage = resp.get("usage")
-        if isinstance(usage, dict):
-            for k in ("input_tokens", "cache_read_tokens", "output_tokens"):
-                v = usage.get(k)
-                if isinstance(v, int) and not isinstance(v, bool) and v >= 0:
-                    total_usage[k] += v
-        dur = resp.get("duration_seconds")
-        if isinstance(dur, (int, float)) and dur >= 0:
-            total_seconds += float(dur)
-        if tracer is not None and hasattr(tracer, "record_invocation"):
-            try:
-                tracer.record_invocation(
-                    {
-                        "phase": "qa",
-                        "subphase": "final_qa_batched_bilingual",
-                        "backend": "agy",
-                        "model": model,
-                        "status": "ok",
-                        "duration_seconds": float(dur or 0.0),
-                        "usage": dict(usage) if isinstance(usage, dict) else {},
-                        "chapter_ids": [ch["chapter_id"] for ch in batch],
-                    }
-                )
-            except Exception:
-                pass
+        _record_usage_and_trace(
+            resp,
+            subphase="final_qa_batched_bilingual",
+            cids=[ch["chapter_id"] for ch in batch],
+        )
 
         res_body = resp.get("result") or {}
-        ch_results = (
-            res_body.get("chapters")
-            if isinstance(res_body.get("chapters"), dict)
-            else {}
-        )
+        raw_ch_results = res_body.get("chapters")
+        ch_results = dict(raw_ch_results) if isinstance(raw_ch_results, dict) else {}
+
+        # Detect incomplete chapter coverage for multi-chapter batches
+        incomplete_chs: list[dict[str, Any]] = []
+        for ch in batch:
+            cid = int(ch["chapter_id"])
+            ch_out = ch_results.get(str(cid)) or ch_results.get(cid)
+            missing_key = len(batch) >= 2 and not isinstance(ch_out, dict)
+            last_r_id = ch.get("last_region_id")
+            bad_last_region = (
+                len(batch) >= 3
+                and last_r_id is not None
+                and (
+                    not isinstance(ch_out, dict)
+                    or str(ch_out.get("checked_last_region") or "").strip()
+                    != str(last_r_id)
+                )
+            )
+            if missing_key or bad_last_region:
+                incomplete_chs.append(ch)
+
+        for retry_ch in incomplete_chs:
+            r_cid = int(retry_ch["chapter_id"])
+            r_gloss, _r_rej = _load_glossary_summary(root, retry_ch["raw"])
+            single_prompt = _build_prompt([retry_ch], r_gloss)
+            r_resp = agy_batch_call(
+                single_prompt,
+                model=model,
+                phase=f"final_qa_retry_{r_cid}",
+            )
+            if isinstance(r_resp, dict) and r_resp.get("status") in (
+                "paused",
+                "quota_wait_5h",
+            ):
+                rep_path, digest = _write_repair_report(
+                    root,
+                    status=r_resp["status"],
+                    rounds=0,
+                    revisions=revisions,
+                    blocked_groups=[],
+                    error_code=r_resp.get("error_code"),
+                )
+                return {
+                    "status": r_resp["status"],
+                    "error_code": r_resp.get("error_code"),
+                    "revisions": revisions,
+                    "patched_chapters": patched_chapters,
+                    "usage": total_usage,
+                    "duration_seconds": total_seconds,
+                    "wall_seconds": wall_seconds,
+                    "report_path": str(rep_path),
+                    "repair_digest": digest,
+                }
+            if not isinstance(r_resp, dict) or r_resp.get("status") != "ok":
+                continue
+            _record_usage_and_trace(
+                r_resp,
+                subphase="final_qa_retry_single",
+                cids=[r_cid],
+            )
+            r_body = r_resp.get("result") or {}
+            r_ch_results = (
+                r_body.get("chapters")
+                if isinstance(r_body.get("chapters"), dict)
+                else {}
+            )
+            r_out = r_ch_results.get(str(r_cid)) or r_ch_results.get(r_cid)
+            if isinstance(r_out, dict):
+                ch_results[str(r_cid)] = r_out
+
         replacements: dict[int, str] = {}
         for ch in batch:
             cid = int(ch["chapter_id"])
