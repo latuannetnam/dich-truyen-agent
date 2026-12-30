@@ -631,6 +631,138 @@ class LlamaServerManager:
         self.stop()
 
 
+def format_local_runtime_remediation(
+    reason: str, detail: str, workspace_hint: str = "<workspace>"
+) -> str:
+    """Format structured 3-part Vietnamese remediation guidance for local runtime errors."""
+    advice = {
+        "missing_llama_model": (
+            'Thêm `DICH_TRUYEN_LLAMA_MODEL="<đường-dẫn-model.gguf>"` vào `.env` '
+            "(hoặc truyền `--llama-model`)."
+        ),
+        "missing_model_or_shard": (
+            "Kiểm tra lại thư mục model và bảo đảm tệp `.gguf` chính cùng đủ các shard "
+            "phụ (`-00002-of-0000N.gguf`, ...) đã tải xong, rồi cập nhật `DICH_TRUYEN_LLAMA_MODEL` nếu đổi vị trí."
+        ),
+        "invalid_mtp_config": (
+            "Sửa `DICH_TRUYEN_LLAMA_MTP_MODEL` cho đúng kiến trúc model chính, "
+            "hoặc dùng `--llama-mtp-model builtin` (model có MTP nhúng sẵn) / `--llama-mtp-model none`."
+        ),
+        "missing_llama_bin": (
+            "Cài đặt `llama-server` hoặc khai báo đúng `DICH_TRUYEN_LLAMA_BIN` trỏ tới "
+            "`llama-server` / `llama-server.exe` trong `.env`."
+        ),
+        "server_unreachable_or_start_failed": (
+            "Kiểm tra tiến trình `llama-server` và giải phóng VRAM nếu GPU đang bị chiếm "
+            "(ví dụ tạm dừng container WSL Docker dùng GPU), hoặc sửa `DICH_TRUYEN_LLAMA_URL`."
+        ),
+    }.get(reason, "Kiểm tra lại cấu hình `DICH_TRUYEN_LLAMA_*` trong `.env`.")
+    return (
+        f"[Nguyên nhân] {detail}\n"
+        f"[Cách khắc phục] {advice}\n"
+        f"[Lệnh chạy tiếp] uv run python main.py orchestrate --workspace {workspace_hint} --resume "
+        "(hoặc thêm `--engine agy` nếu chủ ý chuyển sang dịch cloud)."
+    )
+
+
+def _tail_log_line(log_path: Path | None) -> str:
+    if log_path is None or not log_path.is_file():
+        return ""
+    try:
+        lines = [
+            ln.strip()
+            for ln in log_path.read_text(
+                encoding="utf-8", errors="replace"
+            ).splitlines()
+            if ln.strip()
+        ]
+        return lines[-1][:240] if lines else ""
+    except OSError:
+        return ""
+
+
+def check_local_runtime_readiness(
+    manager: LlamaServerManager, *, workspace_hint: str = "<workspace>"
+) -> dict[str, Any]:
+    """Validate local llama-server readiness without auto-falling back to cloud."""
+    if manager.is_healthy():
+        return {"ok": True}
+
+    def _fail(reason: str, detail: str) -> dict[str, Any]:
+        return {
+            "ok": False,
+            "error_code": "local_runtime_remediation_required",
+            "reason": reason,
+            "message": format_local_runtime_remediation(reason, detail, workspace_hint),
+        }
+
+    if not manager.autostart:
+        return _fail(
+            "server_unreachable_or_start_failed",
+            f"Server tại {manager.base_url} không phản hồi và đang tắt autostart.",
+        )
+    if manager.llama_model is None:
+        return _fail(
+            "missing_llama_model",
+            "Chưa cấu hình mô hình local (`DICH_TRUYEN_LLAMA_MODEL`).",
+        )
+    if not manager.llama_model.is_file():
+        return _fail(
+            "missing_model_or_shard",
+            f"Không tìm thấy tệp model: {manager.llama_model.name}.",
+        )
+    model_caps = _safe_inspect_caps(manager.llama_model)
+    if model_caps.split_count > 1:
+        missing_shards = [
+            shard.name
+            for shard in expected_gguf_shard_paths(
+                manager.llama_model, model_caps.split_count
+            )
+            if not shard.is_file()
+        ]
+        if missing_shards:
+            return _fail(
+                "missing_model_or_shard",
+                f"Model split GGUF thiếu shard: {', '.join(missing_shards)}.",
+            )
+    if not manager.mtp_disabled and manager.llama_mtp_model is not None:
+        if not manager.llama_mtp_model.is_file():
+            if manager.mtp_model_explicit:
+                return _fail(
+                    "invalid_mtp_config",
+                    f"Không tìm thấy tệp MTP draft: {manager.llama_mtp_model.name}.",
+                )
+        else:
+            mtp_caps = _safe_inspect_caps(manager.llama_mtp_model)
+            if (
+                manager.mtp_model_explicit
+                and model_caps.architecture
+                and mtp_caps.architecture
+                and mtp_caps.architecture != model_caps.architecture
+            ):
+                return _fail(
+                    "invalid_mtp_config",
+                    f"Lệch kiến trúc GGUF giữa model ({model_caps.architecture}) và MTP ({mtp_caps.architecture}).",
+                )
+    if manager.llama_lora is not None and not manager.llama_lora.is_file():
+        return _fail(
+            "missing_model_or_shard",
+            f"Không tìm thấy tệp LoRA adapter: {manager.llama_lora.name}.",
+        )
+    if manager.llama_bin is not None:
+        if not manager.llama_bin.is_file():
+            return _fail(
+                "missing_llama_bin",
+                f"Không tìm thấy binary llama-server tại: {manager.llama_bin.name}.",
+            )
+    elif shutil.which("llama-server") is None:
+        return _fail(
+            "missing_llama_bin",
+            "Không tìm thấy lệnh `llama-server` trên PATH và chưa đặt `DICH_TRUYEN_LLAMA_BIN`.",
+        )
+    return {"ok": True}
+
+
 class LlamaServerRunner:
     """Client wrapper for loopback llama-server chat completions."""
 

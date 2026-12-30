@@ -544,17 +544,20 @@ def resolve_translation_route(
             last_id = int(ctx.get("last_chapter_id") or next_id)
             pids = probe_ids(next_id, last_id, seed_target)
             probe_results = list(probe_fn(pids))
-            if any(
-                isinstance(p, dict) and p.get("status") in ("paused", "quota_wait_5h")
-                for p in probe_results
-            ):
-                p_st = next(
-                    p["status"]
+            paused_probe = next(
+                (
+                    p
                     for p in probe_results
-                    if p.get("status") in ("paused", "quota_wait_5h")
-                )
+                    if isinstance(p, dict)
+                    and p.get("status") in ("paused", "quota_wait_5h")
+                ),
+                None,
+            )
+            if paused_probe is not None:
                 return {
-                    "status": p_st,
+                    "status": paused_probe["status"],
+                    "error_code": paused_probe.get("error_code"),
+                    "error_message": paused_probe.get("error_message"),
                     "effective_engine": None,
                     "routing_phase": "probe",
                     "routing_epoch": epoch,
@@ -841,8 +844,13 @@ def build_auto_routing_context(
             plan_easy,
         )
         from dich_truyen_agent.orchestrator.runners.llama_server import (
-            LlamaServerClient,
+            LlamaServerCrashError,
             LlamaServerManager,
+            LlamaServerRunner,
+            LlamaServerUnavailableError,
+            _tail_log_line,
+            check_local_runtime_readiness,
+            format_local_runtime_remediation,
         )
         from dich_truyen_agent.paths import workspace_paths
         from dich_truyen_agent.text_norm import normalize_cjk_punctuation
@@ -869,9 +877,35 @@ def build_auto_routing_context(
         results: list[dict[str, Any]] = []
         try:
             if not mgr.is_healthy():
-                mgr.start()
+                readiness = check_local_runtime_readiness(mgr, workspace_hint=str(ws))
+                if not readiness["ok"]:
+                    return [
+                        {
+                            "chapter_id": pids[0],
+                            "status": "paused",
+                            "error_code": readiness["error_code"],
+                            "error_message": readiness["message"],
+                        }
+                    ]
+                try:
+                    mgr.start()
+                except (LlamaServerUnavailableError, LlamaServerCrashError) as exc:
+                    tail = _tail_log_line(mgr.log_path)
+                    detail = f"{exc} | log: {tail}" if tail else str(exc)
+                    return [
+                        {
+                            "chapter_id": pids[0],
+                            "status": "paused",
+                            "error_code": "local_runtime_remediation_required",
+                            "error_message": format_local_runtime_remediation(
+                                "server_unreachable_or_start_failed",
+                                detail,
+                                workspace_hint=str(ws),
+                            ),
+                        }
+                    ]
                 started_by_probe = bool(getattr(mgr, "owned_process", True))
-            client = LlamaServerClient(
+            client = LlamaServerRunner(
                 base_url=mgr.base_url,
                 llama_model=getattr(config, "llama_model", None),
             )

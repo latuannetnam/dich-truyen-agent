@@ -1,0 +1,247 @@
+from __future__ import annotations
+
+from pathlib import Path
+import struct
+
+import pytest
+
+from dich_truyen_agent.orchestrator.runners.llama_server import (
+    LlamaServerManager,
+    check_local_runtime_readiness,
+)
+
+
+def _write_minimal_gguf(
+    path: Path, *, arch: str = "gemma4", split_count: int = 0
+) -> None:
+    def _str(val: str) -> bytes:
+        b = val.encode("utf-8")
+        return struct.pack("<Q", len(b)) + b
+
+    kvs = [(_str("general.architecture"), struct.pack("<I", 8) + _str(arch))]
+    if split_count > 1:
+        # GGUF_TYPE_UINT16 == 2
+        kvs.append(
+            (_str("split.count"), struct.pack("<I", 2) + struct.pack("<H", split_count))
+        )
+    header = struct.pack("<4sIQQ", b"GGUF", 3, 0, len(kvs))
+    payload = b"".join(k + v for k, v in kvs)
+    path.write_bytes(header + payload)
+
+
+def _unhealthy_manager(**kwargs) -> LlamaServerManager:
+    import httpx
+
+    def _fail(_req: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("refused")
+
+    return LlamaServerManager(
+        base_url="http://127.0.0.1:19999",
+        transport=httpx.MockTransport(_fail),
+        **kwargs,
+    )
+
+
+def test_preflight_reports_all_five_remediation_reasons(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr("shutil.which", lambda _name: None)
+
+    # 1. Missing llama_model
+    r1 = check_local_runtime_readiness(
+        _unhealthy_manager(llama_model=None), workspace_hint="books/demo"
+    )
+    assert r1["ok"] is False and r1["reason"] == "missing_llama_model"
+    assert (
+        "[Nguyên nhân]" in r1["message"]
+        and "[Cách khắc phục]" in r1["message"]
+        and "[Lệnh chạy tiếp]" in r1["message"]
+    )
+
+    # 2. Missing model file or split shard
+    shard1 = tmp_path / "model-00001-of-00002.gguf"
+    _write_minimal_gguf(shard1, arch="gemma4", split_count=2)
+    r2 = check_local_runtime_readiness(
+        _unhealthy_manager(llama_model=shard1), workspace_hint="books/demo"
+    )
+    assert r2["ok"] is False and r2["reason"] == "missing_model_or_shard"
+    assert "00002-of-00002" in r2["message"]
+
+    # 3. Invalid MTP config (explicit missing file / architecture mismatch)
+    model = tmp_path / "main.gguf"
+    _write_minimal_gguf(model, arch="gemma4")
+    bad_mtp = tmp_path / "mtp-wrong.gguf"
+    _write_minimal_gguf(bad_mtp, arch="qwen4exp")
+    fake_bin = tmp_path / "llama-server.exe"
+    fake_bin.write_bytes(b"")
+    r3 = check_local_runtime_readiness(
+        _unhealthy_manager(
+            llama_bin=fake_bin,
+            llama_model=model,
+            llama_mtp_model=bad_mtp,
+            mtp_model_explicit=True,
+        ),
+        workspace_hint="books/demo",
+    )
+    assert r3["ok"] is False and r3["reason"] == "invalid_mtp_config"
+
+    # 4. Missing llama_bin
+    r4 = check_local_runtime_readiness(
+        _unhealthy_manager(llama_bin=tmp_path / "nope.exe", llama_model=model),
+        workspace_hint="books/demo",
+    )
+    assert r4["ok"] is False and r4["reason"] == "missing_llama_bin"
+
+    # 5. autostart=False and server unreachable
+    r5 = check_local_runtime_readiness(
+        _unhealthy_manager(llama_model=model, autostart=False),
+        workspace_hint="books/demo",
+    )
+    assert r5["ok"] is False and r5["reason"] == "server_unreachable_or_start_failed"
+
+
+def test_orchestrator_resume_reloads_env_after_local_runtime_remediation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from dich_truyen_agent.models import BookMetadata
+    from dich_truyen_agent.orchestrator.hybrid import HybridTranslationPipeline
+    from dich_truyen_agent.orchestrator.models import OrchestratorConfig
+    from dich_truyen_agent.orchestrator.orchestrator import BookOrchestrator
+    from dich_truyen_agent.orchestrator.runners.mock import MockRunner
+    from dich_truyen_agent.storage import atomic_write_yaml, load_yaml_model
+    from orchestrator_support import build_crawl_approved_workspace
+
+    wf = build_crawl_approved_workspace(tmp_path / "remed-book", chapter_count=1)
+    meta = load_yaml_model(wf.root / "book.yaml", BookMetadata).model_copy(
+        update={"translated_title": "Truyện Thử Nghiệm"}
+    )
+    atomic_write_yaml(wf.root / "book.yaml", meta)
+    env_file = tmp_path / ".env"
+    env_file.write_text("", encoding="utf-8")
+    monkeypatch.delenv("DICH_TRUYEN_LLAMA_MODEL", raising=False)
+    monkeypatch.delenv("DICH_TRUYEN_LLAMA_BIN", raising=False)
+    monkeypatch.delenv("DICH_TRUYEN_LLAMA_MTP_MODEL", raising=False)
+
+    cfg = OrchestratorConfig(
+        workspace_root=wf.root,
+        start_at="translate",
+        stop_after="translate",
+        engine="hybrid",
+        requested_engine="hybrid",
+        effective_engine="hybrid",
+        llama_url="http://127.0.0.1:19999",
+        seed_chapters=0,
+    )
+    orch = BookOrchestrator(runner=MockRunner())
+    out1 = orch.start(cfg)
+    assert out1.status == "paused"
+    assert out1.exit_code == 2
+    assert out1.error_code == "local_runtime_remediation_required"
+
+    # Simulate user fixing .env after reading remediation guidance
+    fixed_model = tmp_path / "fixed.gguf"
+    _write_minimal_gguf(fixed_model, arch="gemma4")
+    fixed_bin = tmp_path / "llama-server.exe"
+    fixed_bin.write_bytes(b"")
+    monkeypatch.setenv("DICH_TRUYEN_LLAMA_MODEL", str(fixed_model))
+    monkeypatch.setenv("DICH_TRUYEN_LLAMA_BIN", str(fixed_bin))
+
+    seen: dict[str, str | None] = {}
+
+    def _fake_loop(self):
+        seen["model"] = self.config.llama_model
+        seen["bin"] = self.config.llama_bin
+        return {"status": "completed", "phase": "translate"}
+
+    monkeypatch.setattr(HybridTranslationPipeline, "run_translation_loop", _fake_loop)
+    out2 = orch.resume(wf.root)
+    assert out2.status == "completed"
+    assert seen["model"] == str(fixed_model)
+    assert seen["bin"] == str(fixed_bin)
+
+
+def test_probe_and_route_forward_local_runtime_remediation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from types import SimpleNamespace
+
+    from dich_truyen_agent.orchestrator.book_router import (
+        build_auto_routing_context,
+        resolve_translation_route,
+    )
+    from dich_truyen_agent.orchestrator.routing_store import RoutingStore
+    from orchestrator_support import build_crawl_approved_workspace
+
+    wf = build_crawl_approved_workspace(tmp_path / "probe-book", chapter_count=5)
+    store = RoutingStore(tmp_path / "routing")
+    scope = "scope-probe-remed"
+
+    class _FakeSess:
+        def send_turn(self, _prompt: str, timeout_seconds: int = 600):
+            return SimpleNamespace(exit_code=0, data={"response": "{}"})
+
+        def close(self) -> None:
+            pass
+
+    class _FakeRunner:
+        def open_translation_session(self, **_kwargs):
+            return _FakeSess()
+
+    cfg = SimpleNamespace(
+        engine="auto",
+        requested_engine="auto",
+        llama_url="http://127.0.0.1:19999",
+        llama_bin=None,
+        llama_model=None,
+        llama_mtp_model=None,
+        llama_mtp_disabled=False,
+        llama_mtp_model_explicit=False,
+        llama_lora=None,
+        llama_n_cpu_moe=None,
+        llama_autostart=True,
+        escalation_model="gemini-4-neon-medium",
+        quota_auto_wait_5h=True,
+        seed_chapters=0,
+    )
+    monkeypatch.setattr("shutil.which", lambda _name: None)
+
+    ctx = build_auto_routing_context(
+        wf.root,
+        {"run_dir": str(tmp_path / "run"), "run_id": "r1"},
+        cfg,
+        store=store,
+        scope_digest=scope,
+        runner=_FakeRunner(),
+    )
+    probe_out = ctx["run_probe"]([1, 2, 3])
+    assert len(probe_out) == 1
+    assert probe_out[0]["status"] == "paused"
+    assert probe_out[0]["error_code"] == "local_runtime_remediation_required"
+    assert "[Nguyên nhân]" in probe_out[0]["error_message"]
+
+    route_out = resolve_translation_route(
+        {"scope_digest": scope, "anchors": {}},
+        cfg,
+        {
+            "store": store,
+            "scope_digest": scope,
+            "load_calibration": lambda: {"anchor": 1},
+            "classify_source": lambda _a: {"label": "uncertain", "prose_count": 5},
+            "run_source_review": lambda _s: {
+                "status": "ok",
+                "result": {
+                    "role": "source",
+                    "label": "uncertain",
+                    "confidence": "low",
+                    "insufficient_data": False,
+                },
+            },
+            "run_probe": lambda _pids: probe_out,
+            "next_chapter_id": 1,
+            "last_chapter_id": 5,
+        },
+    )
+    assert route_out["status"] == "paused"
+    assert route_out["error_code"] == "local_runtime_remediation_required"
+    assert "[Nguyên nhân]" in route_out["error_message"]
+    assert route_out["start_llama"] is False

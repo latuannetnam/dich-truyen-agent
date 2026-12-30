@@ -411,6 +411,7 @@ class HybridTranslationPipeline:
         self.journal = journal
         self.agy_runner = agy_runner
         self.quota_guard = quota_guard
+        self._custom_llama_manager = llama_manager is not None
         self.llama_manager = llama_manager or LlamaServerManager(
             base_url=config.llama_url,
             llama_bin=config.llama_bin,
@@ -473,18 +474,49 @@ class HybridTranslationPipeline:
     def _ensure_llama_started(self) -> dict[str, Any] | None:
         if self._llama_started:
             return None
+        if not self._custom_llama_manager:
+            from .runners.llama_server import check_local_runtime_readiness
+
+            readiness = check_local_runtime_readiness(
+                self.llama_manager, workspace_hint=str(self.workspace_root)
+            )
+            if not readiness["ok"]:
+                return {
+                    "status": "paused",
+                    "phase": "translate",
+                    "error_code": readiness["error_code"],
+                    "error_message": readiness["message"],
+                }
         try:
             self.llama_manager.start()
             self._llama_started = True
             return None
-        except LlamaServerUnavailableError as exc:
-            return {
-                "status": "blocked",
-                "phase": "translate",
-                "error_code": "llama_server_unavailable",
-                "error_message": str(exc),
-            }
-        except LlamaServerCrashError as exc:
+        except (LlamaServerUnavailableError, LlamaServerCrashError) as exc:
+            if not self._custom_llama_manager:
+                from .runners.llama_server import (
+                    _tail_log_line,
+                    format_local_runtime_remediation,
+                )
+
+                tail = _tail_log_line(self.llama_manager.log_path)
+                detail = f"{exc} | log: {tail}" if tail else str(exc)
+                return {
+                    "status": "paused",
+                    "phase": "translate",
+                    "error_code": "local_runtime_remediation_required",
+                    "error_message": format_local_runtime_remediation(
+                        "server_unreachable_or_start_failed",
+                        detail,
+                        workspace_hint=str(self.workspace_root),
+                    ),
+                }
+            if isinstance(exc, LlamaServerUnavailableError):
+                return {
+                    "status": "blocked",
+                    "phase": "translate",
+                    "error_code": "llama_server_unavailable",
+                    "error_message": str(exc),
+                }
             return {
                 "status": "paused",
                 "phase": "translate",

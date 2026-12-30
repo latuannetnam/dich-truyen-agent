@@ -888,6 +888,46 @@ class BookOrchestrator:
                 config_kwargs.update(normalized_overrides)
                 applied_overrides.update(normalized_overrides)
 
+            prev_error_code = str(summary.get("error_code") or "")
+            is_remediation_resume = summary.get(
+                "status"
+            ) == "paused" and prev_error_code in (
+                "local_runtime_remediation_required",
+                "calibration_remediation_required",
+            )
+            if is_remediation_resume:
+                env_file = find_project_root(workspace_root) / ".env"
+                if prev_error_code == "local_runtime_remediation_required":
+                    env_hybrid = OrchestratorConfig.resolve_hybrid_settings(
+                        env_file=env_file, llama_only=True
+                    )
+                    for k in (
+                        "llama_bin",
+                        "llama_model",
+                        "llama_mtp_model",
+                        "llama_mtp_disabled",
+                        "llama_mtp_model_explicit",
+                        "llama_lora",
+                        "llama_lora_disabled",
+                        "llama_url",
+                        "llama_n_cpu_moe",
+                        "llama_autostart",
+                    ):
+                        if hybrid_overrides and k in hybrid_overrides:
+                            continue
+                        if k in env_hybrid:
+                            config_kwargs[k] = env_hybrid[k]
+                elif prev_error_code == "calibration_remediation_required":
+                    from dich_truyen_agent.orchestrator.calibration import (
+                        resolve_calibration_from_env,
+                    )
+
+                    cal_p, cal_d = resolve_calibration_from_env(
+                        resume=False, env_file=env_file
+                    )
+                    config_kwargs["difficulty_calibration_path"] = cal_p
+                    config_kwargs["difficulty_calibration_digest"] = cal_d
+
             if config_kwargs.get("engine") in ("hybrid", "auto") and (
                 prev_engine not in ("hybrid", "auto")
                 or any(
