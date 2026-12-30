@@ -121,8 +121,8 @@ Current versions:
     compacts local-chunk glossary blocks (drops `note`/`source`/`is_canonical`; keeps
     `term => translation` with `category`, pronouns, and rejected aliases), splits
     prompt token estimation (`0.90` East-Asian / `0.34` Latin), and adds
-    `--llama-lora` (`DICH_TRUYEN_LLAMA_LORA`) plus `--llama-mtp-model none`
-    (or `DICH_TRUYEN_LLAMA_MTP_MODEL=none`) toggle support.
+    `--llama-lora` (`DICH_TRUYEN_LLAMA_LORA`) plus `--llama-mtp-model builtin|none`
+    (or `DICH_TRUYEN_LLAMA_MTP_MODEL=builtin|none`) toggle support.
   - **v2.11.3:** Adds opt-in `--hybrid-quality-profile <legacy|balanced>`
     (`DICH_TRUYEN_HYBRID_QUALITY_PROFILE`, revisions `legacy-v2112` and
     `balanced-v1`; `--engine agy` remains the global default and `legacy`
@@ -1351,7 +1351,7 @@ Benchmarking on `books/kiem-lai` established that local `Gemma-4-26B-A4B QAT-UD-
 - **Date:** 2026-12-29
 - **Architecture version:** v2.12
 - **Design spec:** [2026-12-28-v2120-book-difficulty-and-easy-hybrid-design.md](docs/superpowers/specs/2026-12-28-v2120-book-difficulty-and-easy-hybrid-design.md)
-- **Benchmark report:** [2026-12-28-v2120-easy-hybrid-acceptance.md](docs/benchmarks/2026-12-28-v2120-easy-hybrid-acceptance.md) · [2026-12-30-v2120-long-tang-field-evaluation.md](docs/benchmarks/2026-12-30-v2120-long-tang-field-evaluation.md)
+- **Benchmark report:** [2026-12-28-v2120-easy-hybrid-acceptance.md](docs/benchmarks/2026-12-28-v2120-easy-hybrid-acceptance.md) · [2026-12-30-v2120-long-tang-field-evaluation.md](docs/benchmarks/2026-12-30-v2120-long-tang-field-evaluation.md) · [2026-12-30-qwen4-vs-gemma4-v2120-benchmark.md](docs/benchmarks/2026-12-30-qwen4-vs-gemma4-v2120-benchmark.md)
 - **Operational runbook:** [v212-easy-hybrid-and-auto-operations.md](docs/runbooks/v212-easy-hybrid-and-auto-operations.md)
 
 #### Context
