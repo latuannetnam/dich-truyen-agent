@@ -837,3 +837,101 @@ def test_cjk_book_title_and_leading_header_excluded_from_glossary_and_adherence(
     )
     assert adh.ok is True
     assert adh.missing_terms == []
+
+
+def test_east_asian_script_in_glossary_translation_is_dropped(tmp_path: Path):
+    import json
+
+    from dich_truyen_agent.glossary import (
+        build_chapter_glossary_context,
+        clear_glossary_caches,
+        prepare_glossary_merge,
+    )
+    from dich_truyen_agent.models import BookGlossary, GlossaryTerm
+    from dich_truyen_agent.orchestrator.runners.llama_server import (
+        LlamaServerRunner,
+        LocalCompletionResult,
+    )
+
+    # 1. extract_glossary_local drops CJK-contaminated translations without rejecting them
+    runner = LlamaServerRunner(base_url="http://127.0.0.1:1235")
+
+    def fake_complete(_msgs, **_kw):
+        return LocalCompletionResult(
+            content=json.dumps(
+                {
+                    "accepted": {
+                        "漓泉散": {"translation": "漓 Tuyền Tán", "category": "item"},
+                        "晏铭": {"translation": "晏铭", "category": "character"},
+                        "此际殿": {
+                            "translation": "Thử Tế Điện",
+                            "category": "location",
+                        },
+                    },
+                    "rejected": [],
+                },
+                ensure_ascii=False,
+            ),
+            wall_seconds=0.01,
+        )
+
+    runner._chat_complete = fake_complete  # type: ignore[method-assign]
+    terms, rejected, _res = runner.extract_glossary_local(
+        chapter_id=5,
+        candidates=[
+            {"term": "漓泉散", "frequency": 2, "snippets": []},
+            {"term": "晏铭", "frequency": 2, "snippets": []},
+            {"term": "此际殿", "frequency": 2, "snippets": []},
+        ],
+        existing_glossary_text="",
+    )
+    assert list(terms.keys()) == ["此际殿"]
+    assert rejected == []
+
+    # 2. prepare_glossary_merge drops proposals with CJK in translation
+    clear_glossary_caches()
+    wf = build_crawl_approved_workspace(tmp_path / "cjk-trans-guard", chapter_count=1)
+    atomic_write_yaml(wf.root / "glossary.yaml", BookGlossary(terms={}))
+    merged, _ = prepare_glossary_merge(
+        wf.root,
+        5,
+        {
+            "漓泉散": GlossaryTerm(
+                translation="漓 Tuyền Tán",
+                category="item",
+                source="chapter_5_proposal",
+            ),
+            "此际殿": GlossaryTerm(
+                translation="Thử Tế Điện",
+                category="location",
+                source="chapter_5_proposal",
+            ),
+        },
+    )
+    assert "漓泉散" not in merged.terms
+    assert "此际殿" in merged.terms
+
+    # 3. build_chapter_glossary_context skips non-canonical CJK-contaminated entries
+    atomic_write_yaml(
+        wf.root / "glossary.yaml",
+        BookGlossary(
+            terms={
+                "晏铭": GlossaryTerm(
+                    translation="晏铭",
+                    category="character",
+                    source="chapter_26_proposal",
+                    is_canonical=False,
+                ),
+                "此际殿": GlossaryTerm(
+                    translation="Thử Tế Điện",
+                    category="location",
+                    source="chapter_31_proposal",
+                    is_canonical=False,
+                ),
+            }
+        ),
+    )
+    clear_glossary_caches()
+    ctx = build_chapter_glossary_context(wf.root, 26, "晏铭走进此际殿。")
+    assert "晏铭" not in ctx.terms
+    assert "此际殿" in ctx.terms

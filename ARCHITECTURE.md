@@ -1351,7 +1351,7 @@ Benchmarking on `books/kiem-lai` established that local `Gemma-4-26B-A4B QAT-UD-
 - **Date:** 2026-12-29
 - **Architecture version:** v2.12
 - **Design spec:** [2026-12-28-v2120-book-difficulty-and-easy-hybrid-design.md](docs/superpowers/specs/2026-12-28-v2120-book-difficulty-and-easy-hybrid-design.md)
-- **Benchmark report:** [2026-12-28-v2120-easy-hybrid-acceptance.md](docs/benchmarks/2026-12-28-v2120-easy-hybrid-acceptance.md)
+- **Benchmark report:** [2026-12-28-v2120-easy-hybrid-acceptance.md](docs/benchmarks/2026-12-28-v2120-easy-hybrid-acceptance.md) · [2026-12-30-v2120-long-tang-field-evaluation.md](docs/benchmarks/2026-12-30-v2120-long-tang-field-evaluation.md)
 - **Operational runbook:** [v212-easy-hybrid-and-auto-operations.md](docs/runbooks/v212-easy-hybrid-and-auto-operations.md)
 
 #### Context

@@ -1106,7 +1106,11 @@ class LlamaServerRunner:
                 ):
                     continue
                 trans = val.get("translation")
-                if not isinstance(trans, str) or not trans.strip():
+                if (
+                    not isinstance(trans, str)
+                    or not trans.strip()
+                    or EAST_ASIAN_SCRIPT_RE.search(trans)
+                ):
                     continue
                 terms[key.strip()] = GlossaryTerm(
                     translation=trans.strip(),

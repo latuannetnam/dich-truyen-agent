@@ -292,6 +292,10 @@ def build_chapter_glossary_context(
             and not glossary_term.is_canonical
         ):
             continue
+        if not glossary_term.is_canonical and EAST_ASIAN_SCRIPT_RE.search(
+            str(glossary_term.translation or "")
+        ):
+            continue
         if term not in scan_text:
             continue
         relevant_terms[term] = _to_glossary_context_term(
@@ -832,6 +836,8 @@ def prepare_glossary_merge(
             existing_match = glossary.terms.get(term)
             if existing_match is None or not existing_match.is_canonical:
                 continue
+        if EAST_ASIAN_SCRIPT_RE.search(str(proposed_term.translation or "")):
+            continue
         if term not in glossary.terms:
             proposed_term.source = f"chapter_{chapter_id}_proposal"
             proposed_term.is_canonical = False
