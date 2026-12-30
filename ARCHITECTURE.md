@@ -166,6 +166,21 @@ Current versions:
   `reports/qa-revisions/`) with `--hybrid-qa-mode <selective|full>`,
   `--qa-repair <report|auto>`, and `--qa-repair-manifest <path>`. See ADR-0013 and
   [docs/runbooks/v212-easy-hybrid-and-auto-operations.md](docs/runbooks/v212-easy-hybrid-and-auto-operations.md).
+  - **`v2.13-core` opt-in update (pending `v2.13-acceptance`):** Bumps default revision for
+    `--engine auto` and `--hybrid-quality-profile easy` to `easy-v2` while preserving full
+    `easy-v1` resume, QA, and export compatibility (`SUPPORTED_EASY_REVISIONS = {"easy-v1", "easy-v2"}`).
+    Ships bundled default `templates/calibration/v2130-gemma4-26b-qat.json`
+    (`v2130-features-v1`, anchor-only OOD gate on `transliteration_dots_per_1k` and
+    `foreign_entities_per_1k`, `cross_reads = 0`). Converts invalid/missing local runtime or
+    calibration configs into Vietnamese remediation pauses (`exit_code = 2`,
+    `local_runtime_remediation_required` / `calibration_remediation_required`) with automatic
+    `.env` reload on `--resume`. Upgrades `final_qa` to balanced 3-chapter (`<= 7,500` CJK) /
+    2-chapter (`<= 6,800` CJK) parallel batching (`max_workers=5`, anti-orphan tail rebalance,
+    `checked_last_region` truncation retry), adds soft `<archaic_diction_hints>` for `easy-v2`
+    archaic tone, locks middle-dot (`·`/`・`/`•`) foreign transliterated terms, and enforces
+    `verify_author_note_fidelity`. Global CLI default stays `--engine agy` until Chặng 2
+    (`v2.13-acceptance`) passes and unseals chapters `1100–1139`. See
+    [2026-12-30-v2130-core-easy-v2-and-auto-routing-design.md](docs/superpowers/specs/2026-12-30-v2130-core-easy-v2-and-auto-routing-design.md).
 
 
 Versioned changes must update:
@@ -1383,4 +1398,12 @@ Cross-book evaluation revealed that local `Gemma-4-26B-A4B QAT` excels on modern
 
 - Unit and integration tests cover calibration digest/fingerprint/env resolution, 7-group difficulty classification, 3-way `auto` routing and workspace projection, `easy-v1` prompt/note/monitor/confirmation flows, interleaved batched `final_qa`, `qa_transaction` crash recovery, CLI policy pinning, and harness adapter/version/privacy sync.
 - Full offline quality gate passes via `uv lock --check --offline`, `pytest -q`, `ruff check`, `ruff format --check`, `tools/sync_harness_adapters.py --check`, and `tools/check_privacy_hygiene.py`.
+
+#### `v2.13-core` Addendum (Opt-In, Pending Chặng 2 Acceptance)
+
+- **Default easy revision (`easy-v2`):** `--engine auto` and `--hybrid-quality-profile easy` now default to `easy-v2` while retaining `easy-v1` resume, QA, and export compatibility (`SUPPORTED_EASY_REVISIONS = {"easy-v1", "easy-v2"}`).
+- **Bundled OOD-gated calibration:** Default fallback calibration switches to `templates/calibration/v2130-gemma4-26b-qat.json` (`digest: 5338dd93321e6e41b87783dd69dcdfb5844d2c9e3ad066a80728c5c2f1f54646`, `feature_version: v2130-features-v1`, `cross_reads: 0`), adding an anchor-only OOD gate on `transliteration_dots_per_1k` (`median >= 0.35`, `p90 >= 0.5`) and `foreign_entities_per_1k` (`median >= 4.5`) so foreign-name-heavy books route to `uncertain` instead of falsely locking `easy`.
+- **Preflight remediation & `.env` reload:** Missing or invalid local `llama-server` config (`local_runtime_remediation_required`) or explicit calibration overrides (`calibration_remediation_required`) pause cleanly (`exit_code = 2`) with Vietnamese remediation instructions and automatically reload the corresponding `.env` keys on `--resume` (respecting explicit CLI `applied_overrides`).
+- **Quality & parallel `final_qa`:** `final_qa` batches up to `3` chapters (`<= 7,500` CJK; pairs `<= 6,800` CJK) across `max_workers=5` with anti-orphan tail rebalancing and `checked_last_region` truncation retry (dropping stale truncated entries before retry). Adds soft `<archaic_diction_hints>` (`easy-v2` only), locks middle-dot foreign transliterated terms (`·`/`・`/`•`) across `hybrid_glossary.py` and `easy_prompt.py`, and verifies author notes via `verify_author_note_fidelity`.
+- **Default stability:** Global CLI default remains `--engine agy` until Chặng 2 (`v2.13-acceptance`) passes and unseals chapters `1100–1139`. See [2026-12-30-v2130-core-easy-v2-and-auto-routing-design.md](docs/superpowers/specs/2026-12-30-v2130-core-easy-v2-and-auto-routing-design.md).
 
