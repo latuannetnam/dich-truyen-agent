@@ -245,3 +245,83 @@ def test_probe_and_route_forward_local_runtime_remediation(
     assert route_out["error_code"] == "local_runtime_remediation_required"
     assert "[Nguyên nhân]" in route_out["error_message"]
     assert route_out["start_llama"] is False
+
+
+def test_remediation_resume_preserves_normalized_mtp_overrides(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from dich_truyen_agent.models import BookMetadata
+    from dich_truyen_agent.orchestrator.hybrid import HybridTranslationPipeline
+    from dich_truyen_agent.orchestrator.models import OrchestratorConfig
+    from dich_truyen_agent.orchestrator.orchestrator import BookOrchestrator
+    from dich_truyen_agent.orchestrator.runners.mock import MockRunner
+    from dich_truyen_agent.storage import atomic_write_yaml, load_yaml_model
+    from orchestrator_support import build_crawl_approved_workspace
+
+    def _start_paused(slug: str):
+        wf = build_crawl_approved_workspace(tmp_path / slug, chapter_count=1)
+        meta = load_yaml_model(wf.root / "book.yaml", BookMetadata).model_copy(
+            update={"translated_title": "Truyện Thử Nghiệm"}
+        )
+        atomic_write_yaml(wf.root / "book.yaml", meta)
+        monkeypatch.delenv("DICH_TRUYEN_LLAMA_MODEL", raising=False)
+        monkeypatch.delenv("DICH_TRUYEN_LLAMA_BIN", raising=False)
+        monkeypatch.delenv("DICH_TRUYEN_LLAMA_MTP_MODEL", raising=False)
+        cfg = OrchestratorConfig(
+            workspace_root=wf.root,
+            start_at="translate",
+            stop_after="translate",
+            engine="hybrid",
+            requested_engine="hybrid",
+            effective_engine="hybrid",
+            llama_url="http://127.0.0.1:19999",
+            seed_chapters=0,
+        )
+        orch = BookOrchestrator(runner=MockRunner())
+        out = orch.start(cfg)
+        assert out.status == "paused"
+        assert out.error_code == "local_runtime_remediation_required"
+        return wf, orch
+
+    fixed_model = tmp_path / "fixed.gguf"
+    _write_minimal_gguf(fixed_model, arch="gemma4")
+    fixed_bin = tmp_path / "llama-server.exe"
+    fixed_bin.write_bytes(b"")
+    env_mtp = tmp_path / "env-mtp.gguf"
+    _write_minimal_gguf(env_mtp, arch="gemma4")
+
+    # Case 1: env has DICH_TRUYEN_LLAMA_MTP_MODEL=none, resume passes builtin override
+    wf1, orch1 = _start_paused("remed-mtp-builtin")
+    seen1: dict[str, object] = {}
+
+    def _capture_1(self):
+        seen1["llama_mtp_model"] = self.config.llama_mtp_model
+        seen1["llama_mtp_disabled"] = self.config.llama_mtp_disabled
+        return {"status": "completed", "phase": "translate"}
+
+    with monkeypatch.context() as mp:
+        mp.setenv("DICH_TRUYEN_LLAMA_MODEL", str(fixed_model))
+        mp.setenv("DICH_TRUYEN_LLAMA_BIN", str(fixed_bin))
+        mp.setenv("DICH_TRUYEN_LLAMA_MTP_MODEL", "none")
+        mp.setattr(HybridTranslationPipeline, "run_translation_loop", _capture_1)
+        out1 = orch1.resume(wf1.root, hybrid_overrides={"llama_mtp_model": "builtin"})
+    assert out1.status == "completed"
+    assert seen1 == {"llama_mtp_model": "builtin", "llama_mtp_disabled": False}
+
+    # Case 2: env has a real MTP path, resume passes none override
+    wf2, orch2 = _start_paused("remed-mtp-none")
+    seen2: dict[str, object] = {}
+
+    def _capture_2(self):
+        seen2["llama_mtp_model"] = self.config.llama_mtp_model
+        seen2["llama_mtp_disabled"] = self.config.llama_mtp_disabled
+        return {"status": "completed", "phase": "translate"}
+
+    with monkeypatch.context() as mp:
+        mp.setenv("DICH_TRUYEN_LLAMA_MODEL", str(fixed_model))
+        mp.setenv("DICH_TRUYEN_LLAMA_BIN", str(fixed_bin))
+        mp.setenv("DICH_TRUYEN_LLAMA_MTP_MODEL", str(env_mtp))
+        mp.setattr(HybridTranslationPipeline, "run_translation_loop", _capture_2)
+        out2 = orch2.resume(wf2.root, hybrid_overrides={"llama_mtp_model": "none"})
+    assert out2.status == "completed"
+    assert seen2 == {"llama_mtp_model": None, "llama_mtp_disabled": True}

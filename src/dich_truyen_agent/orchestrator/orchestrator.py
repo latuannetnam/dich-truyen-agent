@@ -913,7 +913,7 @@ class BookOrchestrator:
                         "llama_n_cpu_moe",
                         "llama_autostart",
                     ):
-                        if hybrid_overrides and k in hybrid_overrides:
+                        if k in applied_overrides:
                             continue
                         if k in env_hybrid:
                             config_kwargs[k] = env_hybrid[k]
