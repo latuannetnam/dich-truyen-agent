@@ -432,34 +432,36 @@ def resolve_translation_route(
         anchors = cal_res
     else:
         from dich_truyen_agent.orchestrator.calibration import (
-            DEFAULT_MODEL_FINGERPRINT,
-            load_calibration,
-            resolve_calibration_from_env,
-            resolve_calibration_path,
+            resolve_auto_calibration,
         )
         from dich_truyen_agent.paths import find_project_root
 
-        cfg_path = getattr(config, "difficulty_calibration_path", None)
-        cfg_digest = getattr(config, "difficulty_calibration_digest", None)
-        if cfg_path and cfg_digest:
-            cal_path, cal_digest = str(cfg_path), str(cfg_digest)
-        else:
-            cal_path, cal_digest = resolve_calibration_from_env(
-                resume=bool(loaded.get("policy_digest")),
-                saved_policy={
-                    "difficulty_calibration_path": cfg_path,
-                    "difficulty_calibration_digest": cfg_digest,
-                },
-            )
-        if cal_path and cal_digest:
-            proj_root = find_project_root(Path(ws)) if ws else None
-            resolved_p = resolve_calibration_path(cal_path, project_root=proj_root)
-            loaded_cal = load_calibration(
-                resolved_p,
-                cal_digest,
-                expected_fingerprint=DEFAULT_MODEL_FINGERPRINT,
-            )
-            anchors = loaded_cal.get("anchors")
+        proj_root = find_project_root(Path(ws)) if ws else None
+        cal_out = resolve_auto_calibration(
+            config,
+            project_root=proj_root,
+            resume=bool(loaded.get("policy_digest")),
+            saved_policy={
+                "difficulty_calibration_path": getattr(
+                    config, "difficulty_calibration_path", None
+                ),
+                "difficulty_calibration_digest": getattr(
+                    config, "difficulty_calibration_digest", None
+                ),
+            },
+            env_file=(proj_root / ".env") if proj_root else None,
+        )
+        if not cal_out["ok"]:
+            return {
+                "status": "paused",
+                "error_code": cal_out["error_code"],
+                "error_message": cal_out["error_message"],
+                "effective_engine": None,
+                "routing_phase": "calibration_remediation",
+                "routing_epoch": epoch,
+                "start_llama": False,
+            }
+        anchors = cal_out["anchors"]
     if not anchors:
         return {
             "status": "blocked",

@@ -189,3 +189,66 @@ def test_resolve_calibration_from_env_file_and_relative_path(
     assert rel == tmp_path / "templates" / "calibration" / "v2120-gemma4-26b-qat.json"
     abs_p = (tmp_path / "custom.json").resolve()
     assert resolve_calibration_path(abs_p, project_root=tmp_path / "other") == abs_p
+
+
+def test_resolve_auto_calibration_uses_bundled_default_and_pauses_on_broken_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    from dich_truyen_agent.orchestrator.calibration import (
+        BUNDLED_DEFAULT_CALIBRATION_DIGEST,
+        BUNDLED_DEFAULT_CALIBRATION_RELPATH,
+        resolve_auto_calibration,
+    )
+
+    monkeypatch.delenv("DICH_TRUYEN_DIFFICULTY_CALIBRATION", raising=False)
+    monkeypatch.delenv("DICH_TRUYEN_DIFFICULTY_DIGEST", raising=False)
+
+    project_root = Path(__file__).resolve().parents[1]
+    assert (project_root / BUNDLED_DEFAULT_CALIBRATION_RELPATH).is_file()
+    assert len(BUNDLED_DEFAULT_CALIBRATION_DIGEST) == 64
+
+    empty_cfg = SimpleNamespace(
+        difficulty_calibration_path=None,
+        difficulty_calibration_digest=None,
+    )
+    ok = resolve_auto_calibration(
+        empty_cfg,
+        project_root=project_root,
+        resume=False,
+        env_file=tmp_path / "missing.env",
+    )
+    assert ok["ok"] is True
+    assert ok["anchors"]["feature_version"] == "v2130-features-v1"
+    assert "ood_thresholds" in ok["anchors"]
+
+    # Partial env override must pause with remediation, never silently fall back
+    monkeypatch.setenv(
+        "DICH_TRUYEN_DIFFICULTY_CALIBRATION",
+        "templates/calibration/v2130-gemma4-26b-qat.json",
+    )
+    partial = resolve_auto_calibration(
+        empty_cfg,
+        project_root=project_root,
+        resume=False,
+        env_file=tmp_path / "missing.env",
+    )
+    assert partial["ok"] is False
+    assert partial["status"] == "paused"
+    assert partial["error_code"] == "calibration_remediation_required"
+    assert "[Nguyên nhân]" in partial["error_message"]
+    assert "[Cách khắc phục]" in partial["error_message"]
+    assert "[Lệnh chạy tiếp]" in partial["error_message"]
+
+    # Wrong digest must pause with remediation
+    monkeypatch.setenv("DICH_TRUYEN_DIFFICULTY_DIGEST", "0" * 64)
+    bad_dig = resolve_auto_calibration(
+        empty_cfg,
+        project_root=project_root,
+        resume=False,
+        env_file=tmp_path / "missing.env",
+    )
+    assert bad_dig["ok"] is False
+    assert bad_dig["status"] == "paused"
+    assert bad_dig["error_code"] == "calibration_remediation_required"
