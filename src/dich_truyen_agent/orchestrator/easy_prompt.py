@@ -54,6 +54,7 @@ _OPEN_CLOSE_PAIRS = (("【", "】"), ("“", "”"), ("「", "」"), ("『", "�
 _BRACKET_RE = re.compile(r"[【】]")
 _TRANSLIT_SEP_CHARS = ("·", "・", "•")
 _NOTE_NUM_RE = re.compile(r"\d+(?:[.,]\d+)?")
+_CLOCK_ZERO_MIN_RE = re.compile(r"(?<!\d)(\d{1,2})[:：]00(?!\d)")
 
 
 def is_runtime_author_note(raw: str) -> bool:
@@ -312,8 +313,10 @@ def verify_author_note_fidelity(raw: str, vi: str, *, chapter_id: int) -> list[s
 
     raw_body = "\n".join(raw_lines[1:]) if len(raw_lines) > 1 else ""
     vi_body = "\n".join(vi_lines[1:]).strip()
-    raw_nums = {n.replace(",", ".") for n in _NOTE_NUM_RE.findall(raw_body)}
-    vi_nums = {n.replace(",", ".") for n in _NOTE_NUM_RE.findall(vi_body)}
+    raw_norm = _CLOCK_ZERO_MIN_RE.sub(r"\1", raw_body)
+    vi_norm = _CLOCK_ZERO_MIN_RE.sub(r"\1", vi_body)
+    raw_nums = {n.replace(",", ".") for n in _NOTE_NUM_RE.findall(raw_norm)}
+    vi_nums = {n.replace(",", ".") for n in _NOTE_NUM_RE.findall(vi_norm)}
     if raw_nums and not raw_nums.issubset(vi_nums):
         errors.append("missing_note_numbers")
 

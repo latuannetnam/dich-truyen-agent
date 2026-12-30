@@ -3555,3 +3555,92 @@ def test_balanced_whole_chapter_rejection_formats_actionable_details(tmp_path: P
     assert result["status"] == "completed"
     assert len(prompts) == 3
     assert "modern_pronoun:cậu ta (line 5)" in prompts[2]
+
+
+def test_maybe_mine_local_window_subbatch_80_and_focused_excerpt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dich_truyen_agent.models import (
+        BookGlossary,
+        BookState,
+        ChapterCatalog,
+        GlossaryTerm,
+    )
+    from dich_truyen_agent.orchestrator import hybrid as hybrid_mod
+    from dich_truyen_agent.orchestrator.hybrid_glossary import GlossaryCandidate
+    from dich_truyen_agent.storage import atomic_write_yaml, load_yaml_model
+
+    def _run_case(slug: str, cand_count: int) -> list[tuple[int, int]]:
+        ws = _setup_workspace(tmp_path / slug, {1: "陈平安" + "走" * 250})
+        # Seed 35 glossary terms; only 25 share CJK chars with candidates
+        terms = {
+            f"{chr(0x4E00 + i)}{chr(0x5000 + i)}": GlossaryTerm(
+                source=f"{chr(0x4E00 + i)}{chr(0x5000 + i)}",
+                translation=f"Từ {i}",
+                category="other",
+            )
+            for i in range(35)
+        }
+        paths = workspace_paths(ws.parent, ws.name)
+        atomic_write_yaml(paths.glossary, BookGlossary(terms=terms))
+        cands = [
+            GlossaryCandidate(
+                term=f"{chr(0x4E00 + (i % 25))}{chr(0x5000 + (i % 25))}",
+                frequency=5,
+                snippets=["s"],
+            )
+            for i in range(cand_count)
+        ]
+        monkeypatch.setattr(
+            hybrid_mod,
+            "extract_window_glossary_candidates",
+            lambda *_a, **_kw: cands,
+        )
+        calls: list[tuple[int, int]] = []
+
+        def _fake_glossary(
+            *,
+            chapter_id: int,
+            candidates: list[dict[str, Any]],
+            existing_glossary_text: str,
+            **_kw: Any,
+        ):
+            lines = [ln for ln in existing_glossary_text.splitlines() if ln.strip()]
+            calls.append((len(candidates), len(lines)))
+            return (
+                {},
+                [],
+                LocalCompletionResult(
+                    content="{}", wall_seconds=0.1, finish_reason="stop"
+                ),
+            )
+
+        cfg = OrchestratorConfig(
+            workspace_root=ws,
+            engine="hybrid",
+            seed_chapters=0,
+            hybrid_glossary_mode="local",
+            hybrid_glossary_batch_candidates=150,
+            stop_after="translate",
+        )
+        local = _FakeLocalRunner(
+            lambda **kw: LocalCompletionResult(
+                content="# Chương 1: Mở\n\nTrần Bình An bước đi. " * 20,
+                wall_seconds=0.1,
+                finish_reason="stop",
+            ),
+            glossary_fn=_fake_glossary,
+        )
+        pipe, _, _ = _make_pipeline(ws, cfg, _FakeManager(), local)
+        catalog = load_yaml_model(paths.chapters, ChapterCatalog)
+        bstate = load_yaml_model(paths.state, BookState)
+        pipe._maybe_mine_local_window(catalog, bstate, 1)
+        return calls
+
+    calls_50 = _run_case("win-50", 50)
+    assert [c[0] for c in calls_50] == [50]
+    assert all(c[1] <= 20 for c in calls_50)
+
+    calls_100 = _run_case("win-100", 100)
+    assert [c[0] for c in calls_100] == [80, 20]
+    assert all(c[1] <= 20 for c in calls_100)

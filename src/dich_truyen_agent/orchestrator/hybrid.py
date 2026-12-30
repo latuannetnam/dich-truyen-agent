@@ -369,7 +369,7 @@ class _Rejected(Exception):
         super().__init__(_format_rejection_reason(decision))
 
 
-LOCAL_GLOSSARY_SUBBATCH_MAX = 40
+LOCAL_GLOSSARY_SUBBATCH_MAX = 80
 LOCAL_GLOSSARY_MAX_TOKENS = 3072
 
 
@@ -1364,12 +1364,24 @@ class HybridTranslationPipeline:
             }
             ran_any_subbatch = not batch
             if batch:
-                existing_excerpt = "\n".join(
-                    f"{k} => {v.translation}"
-                    for k, v in list(glossary.terms.items())[-60:]
-                )
                 all_terms: dict[str, Any] = {}
                 all_rej: list[str] = []
+                glossary_items = list(glossary.terms.items())
+
+                def _excerpt_for_subbatch(sub: list[Any]) -> str:
+                    cjk_chars = {
+                        ch
+                        for cand in sub
+                        for ch in str(getattr(cand, "term", "") or "")
+                        if "\u4e00" <= ch <= "\u9fff"
+                    }
+                    matched = [
+                        (k, v)
+                        for k, v in glossary_items
+                        if any(ch in k for ch in cjk_chars)
+                    ]
+                    selected = matched[-20:] if matched else glossary_items[-10:]
+                    return "\n".join(f"{k} => {v.translation}" for k, v in selected)
 
                 def _mine_subbatch(sub: list[Any], *, allow_split: bool = True) -> None:
                     nonlocal ran_any_subbatch
@@ -1378,7 +1390,7 @@ class HybridTranslationPipeline:
                             self.llama_runner.extract_glossary_local(
                                 chapter_id=current_cid,
                                 candidates=[c.to_dict() for c in sub],
-                                existing_glossary_text=existing_excerpt,
+                                existing_glossary_text=_excerpt_for_subbatch(sub),
                                 max_tokens=LOCAL_GLOSSARY_MAX_TOKENS,
                                 balanced=True,
                             )

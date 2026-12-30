@@ -253,3 +253,29 @@ def test_foreign_middle_dot_terms_are_required_and_notes_keep_matching_glossary(
     assert "missing_note_header" in errs
     assert "missing_note_numbers" in errs
     assert "truncated_note_body" in errs
+
+
+def test_verify_author_note_fidelity_normalizes_on_the_hour_clock_only():
+    from dich_truyen_agent.orchestrator.easy_prompt import verify_author_note_fidelity
+
+    # On-the-hour 8:00 / 20：00 translated naturally as "8 giờ" / "20h" passes
+    assert (
+        verify_author_note_fidelity(
+            "更新通知\n明天早上8:00和晚上20：00正常更新两章。",
+            "# Chương 12: Thông báo lịch đăng\n\nSáng mai lúc 8 giờ và tối 20h đăng bình thường hai chương.",
+            chapter_id=12,
+        )
+        == []
+    )
+    # Non-zero minutes 8:30 dropped to "8 giờ" still fails
+    assert verify_author_note_fidelity(
+        "更新通知\n明天早上8:30正常更新。",
+        "# Chương 12: Thông báo lịch đăng\n\nSáng mai lúc 8 giờ đăng bình thường.",
+        chapter_id=12,
+    ) == ["missing_note_numbers"]
+    # Regular numbers 200 or 00123 omitted still fail
+    assert verify_author_note_fidelity(
+        "更新通知\n感谢打赏200币，单号00123。",
+        "# Chương 12: Thông báo cảm ơn\n\nCảm ơn đã ủng hộ nhiệt tình hôm nay nhé.",
+        chapter_id=12,
+    ) == ["missing_note_numbers"]

@@ -335,6 +335,17 @@ def _safe_inspect_caps(path: Path | None) -> GgufModelCapabilities:
         return GgufModelCapabilities()
 
 
+def _is_compatible_mtp_architecture(model_arch: str, mtp_arch: str) -> bool:
+    if not model_arch or not mtp_arch:
+        return True
+    m = model_arch.strip().lower()
+    d = mtp_arch.strip().lower()
+    return d == m or any(
+        d == f"{m}{sfx}"
+        for sfx in ("-assistant", "_assistant", "-mtp", "_mtp", "-draft", "_draft")
+    )
+
+
 class LlamaServerManager:
     """Attach-or-Spawn lifecycle manager for a loopback-only llama-server process."""
 
@@ -392,10 +403,8 @@ class LlamaServerManager:
             return None, False
         if self.llama_mtp_model is not None and self.llama_mtp_model.is_file():
             mtp_caps = _safe_inspect_caps(self.llama_mtp_model)
-            if (
-                model_caps.architecture
-                and mtp_caps.architecture
-                and mtp_caps.architecture != model_caps.architecture
+            if not _is_compatible_mtp_architecture(
+                model_caps.architecture, mtp_caps.architecture
             ):
                 if self.mtp_model_explicit:
                     raise LlamaServerUnavailableError(
@@ -738,11 +747,8 @@ def check_local_runtime_readiness(
                 )
         else:
             mtp_caps = _safe_inspect_caps(manager.llama_mtp_model)
-            if (
-                manager.mtp_model_explicit
-                and model_caps.architecture
-                and mtp_caps.architecture
-                and mtp_caps.architecture != model_caps.architecture
+            if manager.mtp_model_explicit and not _is_compatible_mtp_architecture(
+                model_caps.architecture, mtp_caps.architecture
             ):
                 return _fail(
                     "invalid_mtp_config",

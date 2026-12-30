@@ -1376,3 +1376,59 @@ def test_resolve_hybrid_settings_builtin_mtp_overrides_env(
     assert resolved_env["llama_mtp_model"] == "C:/fake/mtp-gemma4.gguf"
     assert resolved_env["llama_mtp_disabled"] is False
     assert resolved_env["llama_mtp_model_explicit"] is False
+
+
+def test_gemma4_assistant_and_mtp_suffixes_accepted_while_cross_family_rejected(
+    tmp_path: Path,
+) -> None:
+    exe = tmp_path / "llama-server.exe"
+    exe.write_bytes(b"bin")
+    gemma_model = _write_minimal_gguf(
+        tmp_path / "gemma-4-26B-A4B.gguf",
+        architecture="gemma4",
+        ple_dim=0,
+    )
+    for mtp_name, mtp_arch in (
+        ("mtp-assistant.gguf", "gemma4-assistant"),
+        ("mtp-underscore.gguf", "gemma4_mtp"),
+    ):
+        mtp = _write_minimal_gguf(tmp_path / mtp_name, architecture=mtp_arch)
+        mgr = LlamaServerManager(
+            llama_bin=exe,
+            llama_model=gemma_model,
+            llama_mtp_model=mtp,
+            mtp_model_explicit=True,
+            n_cpu_moe=13,
+        )
+        argv = mgr.build_command()
+        assert argv[argv.index("-md") + 1] == str(mtp)
+        assert argv[argv.index("--spec-type") + 1] == "draft-mtp"
+
+    # Cross-family qwen4 vs gemma4-assistant is still rejected when explicit, ignored when implicit
+    qwen_model = _write_minimal_gguf(
+        tmp_path / "qwen4.gguf",
+        architecture="qwen4",
+        ple_dim=0,
+    )
+    gemma_assist_mtp = _write_minimal_gguf(
+        tmp_path / "mtp-gemma4-assistant.gguf", architecture="gemma4-assistant"
+    )
+    mgr_imp = LlamaServerManager(
+        llama_bin=exe,
+        llama_model=qwen_model,
+        llama_mtp_model=gemma_assist_mtp,
+        mtp_model_explicit=False,
+        n_cpu_moe=13,
+    )
+    assert "-md" not in mgr_imp.build_command()
+    assert "--spec-type" not in mgr_imp.build_command()
+
+    mgr_exp = LlamaServerManager(
+        llama_bin=exe,
+        llama_model=qwen_model,
+        llama_mtp_model=gemma_assist_mtp,
+        mtp_model_explicit=True,
+        n_cpu_moe=13,
+    )
+    with pytest.raises(LlamaServerUnavailableError, match="architecture"):
+        mgr_exp.build_command()

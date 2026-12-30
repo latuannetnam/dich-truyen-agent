@@ -430,3 +430,44 @@ def test_orchestrator_resume_reloads_env_after_calibration_remediation(
     assert seen_cal[0]["ok"] is True
     assert seen_cal[0]["calibration_path"] == BUNDLED_DEFAULT_CALIBRATION_RELPATH
     assert seen_cal[0]["calibration_digest"] == BUNDLED_DEFAULT_CALIBRATION_DIGEST
+
+
+def test_preflight_accepts_gemma4_assistant_and_rejects_qwen4_gemma4_assistant(
+    tmp_path: Path,
+):
+    fake_bin = tmp_path / "llama-server.exe"
+    fake_bin.write_bytes(b"")
+    gemma_model = tmp_path / "gemma4.gguf"
+    _write_minimal_gguf(gemma_model, arch="gemma4")
+    qwen_model = tmp_path / "qwen4.gguf"
+    _write_minimal_gguf(qwen_model, arch="qwen4")
+
+    for name, arch in (
+        ("mtp-gemma4-assistant.gguf", "gemma4-assistant"),
+        ("mtp-gemma4-mtp.gguf", "gemma4_mtp"),
+    ):
+        mtp = tmp_path / name
+        _write_minimal_gguf(mtp, arch=arch)
+        ok_res = check_local_runtime_readiness(
+            _unhealthy_manager(
+                llama_bin=fake_bin,
+                llama_model=gemma_model,
+                llama_mtp_model=mtp,
+                mtp_model_explicit=True,
+            ),
+            workspace_hint="books/demo",
+        )
+        assert ok_res["ok"] is True
+
+    gemma_assist = tmp_path / "mtp-gemma4-assistant.gguf"
+    bad_res = check_local_runtime_readiness(
+        _unhealthy_manager(
+            llama_bin=fake_bin,
+            llama_model=qwen_model,
+            llama_mtp_model=gemma_assist,
+            mtp_model_explicit=True,
+        ),
+        workspace_hint="books/demo",
+    )
+    assert bad_res["ok"] is False
+    assert bad_res["reason"] == "invalid_mtp_config"
