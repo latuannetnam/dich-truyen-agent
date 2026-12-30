@@ -15,10 +15,12 @@ KHAI_CUC = "khai-cuc-hoang-co-thanh-the"
 MO_RI = "mo-ri-zhang-lang"
 SHU_SHI = "shu-shi-shou-ce"
 
-CROSS_BOOKS: frozenset[str] = frozenset({KHAI_CUC, MO_RI, SHU_SHI})
+KIEM_DAO = "kiem-dao-de-nhat-tien"
+CROSS_BOOKS: frozenset[str] = frozenset({KHAI_CUC, KIEM_DAO, MO_RI, SHU_SHI})
+VALID_SUITES: tuple[str, ...] = ("v2120", "v2130")
 SEALED_CONTINUOUS_RANGE: tuple[str, int, int] = (GOU_ZAI, 1100, 1139)
 
-_SUITE: tuple[dict[str, Any], ...] = (
+_SUITE_V2120: tuple[dict[str, Any], ...] = (
     # dev (15)
     {
         "key": "gz_dev_early",
@@ -126,31 +128,148 @@ _SUITE: tuple[dict[str, Any], ...] = (
 )
 
 
-def suite() -> tuple[dict[str, Any], ...]:
-    """Return immutable copies of the 10 v2.12 slices (85 unique source chapters)."""
-    return tuple(dict(row) for row in _SUITE)
+_SUITE = _SUITE_V2120
+_SUITE_V2130: tuple[dict[str, Any], ...] = (
+    # dev (15)
+    {
+        "key": "gz_dev_early",
+        "book": GOU_ZAI,
+        "group": "dev",
+        "start": 4,
+        "end": 8,
+        "predecessor": 3,
+        "snapshot": 3,
+        "notes": (),
+    },
+    {
+        "key": "gz_dev_long",
+        "book": GOU_ZAI,
+        "group": "dev",
+        "start": 670,
+        "end": 674,
+        "predecessor": 669,
+        "snapshot": 640,
+        "notes": (),
+    },
+    {
+        "key": "gz_dev_probe",
+        "book": GOU_ZAI,
+        "group": "dev",
+        "start": 1450,
+        "end": 1454,
+        "predecessor": 1449,
+        "snapshot": 1420,
+        "notes": (1453,),
+    },
+    # eval fresh (15)
+    {
+        "key": "gz_eval_v2_early",
+        "book": GOU_ZAI,
+        "group": "eval",
+        "start": 220,
+        "end": 224,
+        "predecessor": 219,
+        "snapshot": 190,
+        "notes": (),
+    },
+    {
+        "key": "gz_eval_v2_mid",
+        "book": GOU_ZAI,
+        "group": "eval",
+        "start": 950,
+        "end": 954,
+        "predecessor": 949,
+        "snapshot": 920,
+        "notes": (),
+    },
+    {
+        "key": "gz_eval_v2_late",
+        "book": GOU_ZAI,
+        "group": "eval",
+        "start": 1320,
+        "end": 1324,
+        "predecessor": 1319,
+        "snapshot": 1290,
+        "notes": (),
+    },
+    # cross fresh (15)
+    {
+        "key": "kd_cross_early",
+        "book": KIEM_DAO,
+        "group": "cross",
+        "start": 4,
+        "end": 8,
+        "predecessor": 3,
+        "snapshot": 1,
+        "notes": (),
+    },
+    {
+        "key": "mr_cross_mid",
+        "book": MO_RI,
+        "group": "cross",
+        "start": 600,
+        "end": 604,
+        "predecessor": 599,
+        "snapshot": 569,
+        "notes": (),
+    },
+    {
+        "key": "ss_cross_ood",
+        "book": SHU_SHI,
+        "group": "cross",
+        "start": 890,
+        "end": 894,
+        "predecessor": 889,
+        "snapshot": 860,
+        "notes": (),
+    },
+    # continuous sealed (40)
+    {
+        "key": "gz_continuous_40",
+        "book": GOU_ZAI,
+        "group": "continuous",
+        "start": 1100,
+        "end": 1139,
+        "predecessor": 1099,
+        "snapshot": 1099,
+        "notes": (),
+    },
+)
+_SUITES: dict[str, tuple[dict[str, Any], ...]] = {
+    "v2120": _SUITE_V2120,
+    "v2130": _SUITE_V2130,
+}
+
+
+def suite(name: str = "v2120") -> tuple[dict[str, Any], ...]:
+    """Return immutable copies of the 10 slices for the named benchmark suite."""
+    if name not in _SUITES:
+        raise ValueError(f"unknown suite {name!r}; expected one of {VALID_SUITES}")
+    return tuple(dict(row) for row in _SUITES[name])
 
 
 def excluded_chapters_for_book(book: str) -> set[int]:
-    """Return ALL excluded chapters for calibration: Phase 3 holdouts + all v2.12 slices."""
+    """Return union of ALL excluded chapters: Phase 3 holdouts + v2.12 + v2.13 slices."""
     excluded: set[int] = set()
     for lo, hi in HOLDOUT_RANGES.get(book, ()):
         excluded.update(range(lo, hi + 1))
-    for spec in _SUITE:
+    for spec in (*_SUITE_V2120, *_SUITE_V2130):
         if spec["book"] == book:
             excluded.update(range(spec["start"], spec["end"] + 1))
     return excluded
 
 
-def manifest_digest() -> str:
-    raw = json.dumps(_SUITE, sort_keys=True, separators=(",", ":"))
+def manifest_digest(name: str = "v2120") -> str:
+    if name not in _SUITES:
+        raise ValueError(f"unknown suite {name!r}; expected one of {VALID_SUITES}")
+    raw = json.dumps(_SUITES[name], sort_keys=True, separators=(",", ":"))
     return sha256(raw.encode("utf-8")).hexdigest()
 
 
 def _in_slice_range(book: str, chapter: int, group: str) -> bool:
     return any(
         s["book"] == book and s["group"] == group and s["start"] <= chapter <= s["end"]
-        for s in _SUITE
+        for s in (*_SUITE_V2120, *_SUITE_V2130)
     )
 
 

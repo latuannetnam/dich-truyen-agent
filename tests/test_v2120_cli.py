@@ -344,3 +344,164 @@ def test_repair_after_handoff_does_not_reset_route(run_flow):
     assert result["old_approval_valid"] is False
     assert result["pending"] is False
     assert result["qa_errors"] == 0
+
+
+def test_cli_suite_v2130_and_reuse_baselines_forwarding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from tools.hybrid_benchmark.v2120 import live_runner
+    from tools.hybrid_benchmark.v2120.manifest import manifest_digest
+
+    root = tmp_path / "bench-v2130"
+    root.mkdir(parents=True, exist_ok=True)
+    books = tmp_path / "books"
+    books.mkdir()
+    reuse_from = tmp_path / "prior-v2120"
+    reuse_from.mkdir()
+
+    assert main(["--root", str(root), "--suite", "v2130", "offline-check"]) == 0
+    offline = json.loads((root / "offline.json").read_text(encoding="utf-8"))
+    assert offline["manifest_digest"] == manifest_digest("v2130")
+    assert offline["group_sizes"] == {
+        "dev": 15,
+        "eval": 15,
+        "cross": 15,
+        "continuous": 40,
+    }
+
+    # Invalid suite rejected by argparse
+    with pytest.raises(SystemExit):
+        main(["--root", str(root), "--suite", "v9999", "offline-check"])
+
+    (root / "calibration.json").write_text(
+        json.dumps({"separates_anchors": True, "digest": "cal-v2130"}),
+        encoding="utf-8",
+    )
+    calls: list[tuple[str, dict]] = []
+
+    def fake_dev(root_arg, books_arg, **kwargs):
+        calls.append(("dev", kwargs))
+        return {"passed": True, "winning_mode": "selective"}
+
+    def fake_eval(root_arg, books_arg, **kwargs):
+        calls.append(("eval", kwargs))
+        return {"decision": {"main_45_pass": True, "can_open_continuous": True}}
+
+    def fake_cont(root_arg, books_arg, **kwargs):
+        calls.append(("continuous", kwargs))
+        return {
+            "complete": True,
+            "local": 8.0,
+            "hybrid": 8.5,
+            "agy": 9.0,
+            "cost_ratio": 0.1,
+            "throughput_ratio": 1.0,
+            "errors": 0,
+            "failed_notes": 0,
+            "qa_errors": 0,
+            "brackets_failed": 0,
+            "unknown_usage": 0,
+            "qa_mode": "selective",
+        }
+
+    monkeypatch.setattr(live_runner, "run_dev_15", fake_dev)
+    monkeypatch.setattr(live_runner, "run_eval_and_cross", fake_eval)
+    monkeypatch.setattr(live_runner, "run_continuous_40", fake_cont)
+
+    # Default v2120 omits non-default kwargs for backward compatibility
+    assert (
+        main(
+            [
+                "--root",
+                str(root),
+                "dev",
+                "--books",
+                str(books),
+                "--confirm-gpu",
+            ]
+        )
+        == 0
+    )
+    assert "suite_name" not in calls[-1][1]
+    assert "reuse_baselines_from" not in calls[-1][1]
+
+    # v2130 forwards suite_name and reuse_baselines_from
+    assert (
+        main(
+            [
+                "--root",
+                str(root),
+                "--suite",
+                "v2130",
+                "dev",
+                "--books",
+                str(books),
+                "--reuse-baselines-from",
+                str(reuse_from),
+                "--confirm-gpu",
+            ]
+        )
+        == 0
+    )
+    assert calls[-1][1]["suite_name"] == "v2130"
+    assert calls[-1][1]["reuse_baselines_from"] == reuse_from
+
+    (root / "dev_metrics.json").write_text(
+        json.dumps(
+            {
+                "complete": True,
+                "local": 8.0,
+                "hybrid": 8.5,
+                "agy": 9.0,
+                "cost_ratio": 0.1,
+                "throughput_ratio": 1.0,
+                "errors": 0,
+                "failed_notes": 0,
+                "qa_errors": 0,
+                "brackets_failed": 0,
+                "unknown_usage": 0,
+                "qa_mode": "selective",
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert main(["--root", str(root), "--suite", "v2130", "freeze"]) == 0
+    fz = json.loads((root / "freeze.json").read_text(encoding="utf-8"))
+    assert fz["manifest_digest"] == manifest_digest("v2130")
+
+    assert (
+        main(
+            [
+                "--root",
+                str(root),
+                "--suite",
+                "v2130",
+                "eval",
+                "--books",
+                str(books),
+                "--confirm-gpu",
+            ]
+        )
+        == 0
+    )
+    assert calls[-1][1]["suite_name"] == "v2130"
+
+    locks = json.loads((root / "locks.json").read_text(encoding="utf-8"))
+    locks["continuous_open"] = True
+    (root / "locks.json").write_text(json.dumps(locks), encoding="utf-8")
+    assert (
+        main(
+            [
+                "--root",
+                str(root),
+                "--suite",
+                "v2130",
+                "continuous",
+                "--books",
+                str(books),
+                "--confirm-gpu",
+            ]
+        )
+        == 0
+    )
+    assert calls[-1][1]["suite_name"] == "v2130"

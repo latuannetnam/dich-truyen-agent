@@ -47,8 +47,10 @@ def _safe_root(root: Path) -> Path:
     return r
 
 
-def _stage_prepare(root: Path, books: Path) -> dict[str, Any]:
-    slices = suite()
+def _stage_prepare(
+    root: Path, books: Path, suite_name: str = "v2120"
+) -> dict[str, Any]:
+    slices = suite(suite_name)
     sizes: Counter[str] = Counter()
     snapshot_status: dict[str, bool] = {}
     sealed_meta_hashes: dict[int, str | None] = {}
@@ -100,7 +102,7 @@ def _stage_prepare(root: Path, books: Path) -> dict[str, Any]:
     out = {
         "schema_version": 1,
         "prepared_at": datetime.now(UTC).isoformat(),
-        "manifest_digest": manifest_digest(),
+        "manifest_digest": manifest_digest(suite_name),
         "group_sizes": dict(sizes),
         "slice_count": len(slices),
         "sealed_continuous_meta_digest": digest(sealed_meta_hashes),
@@ -117,8 +119,8 @@ def _stage_prepare(root: Path, books: Path) -> dict[str, Any]:
     return out
 
 
-def _stage_offline_check(root: Path) -> dict[str, Any]:
-    slices = suite()
+def _stage_offline_check(root: Path, suite_name: str = "v2120") -> dict[str, Any]:
+    slices = suite(suite_name)
     sizes: Counter[str] = Counter()
     for s in slices:
         sizes[s["group"]] += s["end"] - s["start"] + 1
@@ -140,7 +142,7 @@ def _stage_offline_check(root: Path) -> dict[str, Any]:
         "checked_at": datetime.now(UTC).isoformat(),
         "offline_ok": bool(manifest_ok and sealed_blocked),
         "gpu_measured": False,
-        "manifest_digest": manifest_digest(),
+        "manifest_digest": manifest_digest(suite_name),
         "group_sizes": dict(sizes),
         "sealed_reads_blocked": sealed_blocked,
         "calibration_present": calibration_present,
@@ -163,6 +165,12 @@ def build_parser() -> argparse.ArgumentParser:
         description="Isolated v2.12.0 benchmark acceptance CLI",
     )
     parser.add_argument("--root", type=Path, required=True)
+    parser.add_argument(
+        "--suite",
+        choices=("v2120", "v2130"),
+        default="v2120",
+        help="Benchmark slice suite",
+    )
     sub = parser.add_subparsers(dest="stage", required=True)
 
     p_prep = sub.add_parser("prepare")
@@ -178,6 +186,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_dev.add_argument("--confirm-gpu", action="store_true", default=False)
     p_dev.add_argument("--reuse-baselines", action="store_true", default=False)
     p_dev.add_argument("--refresh-l0", action="store_true", default=False)
+    p_dev.add_argument("--reuse-baselines-from", type=Path, default=None)
     sub.add_parser("freeze")
     p_eval = sub.add_parser("eval")
     p_eval.add_argument("--books", type=Path, default=None)
@@ -200,7 +209,7 @@ def main(argv: list[str] | None = None) -> int:
         stage = args.stage
 
         if stage == "prepare":
-            res = _stage_prepare(root, args.books)
+            res = _stage_prepare(root, args.books, suite_name=args.suite)
             print(json.dumps(res, ensure_ascii=False))
             return 0 if res["ok"] else 3
 
@@ -222,7 +231,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0 if art["separates_anchors"] else 3
 
         if stage == "offline-check":
-            res = _stage_offline_check(root)
+            res = _stage_offline_check(root, suite_name=args.suite)
             print(json.dumps(res, ensure_ascii=False))
             return 0 if res["offline_ok"] else 3
 
@@ -254,13 +263,17 @@ def main(argv: list[str] | None = None) -> int:
                 return 3
             from tools.hybrid_benchmark.v2120.live_runner import run_dev_15
 
-            res = run_dev_15(
-                root,
-                args.books,
-                env_file=args.env_file,
-                reuse_baselines=bool(getattr(args, "reuse_baselines", False)),
-                refresh_l0=bool(getattr(args, "refresh_l0", False)),
-            )
+            dev_kwargs: dict[str, Any] = {
+                "env_file": args.env_file,
+                "reuse_baselines": bool(getattr(args, "reuse_baselines", False)),
+                "refresh_l0": bool(getattr(args, "refresh_l0", False)),
+            }
+            if args.suite != "v2120":
+                dev_kwargs["suite_name"] = args.suite
+            reuse_from = getattr(args, "reuse_baselines_from", None)
+            if reuse_from is not None:
+                dev_kwargs["reuse_baselines_from"] = reuse_from
+            res = run_dev_15(root, args.books, **dev_kwargs)
             print(
                 json.dumps(
                     {
@@ -314,7 +327,7 @@ def main(argv: list[str] | None = None) -> int:
             f_digest = freeze(
                 root,
                 payload={
-                    "manifest_digest": manifest_digest(),
+                    "manifest_digest": manifest_digest(args.suite),
                     "calibration_digest": cal_data.get("digest"),
                     "qa_mode": dev_m.get("qa_mode", "selective"),
                     "dev_metrics_digest": digest(dev_m),
@@ -366,7 +379,10 @@ def main(argv: list[str] | None = None) -> int:
                 return 3
             from tools.hybrid_benchmark.v2120.live_runner import run_eval_and_cross
 
-            res = run_eval_and_cross(root, args.books, env_file=args.env_file)
+            eval_kwargs: dict[str, Any] = {"env_file": args.env_file}
+            if args.suite != "v2120":
+                eval_kwargs["suite_name"] = args.suite
+            res = run_eval_and_cross(root, args.books, **eval_kwargs)
             dec = res.get("decision") or release_decision({})
             print(
                 json.dumps(
@@ -409,7 +425,10 @@ def main(argv: list[str] | None = None) -> int:
                 return 3
             from tools.hybrid_benchmark.v2120.live_runner import run_continuous_40
 
-            res = run_continuous_40(root, args.books, env_file=args.env_file)
+            cont_kwargs: dict[str, Any] = {"env_file": args.env_file}
+            if args.suite != "v2120":
+                cont_kwargs["suite_name"] = args.suite
+            res = run_continuous_40(root, args.books, **cont_kwargs)
             ok = passes(res)
             print(
                 json.dumps(

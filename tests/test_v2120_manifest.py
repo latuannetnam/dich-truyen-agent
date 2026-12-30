@@ -164,3 +164,48 @@ def test_lookahead_10_20_stats_never_cross_excluded_gaps():
     cov = lookahead_window_coverage(list(range(1, 50)), {25}, windows=(10, 20))
     assert cov[10] == (24 - 10) + (24 - 10)
     assert cov[20] == (24 - 20) + (24 - 20)
+
+
+def test_v2130_suite_union_exclusions_and_historical_digest_stability():
+    from tools.hybrid_benchmark.v2120.manifest import (
+        CROSS_BOOKS,
+        KIEM_DAO,
+        manifest_digest,
+    )
+
+    assert KIEM_DAO in CROSS_BOOKS
+    # Default v2120 signature and digest remain unchanged
+    assert manifest_digest() == manifest_digest("v2120")
+    assert manifest_digest("v2130") != manifest_digest("v2120")
+
+    sizes = Counter()
+    for s in suite("v2130"):
+        sizes[s["group"]] += s["end"] - s["start"] + 1
+    assert sizes == {"dev": 15, "eval": 15, "cross": 15, "continuous": 40}
+
+    # Union exclusions on GOU_ZAI: 50 holdout + 15 dev + 15 eval v2120 + 15 eval v2130 + 40 continuous = 135
+    excl_gz = excluded_chapters_for_book(GOU_ZAI)
+    assert len(excl_gz) == 135
+    for cid in (220, 224, 950, 954, 1320, 1324, 100, 800, 1400, 1100, 1139, 1494):
+        assert cid in excl_gz
+
+    # Fresh v2130 eval slices are also blocked during dev phase
+    assert not authorize_read(GOU_ZAI, 220, "raw", "dev", {})
+    assert not authorize_read(GOU_ZAI, 950, "raw", "dev", {})
+    assert not authorize_read(GOU_ZAI, 1320, "raw", "dev", {})
+    assert not authorize_read(KIEM_DAO, 4, "raw", "calibrate", {})
+
+    with pytest.raises(ValueError, match="unknown suite"):
+        suite("v9999")
+
+
+def test_check_target_allows_v2130_and_rejects_other(tmp_path: Path):
+    from tools.hybrid_benchmark.v2120.workspace import check_target
+
+    src = tmp_path / "src"
+    src.mkdir()
+    root_2130 = PROJECT_ROOT / ".tmp-bench" / "v2130" / f"_pytest-{tmp_path.name}"
+    assert check_target(src, root_2130, root_2130 / "slice-a") == root_2130 / "slice-a"
+    root_other = PROJECT_ROOT / ".tmp-bench" / "other" / f"_pytest-{tmp_path.name}"
+    with pytest.raises(ValueError, match="v2120 or .tmp-bench/v2130"):
+        check_target(src, root_other, root_other / "slice-a")

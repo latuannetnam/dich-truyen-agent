@@ -30,16 +30,21 @@ def _overlap(left: Path, right: Path) -> bool:
 
 
 def check_target(source: Path, root: Path, target: Path) -> Path:
-    """Validate benchmark clone target under .tmp-bench/v2120 without touching books/."""
-    bench_base = _straight(PROJECT_ROOT / ".tmp-bench" / "v2120")
+    """Validate benchmark clone target under .tmp-bench/{v2120,v2130} without touching books/."""
+    allowed_bases = (
+        _straight(PROJECT_ROOT / ".tmp-bench" / "v2120"),
+        _straight(PROJECT_ROOT / ".tmp-bench" / "v2130"),
+    )
     root_abs = _straight(root)
     target_abs = _straight(target)
     if (
-        not root_abs.is_relative_to(bench_base)
+        not any(root_abs.is_relative_to(base) for base in allowed_bases)
         or target_abs == root_abs
         or not target_abs.is_relative_to(root_abs)
     ):
-        raise ValueError("benchmark target must reside strictly below .tmp-bench/v2120")
+        raise ValueError(
+            "benchmark target must reside strictly below .tmp-bench/v2120 or .tmp-bench/v2130"
+        )
     src_resolved = Path(source).resolve()
     if _overlap(root_abs, src_resolved) or _overlap(target_abs, PROJECT_ROOT / "books"):
         raise ValueError("benchmark target overlaps protected books directory")
