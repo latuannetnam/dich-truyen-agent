@@ -34,7 +34,9 @@ def _make_approved_workspace(tmp_path: Path) -> Path:
     raw = ws / "raw" / "ch_0001.txt"
     raw.write_text("第一章 测试\n正文内容。", encoding="utf-8")
     (ws / "style.yaml").write_text("name: general\n", encoding="utf-8")
-    (ws / "glossary.yaml").write_text("schema_version: 1\nterms: {}\n", encoding="utf-8")
+    (ws / "glossary.yaml").write_text(
+        "schema_version: 1\nterms: {}\n", encoding="utf-8"
+    )
     atomic_write_yaml(
         ws / "book.yaml",
         BookMetadata(
@@ -124,7 +126,9 @@ def test_orchestrator_start_and_resume_forward_factory_and_observer(tmp_path):
     ws = _make_approved_workspace(tmp_path)
     calls: list[dict] = []
     marker = {"branch": "T", "mode": "H3"}
-    observer = lambda *args, **kwargs: None
+
+    def observer(*args, **kwargs):
+        return None
 
     class SpyPipeline:
         def __init__(self, **kw):

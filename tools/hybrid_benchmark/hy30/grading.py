@@ -161,7 +161,9 @@ def grade_blind_bundle(
     seed: int,
     candidates: dict[str, str],
     context_identities: dict[str, dict[str, Any]],
-    reviewer_call: Callable[[str, dict[str, str], dict[str, Any]], dict[str, dict[str, Any]]],
+    reviewer_call: Callable[
+        [str, dict[str, str], dict[str, Any]], dict[str, dict[str, Any]]
+    ],
     reviewer_ids: tuple[str, str, str] = ("rev1", "rev2", "judge"),
 ) -> dict[str, dict[str, Any]]:
     """Blind candidate outputs, isolate mapping under blind/, and resolve ratings strictly."""
@@ -210,14 +212,18 @@ def grade_blind_bundle(
         dk = slot_to_dk[slot_key]
         ident = dedup_key_to_identity[dk]
         is_note = ident["label"] == "author_note"
-        rev_pair = [r for r in (r1_map.get(opaque_id), r2_map.get(opaque_id)) if r is not None]
+        rev_pair = [
+            r for r in (r1_map.get(opaque_id), r2_map.get(opaque_id)) if r is not None
+        ]
         adj = None
         if len(rev_pair) == 2:
             check_rating(rev_pair[0], note=is_note)
             check_rating(rev_pair[1], note=is_note)
             if needs_judge(rev_pair[0], rev_pair[1], is_note=is_note):
                 if judge_map is None:
-                    judge_map = reviewer_call(reviewer_ids[2], blinded_texts, sample_ident)
+                    judge_map = reviewer_call(
+                        reviewer_ids[2], blinded_texts, sample_ident
+                    )
                 adj = judge_map.get(opaque_id)
         resolved = resolve_product_rating(
             identity=ident, reviews=rev_pair, adjudication=adj

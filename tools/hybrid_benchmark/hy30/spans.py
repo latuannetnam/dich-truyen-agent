@@ -38,7 +38,9 @@ def fits(prompt_tokens: int, slot: int) -> bool:
     )
 
 
-def check_cover(spans: list[tuple[int, int]] | tuple[tuple[int, int], ...], length: int) -> None:
+def check_cover(
+    spans: list[tuple[int, int]] | tuple[tuple[int, int], ...], length: int
+) -> None:
     """Verify spans form a contiguous, non-overlapping partition of [0, length)."""
     cursor = 0
     for lo, hi in spans:
@@ -49,9 +51,7 @@ def check_cover(spans: list[tuple[int, int]] | tuple[tuple[int, int], ...], leng
         raise ValueError("incomplete chapter")
 
 
-def pool_dual_slot_cap(
-    ratios_8k: list[float], ratios_16k: list[float]
-) -> int:
+def pool_dual_slot_cap(ratios_8k: list[float], ratios_16k: list[float]) -> int:
     """Pool valid output/CJK ratios from both 8K and 16K H3 dev runs into one cap."""
     combined = [
         float(r)
@@ -155,7 +155,11 @@ def plan_t_spans(
 ) -> dict[str, Any]:
     """Split raw_text on exact scene/sentence boundaries outside brackets with full coverage."""
     if not raw_text:
-        return {"status": "incomplete" if local_only else "agy", "spans": [], "reason": "empty_source"}
+        return {
+            "status": "incomplete" if local_only else "agy",
+            "spans": [],
+            "reason": "empty_source",
+        }
     if count_cjk_chars(raw_text) <= cap_cjk:
         spans = [(0, len(raw_text))]
     else:
@@ -178,7 +182,9 @@ def plan_t_spans(
     return {"status": "local", "spans": spans, "reason": "ok"}
 
 
-def split_span_once(raw_text: str, span: tuple[int, int]) -> tuple[tuple[int, int], tuple[int, int]] | None:
+def split_span_once(
+    raw_text: str, span: tuple[int, int]
+) -> tuple[tuple[int, int], tuple[int, int]] | None:
     """Split a single failing span roughly in half at a safe boundary outside brackets."""
     lo, hi = span
     sub = raw_text[lo:hi]
@@ -255,7 +261,13 @@ def generate_span_with_single_split(
             "reason": "cannot_split_truncated_span",
         }
     left, right = halves
-    check_cover([(left[0] - span[0], left[1] - span[0]), (right[0] - span[0], right[1] - span[0])], span[1] - span[0])
+    check_cover(
+        [
+            (left[0] - span[0], left[1] - span[0]),
+            (right[0] - span[0], right[1] - span[0]),
+        ],
+        span[1] - span[0],
+    )
 
     left_res = dict(generate_fn(left, initial_tail))
     attempts.append({**left_res, "span": left, "stage": "split_left"})

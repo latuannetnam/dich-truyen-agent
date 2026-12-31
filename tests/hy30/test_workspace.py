@@ -29,14 +29,26 @@ def _tree_digest(root: Path) -> dict[str, str]:
     }
 
 
-def _make_source(tmp_path: Path, block, *, with_future_term=False, missing_snap=False, bad_pred_status="promoted", dup_url=False, missing_raw_hash=False, bad_filename=False):
+def _make_source(
+    tmp_path: Path,
+    block,
+    *,
+    with_future_term=False,
+    missing_snap=False,
+    bad_pred_status="promoted",
+    dup_url=False,
+    missing_raw_hash=False,
+    bad_filename=False,
+):
     src = tmp_path / "books" / block.book
     (src / "raw").mkdir(parents=True)
     (src / "translations").mkdir(parents=True)
     (src / "checkpoints" / "glossary-snapshots").mkdir(parents=True)
     (src / "reports").mkdir(parents=True)
     (src / "reports" / "qa-cache.json").write_text("{}", encoding="utf-8")
-    (src / "book.yaml").write_text(f"book_slug: {block.book}\ntitle: Test\n", encoding="utf-8")
+    (src / "book.yaml").write_text(
+        f"book_slug: {block.book}\ntitle: Test\n", encoding="utf-8"
+    )
     (src / "style.yaml").write_text("name: general\n", encoding="utf-8")
 
     cat_rows = []
@@ -66,11 +78,19 @@ def _make_source(tmp_path: Path, block, *, with_future_term=False, missing_snap=
 
     for idx, cid in enumerate(block.ids):
         raw_bytes = f"第{cid}章\n测试内容".encode("utf-8")
-        rname = "../escape.txt" if (bad_filename and idx == 0) else f"ch_{cid:04d}_raw.txt"
+        rname = (
+            "../escape.txt" if (bad_filename and idx == 0) else f"ch_{cid:04d}_raw.txt"
+        )
         if not (bad_filename and idx == 0):
             (src / "raw" / rname).write_bytes(raw_bytes)
-        (src / "translations" / f"ch_{cid:04d}.txt").write_text("TARGET MUST NOT COPY", encoding="utf-8")
-        url = f"https://example.com/{pred_id}" if (dup_url and idx == 0) else f"https://example.com/{cid}"
+        (src / "translations" / f"ch_{cid:04d}.txt").write_text(
+            "TARGET MUST NOT COPY", encoding="utf-8"
+        )
+        url = (
+            f"https://example.com/{pred_id}"
+            if (dup_url and idx == 0)
+            else f"https://example.com/{cid}"
+        )
         cat_rows.append(
             {
                 "chapter_id": cid,
@@ -86,26 +106,36 @@ def _make_source(tmp_path: Path, block, *, with_future_term=False, missing_snap=
             {
                 "chapter_id": cid,
                 "raw": {"sha256": rhash} if rhash else {},
-                "translation": {"status": "promoted", "sha256": _sha(b"should not copy")},
+                "translation": {
+                    "status": "promoted",
+                    "sha256": _sha(b"should not copy"),
+                },
             }
         )
 
     # Extra out-of-range chapter that must never be copied.
     extra = block.end + 5
-    (src / "raw" / f"ch_{extra:04d}_raw.txt").write_text("OUT OF RANGE", encoding="utf-8")
+    (src / "raw" / f"ch_{extra:04d}_raw.txt").write_text(
+        "OUT OF RANGE", encoding="utf-8"
+    )
 
     (src / "chapters.yaml").write_text(
         yaml.safe_dump({"schema_version": 1, "chapters": cat_rows}, allow_unicode=True),
         encoding="utf-8",
     )
     (src / "state.yaml").write_text(
-        yaml.safe_dump({"schema_version": 1, "chapters": state_rows}, allow_unicode=True),
+        yaml.safe_dump(
+            {"schema_version": 1, "chapters": state_rows}, allow_unicode=True
+        ),
         encoding="utf-8",
     )
 
     if not missing_snap:
         terms = {
-            "剑": {"translation": "kiếm", "source": f"chapter_{block.snapshot:04d}_raw.txt"}
+            "剑": {
+                "translation": "kiếm",
+                "source": f"chapter_{block.snapshot:04d}_raw.txt",
+            }
         }
         if with_future_term:
             terms["未来"] = {
@@ -116,7 +146,10 @@ def _make_source(tmp_path: Path, block, *, with_future_term=False, missing_snap=
             {"schema_version": 1, "terms": terms}, allow_unicode=True
         ).encode("utf-8")
         (
-            src / "checkpoints" / "glossary-snapshots" / f"chapter-{block.snapshot:04d}.yaml"
+            src
+            / "checkpoints"
+            / "glossary-snapshots"
+            / f"chapter-{block.snapshot:04d}.yaml"
         ).write_bytes(snap_bytes)
         hashes[f"snapshot:{block.snapshot}"] = _sha(snap_bytes)
     return src, hashes
@@ -167,7 +200,10 @@ def test_clone_block_is_clean_and_preserves_source(tmp_path):
     )
     assert _tree_digest(src) == before
     assert appendix.is_file()
-    assert json.loads(appendix.read_text(encoding="utf-8"))[f"{b.book}:{b.snapshot}"] == hashes[f"snapshot:{b.snapshot}"]
+    assert (
+        json.loads(appendix.read_text(encoding="utf-8"))[f"{b.book}:{b.snapshot}"]
+        == hashes[f"snapshot:{b.snapshot}"]
+    )
 
     # Only predecessor translation is copied; no target translations or QA cache.
     trans_files = [p.name for p in (clone / "translations").iterdir()]

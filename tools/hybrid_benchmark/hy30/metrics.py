@@ -210,7 +210,9 @@ def evaluate_operational_gate(
         blockers.append("incomplete_coverage")
     if blockers:
         return {"passed": False, "status": "blocked", "blockers": blockers}
-    passed = operational(t_speed, g_speed, tokens_t, tokens_g, tokens_a, rescue_t, rescue_g)
+    passed = operational(
+        t_speed, g_speed, tokens_t, tokens_g, tokens_a, rescue_t, rescue_g
+    )
     return {
         "passed": passed,
         "status": "pass" if passed else "fail",
@@ -243,6 +245,7 @@ def memory_record(
     source: str | None = None,
 ) -> dict[str, Any]:
     """Record machine memory stats with explicit source or 'not_measured'."""
+
     def _val(v: float | None) -> float | str:
         return float(v) if (v is not None and isfinite(v)) else "not_measured"
 

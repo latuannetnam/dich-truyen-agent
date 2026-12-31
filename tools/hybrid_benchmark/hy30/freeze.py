@@ -82,7 +82,9 @@ def read_json(path: Path) -> dict[str, Any]:
 
 def build_main_freeze(payload: dict[str, Any]) -> dict[str, Any]:
     """Validate required fields and return a main freeze object with its digest."""
-    missing = [k for k in REQUIRED_MAIN_FREEZE_FIELDS if k not in payload or payload[k] is None]
+    missing = [
+        k for k in REQUIRED_MAIN_FREEZE_FIELDS if k not in payload or payload[k] is None
+    ]
     if missing:
         raise ValueError(f"incomplete main freeze; missing: {', '.join(missing)}")
     body = {k: payload[k] for k in sorted(payload) if k != "freeze_digest"}
@@ -162,7 +164,11 @@ def load_and_verify_receipt(
     current_head: str | None = None,
 ) -> dict[str, Any]:
     """Read receipt from <run_root>/receipts/<gate>.json and recompute all digests."""
-    if expected_head is not None and current_head is not None and expected_head != current_head:
+    if (
+        expected_head is not None
+        and current_head is not None
+        and expected_head != current_head
+    ):
         raise PermissionError("HEAD drift")
     receipt = read_json(Path(run_root) / "receipts" / f"{gate}.json")
     stored_rd = receipt.get("receipt_digest")
@@ -175,7 +181,10 @@ def load_and_verify_receipt(
         raise PermissionError("machine mismatch")
     if digest(evidence) != receipt.get("evidence_digest"):
         raise PermissionError("evidence digest mismatch")
-    if expected_prev_digest is not None and receipt.get("previous_receipt_digest") != expected_prev_digest:
+    if (
+        expected_prev_digest is not None
+        and receipt.get("previous_receipt_digest") != expected_prev_digest
+    ):
         raise PermissionError("previous receipt chain mismatch")
     if require_pass:
         require_receipt(receipt, gate, expected_freeze)
@@ -220,7 +229,9 @@ def authorize_continuous_windows(
         current_head=current_head,
     )
     if hyb_rec.get("interval") not in {"equivalent", "noninferior"}:
-        raise PermissionError("continuous 40 requires resolved equivalent/noninferior interval")
+        raise PermissionError(
+            "continuous 40 requires resolved equivalent/noninferior interval"
+        )
 
 
 def seal_appendix(

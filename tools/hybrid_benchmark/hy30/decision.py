@@ -29,15 +29,10 @@ def pilot(delta: float, repeated: bool, used_retry: bool) -> str:
     return "pass"
 
 
-def verdict(
-    local: tuple[float, float], final: tuple[float, float]
-) -> str:
+def verdict(local: tuple[float, float], final: tuple[float, float]) -> str:
     """Classify coupled 95% CIs into uncertain, equivalent, or noninferior."""
     pairs = ((local, 0.20), (final, 0.15))
-    if any(
-        not (isfinite(lo) and isfinite(hi) and lo <= hi)
-        for (lo, hi), _ in pairs
-    ):
+    if any(not (isfinite(lo) and isfinite(hi) and lo <= hi) for (lo, hi), _ in pairs):
         raise ValueError("invalid interval")
     if any(_dec(lo) < -_dec(margin) for (lo, hi), margin in pairs):
         return "uncertain"
@@ -60,13 +55,19 @@ def evaluate_gate1_pilot(
 ) -> dict[str, Any]:
     """Evaluate Gate 1 pilot completeness, severe error guard, and single dev_once rule."""
     if local_outputs_g != 17 or local_outputs_t != 17 or graded_pairs != 5:
-        return {"status": "incomplete", "decision": "incomplete", "reason": "missing_pilot_outputs"}
+        return {
+            "status": "incomplete",
+            "decision": "incomplete",
+            "reason": "missing_pilot_outputs",
+        }
     repeated = repeated_omission_or_role_chapters >= 2
     if errors_t > errors_g or repeated:
         return {
             "status": "fail",
             "decision": "stop",
-            "reason": "severe_error_increase" if errors_t > errors_g else "repeated_severe_defect",
+            "reason": "severe_error_increase"
+            if errors_t > errors_g
+            else "repeated_severe_defect",
         }
     dec = pilot(float(_dec(delta_l)), repeated, used_retry)
     if dec == "dev_once":
@@ -110,18 +111,24 @@ def evaluate_gate2_local(
 ) -> dict[str, Any]:
     """Evaluate Gate 2 local 45 (interval stays pending until Gate 3 completes)."""
     if summary.get("status") != "ok":
-        return {"status": "incomplete", "interval": "pending", "reasons": ["missing_pairs"]}
+        return {
+            "status": "incomplete",
+            "interval": "pending",
+            "reasons": ["missing_pairs"],
+        }
     if paired is not None and paired != eligible:
-        return {"status": "incomplete", "interval": "pending", "reasons": ["incomplete_coverage"]}
+        return {
+            "status": "incomplete",
+            "interval": "pending",
+            "reasons": ["incomplete_coverage"],
+        }
     reasons = _check_stage_thresholds("L", summary["L"], MARGIN_L)
     if reasons:
         return {"status": "fail", "interval": "pending", "reasons": reasons}
     return {"status": "pass", "interval": "pending", "reasons": []}
 
 
-def _leave_one_book_out_flips(
-    stage: dict[str, Any], margin: Decimal
-) -> list[str]:
+def _leave_one_book_out_flips(stage: dict[str, Any], margin: Decimal) -> list[str]:
     flips: list[str] = []
     for book, val in (stage.get("leave_one_book_out") or {}).items():
         if _dec(val) < -margin:
@@ -139,7 +146,11 @@ def evaluate_gate3_hybrid(
     route_switched_to_agy: bool = False,
 ) -> dict[str, Any]:
     """Evaluate Gate 3 hybrid 45 and decide whether Windows continuous 40 may open."""
-    if summary.get("status") != "ok" or summary.get("ci_L") is None or summary.get("ci_H") is None:
+    if (
+        summary.get("status") != "ok"
+        or summary.get("ci_L") is None
+        or summary.get("ci_H") is None
+    ):
         return {
             "status": "incomplete",
             "verdict": "incomplete",
@@ -188,7 +199,9 @@ def evaluate_gate3_hybrid(
 
     passed = not blockers
     return {
-        "status": "pass" if passed else ("uncertain" if v == "uncertain" else "blocked"),
+        "status": "pass"
+        if passed
+        else ("uncertain" if v == "uncertain" else "blocked"),
         "verdict": v,
         "unlocks_continuous": passed,
         "superior_stages": superior_stages,
@@ -210,7 +223,8 @@ def historical_reference(
         "reference_only": True,
         "local_ge_7_5": _dec(local_score) >= Decimal("7.5"),
         "hybrid_ge_8_0": _dec(hybrid_score) >= Decimal("8.0"),
-        "gap_a_minus_h_le_1_0": (_dec(agy_score) - _dec(hybrid_score)) <= Decimal("1.0"),
+        "gap_a_minus_h_le_1_0": (_dec(agy_score) - _dec(hybrid_score))
+        <= Decimal("1.0"),
         "errors_h_le_a": int(errors_h) <= int(errors_a),
     }
 

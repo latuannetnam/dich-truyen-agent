@@ -71,11 +71,15 @@ class BenchPipeline(HybridTranslationPipeline):
 
     def _escalate_chunk_to_agy(self, *args: Any, **kwargs: Any):
         if self.local_only:
-            return "", None, {
-                "status": "blocked",
-                "phase": "translate",
-                "error_code": "missing_local",
-            }
+            return (
+                "",
+                None,
+                {
+                    "status": "blocked",
+                    "phase": "translate",
+                    "error_code": "missing_local",
+                },
+            )
         return super()._escalate_chunk_to_agy(*args, **kwargs)
 
     def _maybe_mine_window(self, *args: Any, **kwargs: Any):
@@ -100,7 +104,13 @@ class BenchPipeline(HybridTranslationPipeline):
         cap = int(self.profile.get("cap") or INITIAL_H3_CAP_CJK)
         planned = plan_t_spans(raw_text, cap_cjk=cap, local_only=self.local_only)
         if planned["status"] != "local":
-            return [{"route": "agy", "reason": planned["reason"], "span": (0, len(raw_text))}]
+            return [
+                {
+                    "route": "agy",
+                    "reason": planned["reason"],
+                    "span": (0, len(raw_text)),
+                }
+            ]
         mode = str(self.profile.get("mode") or "H3")
         t_slot = int(self.profile.get("slot") or slot)
         count_fn = self.profile.get("count_prompt")
@@ -187,7 +197,10 @@ class BenchPipeline(HybridTranslationPipeline):
                 prev_chunk_vi=prev_chunk_vi,
             )
             if not fitted["fits"]:
-                return {"route": "agy", "reason": fitted.get("reason", "needs_smaller_span")}
+                return {
+                    "route": "agy",
+                    "reason": fitted.get("reason", "needs_smaller_span"),
+                }
             messages = fitted["messages"]
         else:
             messages, _meta = build_t_prompt(
@@ -255,7 +268,8 @@ class BenchPipeline(HybridTranslationPipeline):
                     "" if is_cont else sub_tail,
                     note=is_note,
                     previous_note=bool(prompt_ctx.get("prev_is_note", False)),
-                    continuation=is_cont or (sub_span != span and sub_span[0] > span[0]),
+                    continuation=is_cont
+                    or (sub_span != span and sub_span[0] > span[0]),
                     prev_chunk_vi=sub_tail,
                 )
             res, stop = self._call_local_with_crash_breaker(

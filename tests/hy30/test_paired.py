@@ -11,7 +11,12 @@ from tools.hybrid_benchmark.hy30.paired import (
 from tools.hybrid_benchmark.hy30.suite import BLOCKS
 
 
-def _main_ratings(*, include_h: bool = True, note_block_idx: int | None = None, book_shift: dict[str, float] | None = None):
+def _main_ratings(
+    *,
+    include_h: bool = True,
+    note_block_idx: int | None = None,
+    book_shift: dict[str, float] | None = None,
+):
     main_blocks = tuple(b for b in BLOCKS if b.phase == "main")
     ratings = []
     digests = {}
@@ -60,7 +65,12 @@ def test_cluster_pairs():
 def test_paired_alignment_gate2_gate3_and_order_invariance():
     blocks, digests, ratings = _main_ratings(include_h=False)
     table2 = build_paired_table(
-        list(reversed(ratings)), blocks, digests, machine="windows", freeze="fp", require_final=False
+        list(reversed(ratings)),
+        blocks,
+        digests,
+        machine="windows",
+        freeze="fp",
+        require_final=False,
     )
     s2 = summarize_main_pairs(table2)
     assert s2["status"] == "ok" and s2["interval"] == "pending"
@@ -69,13 +79,17 @@ def test_paired_alignment_gate2_gate3_and_order_invariance():
     # Missing a single stage yields incomplete (never zip-aligned).
     blocks, digests, ratings3 = _main_ratings(include_h=True)
     missing_one = ratings3[:-1]
-    t_inc = build_paired_table(missing_one, blocks, digests, machine="windows", freeze="fp")
+    t_inc = build_paired_table(
+        missing_one, blocks, digests, machine="windows", freeze="fp"
+    )
     assert t_inc["complete"] is False
     assert summarize_main_pairs(t_inc)["status"] == "incomplete"
 
     # Duplicate rating key rejected immediately.
     with pytest.raises(ValueError, match="duplicate"):
-        build_paired_table([*ratings3, ratings3[0]], blocks, digests, machine="windows", freeze="fp")
+        build_paired_table(
+            [*ratings3, ratings3[0]], blocks, digests, machine="windows", freeze="fp"
+        )
 
     # Full Gate 3 returns coupled CIs and 6 leave-one-book-out values.
     t3 = build_paired_table(ratings3, blocks, digests, machine="windows", freeze="fp")
@@ -105,7 +119,12 @@ def test_all_note_block_and_leave_one_book_out_sign_flip():
 
 def test_continuous_40_drift_separate_from_bootstrap():
     entries = [
-        {"chapter": 1000 + i, "label": "prose", "delta_L": -0.05 if i < 10 else -0.15, "delta_H": -0.02}
+        {
+            "chapter": 1000 + i,
+            "label": "prose",
+            "delta_L": -0.05 if i < 10 else -0.15,
+            "delta_H": -0.02,
+        }
         for i in range(40)
     ]
     summary = summarize_continuous_40(entries)

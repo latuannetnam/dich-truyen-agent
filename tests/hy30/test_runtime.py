@@ -68,7 +68,9 @@ def test_build_command_flags_for_t_and_mac_windows(tmp_path, monkeypatch):
         n_cpu_moe=12,
     )
     cmd_win = mgr_win.build_command()
-    assert "--n-cpu-moe" in cmd_win and cmd_win[cmd_win.index("--n-cpu-moe") + 1] == "12"
+    assert (
+        "--n-cpu-moe" in cmd_win and cmd_win[cmd_win.index("--n-cpu-moe") + 1] == "12"
+    )
     assert "--moe-cache-fit" not in cmd_win
 
 
@@ -80,7 +82,9 @@ def test_chat_complete_sends_repeat_penalty_and_seed_only_when_specified():
         return httpx.Response(
             200,
             json={
-                "choices": [{"message": {"content": "xin chào"}, "finish_reason": "stop"}],
+                "choices": [
+                    {"message": {"content": "xin chào"}, "finish_reason": "stop"}
+                ],
                 "usage": {"prompt_tokens": 5, "completion_tokens": 2},
                 "timings": {},
             },
@@ -154,10 +158,15 @@ def test_verify_model_file_streaming_hash_and_arch(tmp_path, monkeypatch):
     assert info["architecture"] == "hy_v3"
     with pytest.raises(ValueError, match="size mismatch"):
         rt.verify_model_file(
-            "T", model, expected_size=len(data) + 1, expected_sha256=sha256(data).hexdigest()
+            "T",
+            model,
+            expected_size=len(data) + 1,
+            expected_sha256=sha256(data).hexdigest(),
         )
     with pytest.raises(ValueError, match="SHA-256"):
-        rt.verify_model_file("T", model, expected_size=len(data), expected_sha256="0" * 64)
+        rt.verify_model_file(
+            "T", model, expected_size=len(data), expected_sha256="0" * 64
+        )
     monkeypatch.setattr(
         rt,
         "inspect_gguf_capabilities",
@@ -165,5 +174,8 @@ def test_verify_model_file_streaming_hash_and_arch(tmp_path, monkeypatch):
     )
     with pytest.raises(ValueError, match="architecture mismatch"):
         rt.verify_model_file(
-            "T", model, expected_size=len(data), expected_sha256=sha256(data).hexdigest()
+            "T",
+            model,
+            expected_size=len(data),
+            expected_sha256=sha256(data).hexdigest(),
         )

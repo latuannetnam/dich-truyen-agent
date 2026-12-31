@@ -74,7 +74,9 @@ def save_pre_qa_snapshot_once(snapshot_path: Path, text: str) -> str:
     if snapshot_path.is_file():
         existing = _normalize_lf_bytes(snapshot_path.read_bytes())
         if sha256(existing).hexdigest() != digest:
-            raise ValueError(f"pre-QA snapshot overwrite rejected: {snapshot_path.name}")
+            raise ValueError(
+                f"pre-QA snapshot overwrite rejected: {snapshot_path.name}"
+            )
         return digest
     atomic_write_text(snapshot_path, normalized)
     return digest

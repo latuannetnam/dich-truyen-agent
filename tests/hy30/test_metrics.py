@@ -72,7 +72,13 @@ def test_usage_reconciliation_no_cache_double_count_and_duplicates():
 
 def test_rescued_share_union_and_blockers():
     share = rescued_share_union(
-        [{"raw_text": "一二三四五六七八九十", "raw_cjk": 10, "rescued_spans": [(0, 4), (2, 6)]}]
+        [
+            {
+                "raw_text": "一二三四五六七八九十",
+                "raw_cjk": 10,
+                "rescued_spans": [(0, 4), (2, 6)],
+            }
+        ]
     )
     assert share == pytest.approx(0.6)
 

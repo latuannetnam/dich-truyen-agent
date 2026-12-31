@@ -20,9 +20,7 @@ def intervals(
     """Compute coupled 95% percentile bootstrap CIs resampling 9 prose blocks with replacement."""
     if len(blocks) != 9 or not all(blocks):
         raise ValueError("missing prose block")
-    if any(
-        len(row) != 2 or not all(map(isfinite, row)) for b in blocks for row in b
-    ):
+    if any(len(row) != 2 or not all(map(isfinite, row)) for b in blocks for row in b):
         raise ValueError("invalid delta")
     rng = Random(BOOTSTRAP_SEED)
     samples: tuple[list[float], list[float]] = ([], [])
@@ -71,7 +69,9 @@ def build_paired_table(
         entries: list[dict[str, Any]] = []
         for cid in blk.ids:
             expected_src = (
-                source_digests.get((blk.book, cid)) if source_digests is not None else None
+                source_digests.get((blk.book, cid))
+                if source_digests is not None
+                else None
             )
             stage_map: dict[str, dict[str, dict[str, Any]]] = {}
             ch_complete = True
@@ -80,7 +80,10 @@ def build_paired_table(
                 for branch in ("G", "T"):
                     k = (machine, freeze, blk.key, blk.book, cid, stage, branch)
                     rec = index.get(k)
-                    if rec is None or rec.get("status") not in {"scored", "note_checked"}:
+                    if rec is None or rec.get("status") not in {
+                        "scored",
+                        "note_checked",
+                    }:
                         missing.append((blk.key, blk.book, cid, stage, branch))
                         ch_complete = False
                         continue
@@ -131,20 +134,18 @@ def _wtl(deltas: list[float]) -> dict[str, int]:
 
 
 def _axis_deltas(entries: list[dict[str, Any]], stage: str) -> list[float] | None:
-    vecs = [
-        (e[stage]["T"].get("vector"), e[stage]["G"].get("vector"))
-        for e in entries
-    ]
-    if not all(t is not None and g is not None and len(t) == 5 and len(g) == 5 for t, g in vecs):
+    vecs = [(e[stage]["T"].get("vector"), e[stage]["G"].get("vector")) for e in entries]
+    if not all(
+        t is not None and g is not None and len(t) == 5 and len(g) == 5 for t, g in vecs
+    ):
         return None
-    return [
-        fmean(float(t[i]) - float(g[i]) for t, g in vecs)
-        for i in range(5)
-    ]
+    return [fmean(float(t[i]) - float(g[i]) for t, g in vecs) for i in range(5)]
 
 
 def _stage_stats(entries: list[dict[str, Any]], stage: str) -> dict[str, Any]:
-    deltas = [float(e[stage]["T"]["score"]) - float(e[stage]["G"]["score"]) for e in entries]
+    deltas = [
+        float(e[stage]["T"]["score"]) - float(e[stage]["G"]["score"]) for e in entries
+    ]
     by_book: dict[str, list[float]] = defaultdict(list)
     for e, d in zip(entries, deltas, strict=True):
         by_book[e["book"]].append(d)
@@ -199,12 +200,17 @@ def summarize_main_pairs(table: dict[str, Any]) -> dict[str, Any]:
             )
             if table["require_final"]:
                 blk_summary["delta_H"] = fmean(
-                    float(e["H"]["T"]["score"]) - float(e["H"]["G"]["score"]) for e in prose
+                    float(e["H"]["T"]["score"]) - float(e["H"]["G"]["score"])
+                    for e in prose
                 )
         per_block.append(blk_summary)
 
     if not all_prose:
-        return {"status": "incomplete", "reason": "no_prose_entries", "note_count": note_count}
+        return {
+            "status": "incomplete",
+            "reason": "no_prose_entries",
+            "note_count": note_count,
+        }
 
     result: dict[str, Any] = {
         "status": "ok",
@@ -262,7 +268,11 @@ def summarize_continuous_40(entries: list[dict[str, Any]]) -> dict[str, Any]:
         "count": len(ordered),
         "prose_count": len(prose),
         "blocks_5": blocks_5,
-        "first_10_mean_delta_L": fmean(e["delta_L"] for e in first_10) if first_10 else None,
-        "last_10_mean_delta_L": fmean(e["delta_L"] for e in last_10) if last_10 else None,
+        "first_10_mean_delta_L": fmean(e["delta_L"] for e in first_10)
+        if first_10
+        else None,
+        "last_10_mean_delta_L": fmean(e["delta_L"] for e in last_10)
+        if last_10
+        else None,
         "milestones": milestones,
     }

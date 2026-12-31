@@ -54,7 +54,9 @@ def test_single_user_message_and_glossary_filtering():
             ),
         },
     )
-    msgs, meta = build_t_prompt("H2", "陈平安施展剑气。", ctx, {"name": "tien_hiep", "tone": "archaic"}, "TAIL")
+    msgs, meta = build_t_prompt(
+        "H2", "陈平安施展剑气。", ctx, {"name": "tien_hiep", "tone": "archaic"}, "TAIL"
+    )
     assert len(msgs) == 1 and msgs[0]["role"] == "user"
     body = msgs[0]["content"]
     assert "Trần Bình An" in body
@@ -68,10 +70,14 @@ def test_single_user_message_and_glossary_filtering():
 def test_note_after_prose_prose_after_note_and_continuation():
     ctx = {}
     # Note after prose drops tail.
-    m_note, meta_note = build_t_prompt("H3", "请假一天", ctx, "general", "PROSE_TAIL", note=True)
+    m_note, meta_note = build_t_prompt(
+        "H3", "请假一天", ctx, "general", "PROSE_TAIL", note=True
+    )
     assert not meta_note["used_tail"] and "PROSE_TAIL" not in m_note[0]["content"]
     # Prose after note drops tail.
-    m_after, meta_after = build_t_prompt("H3", "正文", ctx, "general", "NOTE_TAIL", previous_note=True)
+    m_after, meta_after = build_t_prompt(
+        "H3", "正文", ctx, "general", "NOTE_TAIL", previous_note=True
+    )
     assert not meta_after["used_tail"] and "NOTE_TAIL" not in m_after[0]["content"]
     # Continuation consumes prev_chunk_vi instead of chapter tail.
     m_cont, meta_cont = build_t_prompt(

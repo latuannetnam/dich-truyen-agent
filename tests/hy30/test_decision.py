@@ -46,7 +46,10 @@ def test_gate1_pilot_completeness_and_single_retry():
         used_retry=False,
         hypothesis="adjust delimiter",
     )
-    assert retry["decision"] == "dev_once" and retry["requires_new_manifest_and_pilot"] is True
+    assert (
+        retry["decision"] == "dev_once"
+        and retry["requires_new_manifest_and_pilot"] is True
+    )
 
 
 def test_gate2_and_gate3_exact_decimal_and_unlock_guards():
@@ -72,7 +75,9 @@ def test_gate2_and_gate3_exact_decimal_and_unlock_guards():
     g2 = evaluate_gate2_local(s_ok, eligible=45, paired=45)
     assert g2["status"] == "pass" and g2["interval"] == "pending"
 
-    g3 = evaluate_gate3_hybrid(s_ok, operational_result={"passed": True, "status": "pass"})
+    g3 = evaluate_gate3_hybrid(
+        s_ok, operational_result={"passed": True, "status": "pass"}
+    )
     assert g3["status"] == "pass" and g3["unlocks_continuous"] is True
     assert g3["verdict"] == "equivalent"
     assert g3["superior_stages"] == ["H"]
@@ -87,12 +92,16 @@ def test_gate2_and_gate3_exact_decimal_and_unlock_guards():
 
     # Uncertain CI never unlocks continuous 40.
     s_unc = {**s_ok, "ci_L": (-0.21, 0.10)}
-    g3_unc = evaluate_gate3_hybrid(s_unc, operational_result={"passed": True, "status": "pass"})
+    g3_unc = evaluate_gate3_hybrid(
+        s_unc, operational_result={"passed": True, "status": "pass"}
+    )
     assert g3_unc["verdict"] == "uncertain" and g3_unc["unlocks_continuous"] is False
 
     # Leave-one-book-out flip blocks 40.
     s_flip = {**s_ok, "L": {**s_ok["L"], "leave_one_book_out": {"b1": -0.25}}}
-    g3_flip = evaluate_gate3_hybrid(s_flip, operational_result={"passed": True, "status": "pass"})
+    g3_flip = evaluate_gate3_hybrid(
+        s_flip, operational_result={"passed": True, "status": "pass"}
+    )
     assert g3_flip["unlocks_continuous"] is False
     assert "leave_one_book_out_flip" in g3_flip["reasons"]
 

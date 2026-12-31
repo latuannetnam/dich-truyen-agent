@@ -26,7 +26,9 @@ def _ident(text: str, *, label: str = "prose", glossary_hash: str = "g" * 64) ->
 
 
 def test_no_fabricated_scores():
-    sample = dict(reviewer="r1", values=[8] * 5, errors=0, findings=[], brackets_ok=False)
+    sample = dict(
+        reviewer="r1", values=[8] * 5, errors=0, findings=[], brackets_ok=False
+    )
     check_rating(sample)
     for bad in (
         dict(values=[8]),
@@ -41,32 +43,52 @@ def test_no_fabricated_scores():
             check_rating({**sample, **bad})
     valid_code = SEVERE_DEFECT_CODES[0]
     check_rating(
-        dict(reviewer="r1", values=[7] * 5, errors=1, findings=[f"[{valid_code}@s2] lỗi nặng"], brackets_ok=True)
+        dict(
+            reviewer="r1",
+            values=[7] * 5,
+            errors=1,
+            findings=[f"[{valid_code}@s2] lỗi nặng"],
+            brackets_ok=True,
+        )
     )
 
 
 def test_resolve_rating_duplicate_reviewer_missing_judge_and_vectors():
     ident = _ident("abc")
-    r1 = dict(reviewer="r1", values=[8, 8, 8, 8, 8], errors=0, findings=[], brackets_ok=True)
-    r2_dup = dict(reviewer="r1", values=[8, 8, 8, 8, 8], errors=0, findings=[], brackets_ok=True)
+    r1 = dict(
+        reviewer="r1", values=[8, 8, 8, 8, 8], errors=0, findings=[], brackets_ok=True
+    )
+    r2_dup = dict(
+        reviewer="r1", values=[8, 8, 8, 8, 8], errors=0, findings=[], brackets_ok=True
+    )
     with pytest.raises(ValueError, match="distinct"):
         resolve_product_rating(identity=ident, reviews=[r1, r2_dup])
 
     # Agreement retains 5-axis mean vector and brackets_ok=False as valid failing evidence.
-    r2_agree = dict(reviewer="r2", values=[8, 7, 8, 8, 8], errors=0, findings=[], brackets_ok=False)
-    r1_b = dict(reviewer="r1", values=[9, 8, 8, 8, 8], errors=0, findings=[], brackets_ok=False)
+    r2_agree = dict(
+        reviewer="r2", values=[8, 7, 8, 8, 8], errors=0, findings=[], brackets_ok=False
+    )
+    r1_b = dict(
+        reviewer="r1", values=[9, 8, 8, 8, 8], errors=0, findings=[], brackets_ok=False
+    )
     ok = resolve_product_rating(identity=ident, reviews=[r1_b, r2_agree])
     assert ok["status"] == "scored" and ok["brackets_ok"] is False
     assert ok["vector"] == [8.5, 7.5, 8.0, 8.0, 8.0]
 
     # Disagreement without judge -> incomplete (never fabricated score).
-    r2_dis = dict(reviewer="r2", values=[6, 6, 6, 6, 6], errors=0, findings=[], brackets_ok=True)
+    r2_dis = dict(
+        reviewer="r2", values=[6, 6, 6, 6, 6], errors=0, findings=[], brackets_ok=True
+    )
     inc = resolve_product_rating(identity=ident, reviews=[r1, r2_dis])
     assert inc["status"] == "incomplete" and inc["reason"] == "missing_adjudication"
 
     # With judge -> uses judge's 5-axis vector.
-    judge = dict(reviewer="j1", values=[7, 7, 8, 7, 7], errors=0, findings=[], brackets_ok=True)
-    done = resolve_product_rating(identity=ident, reviews=[r1, r2_dis], adjudication=judge)
+    judge = dict(
+        reviewer="j1", values=[7, 7, 8, 7, 7], errors=0, findings=[], brackets_ok=True
+    )
+    done = resolve_product_rating(
+        identity=ident, reviews=[r1, r2_dis], adjudication=judge
+    )
     assert done["adjudicated"] is True and done["vector"] == [7.0, 7.0, 8.0, 7.0, 7.0]
 
 
@@ -79,7 +101,9 @@ def test_note_rating_has_no_prose_score():
     assert res["status"] == "note_checked"
     assert res["score"] is None and res["vector"] is None and res["note_passed"] is True
     with pytest.raises(ValueError, match="note schema"):
-        check_rating(dict(reviewer="r1", note_checks={k: "true" for k in NOTE_CHECKS}), note=True)
+        check_rating(
+            dict(reviewer="r1", note_checks={k: "true" for k in NOTE_CHECKS}), note=True
+        )
 
 
 def test_blind_bundle_does_not_merge_same_text_with_different_glossary(tmp_path):
@@ -88,7 +112,13 @@ def test_blind_bundle_does_not_merge_same_text_with_different_glossary(tmp_path)
     def reviewer_call(reviewer_id, blinded_texts, _ident):
         seen_calls.append((reviewer_id, list(blinded_texts.keys())))
         return {
-            oid: dict(reviewer=reviewer_id, values=[8] * 5, errors=0, findings=[], brackets_ok=True)
+            oid: dict(
+                reviewer=reviewer_id,
+                values=[8] * 5,
+                errors=0,
+                findings=[],
+                brackets_ok=True,
+            )
             for oid in blinded_texts
         }
 
@@ -107,5 +137,7 @@ def test_blind_bundle_does_not_merge_same_text_with_different_glossary(tmp_path)
     )
     assert len(seen_calls[0][1]) == 2
     assert res["G_L"]["status"] == "scored" and res["T_L"]["status"] == "scored"
-    blind_file = json.loads((tmp_path / "blind" / "gz_165.json").read_text(encoding="utf-8"))
+    blind_file = json.loads(
+        (tmp_path / "blind" / "gz_165.json").read_text(encoding="utf-8")
+    )
     assert len(blind_file["mapping"]) == 2

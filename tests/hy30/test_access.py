@@ -80,7 +80,10 @@ def test_safe_write_target_blocks_source_overlap(tmp_path):
     source.mkdir(parents=True)
     write_root = tmp_path / "bench"
     write_root.mkdir()
-    assert safe_write_target(write_root, source, "out/ch.txt") == write_root / "out" / "ch.txt"
+    assert (
+        safe_write_target(write_root, source, "out/ch.txt")
+        == write_root / "out" / "ch.txt"
+    )
     with pytest.raises(PermissionError, match="overlaps source"):
         safe_write_target(source, source, "raw/ch.txt")
 
@@ -107,5 +110,8 @@ def test_zero_byte_reads_before_open(tmp_path, monkeypatch):
         read_authorized_bytes(tmp_path, b, 1000, "raw", "raw/ch1000.txt", None)
     assert read_count == 0
 
-    assert read_authorized_bytes(tmp_path, b, 1000, "raw", "raw/ch1000.txt", b) == b"sealed"
+    assert (
+        read_authorized_bytes(tmp_path, b, 1000, "raw", "raw/ch1000.txt", b)
+        == b"sealed"
+    )
     assert read_count == 1

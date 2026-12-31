@@ -48,11 +48,7 @@ def verify_source(
         "translation": "translations",
         "snapshot": "checkpoints/glossary-snapshots",
     }[kind]
-    if (
-        not filename
-        or any(c in filename for c in "/\\:")
-        or filename in {".", ".."}
-    ):
+    if not filename or any(c in filename for c in "/\\:") or filename in {".", ".."}:
         raise PermissionError("catalog filename")
     path = safe_file(root, f"{directory}/{filename}")
     check_hash(path, expected)
@@ -141,9 +137,7 @@ def clone_block(
     validate_catalog_uniqueness(cat_list)
 
     cat_entries = {int(e["chapter_id"]): e for e in cat_list}
-    state_entries = {
-        int(e["chapter_id"]): e for e in (state_raw.get("chapters") or [])
-    }
+    state_entries = {int(e["chapter_id"]): e for e in (state_raw.get("chapters") or [])}
 
     # Verify predecessor is promoted and digest matches state + expected hashes.
     pred_id = block.predecessor
@@ -154,9 +148,7 @@ def clone_block(
     pred_trans = pred_st.get("translation") or {}
     pred_status = str(pred_trans.get("status") or "").strip().lower()
     if pred_status not in _PROMOTED_STATUSES:
-        raise ValueError(
-            f"predecessor {pred_id} not promoted (status={pred_status!r})"
-        )
+        raise ValueError(f"predecessor {pred_id} not promoted (status={pred_status!r})")
     pred_state_sha = pred_trans.get("sha256")
     pred_expected = hashes.get(f"translation:{pred_id}")
     if not pred_state_sha or (pred_expected and pred_expected != pred_state_sha):

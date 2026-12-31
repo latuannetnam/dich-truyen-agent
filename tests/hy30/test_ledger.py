@@ -45,7 +45,9 @@ def test_crash_between_promote_and_commit_reconciles_hash_once(tmp_path):
     key = make_key("r1", "windows", "hybrid45", "b1", "G", 165, "all", "promote", 1)
     with Ledger(db_path) as led:
         led.record(key, "intent", {"input_digest": "a" * 64})
-        led.record(key, "result", {"tokens": 120, "seconds": 4.5, "output_digest": "b" * 64})
+        led.record(
+            key, "result", {"tokens": 120, "seconds": 4.5, "output_digest": "b" * 64}
+        )
         led.record(key, "promote_intent", {"output_digest": "b" * 64})
     with Ledger(db_path) as led:
         with pytest.raises(ValueError, match="hash mismatch"):

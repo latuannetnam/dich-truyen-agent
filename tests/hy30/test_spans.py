@@ -110,7 +110,9 @@ def test_truncation_discards_and_splits_once_retaining_all_costs():
             "completion_tokens": 20,
         }
 
-    res = generate_span_with_single_split(text, (0, len(text)), gen_ok_on_split, initial_tail="TAIL")
+    res = generate_span_with_single_split(
+        text, (0, len(text)), gen_ok_on_split, initial_tail="TAIL"
+    )
     assert res["status"] == "ok" and res["split_used"] is True
     assert len(res["attempts"]) == 3
     assert "Đoạn cụt" not in res["text"]
@@ -131,4 +133,6 @@ def test_truncation_discards_and_splits_once_retaining_all_costs():
     )
     assert res2["status"] == "incomplete"
     assert len(res2["attempts"]) == 2
-    assert is_truncated_output(finish_reason="stop", truncated=False, completion_tokens=10, text="x,")
+    assert is_truncated_output(
+        finish_reason="stop", truncated=False, completion_tokens=10, text="x,"
+    )

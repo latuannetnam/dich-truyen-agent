@@ -4,7 +4,11 @@ from pathlib import Path
 from uuid import uuid4
 
 from dich_truyen_agent.models import GlossaryContext
-from dich_truyen_agent.orchestrator.models import OrchestratorConfig, RunPolicy, RunSummary
+from dich_truyen_agent.orchestrator.models import (
+    OrchestratorConfig,
+    RunPolicy,
+    RunSummary,
+)
 from dich_truyen_agent.orchestrator.runners.llama_server import LocalCompletionResult
 from dich_truyen_agent.orchestrator.tracer import ActivityTracer
 from tools.hybrid_benchmark.hy30.local import BenchPipeline
@@ -61,7 +65,14 @@ def _make_pipe(tmp_path: Path, *, branch: str, local_only: bool, runner, capture
     )
     return BenchPipeline(
         local_only=local_only,
-        profile={"branch": branch, "mode": "H3", "slot": 8192, "cap": 1000, "sampler": sampler(branch), "seed": 7},
+        profile={
+            "branch": branch,
+            "mode": "H3",
+            "slot": 8192,
+            "cap": 1000,
+            "sampler": sampler(branch),
+            "seed": 7,
+        },
         capture=capture,
         config=cfg,
         workspace_root=ws,
@@ -77,7 +88,9 @@ def _make_pipe(tmp_path: Path, *, branch: str, local_only: bool, runner, capture
 
 
 def test_local_only_nulls_all_cloud_handles(tmp_path):
-    pipe = _make_pipe(tmp_path, branch="G", local_only=True, runner=object(), capture=None)
+    pipe = _make_pipe(
+        tmp_path, branch="G", local_only=True, runner=object(), capture=None
+    )
     assert pipe.agy_runner is None
     assert pipe.streaming_qa_coordinator is None
     assert pipe.easy_monitor_runner is None
@@ -176,7 +189,12 @@ def test_draft_mixed_tail_and_promoted_capture_events(tmp_path):
         cid=10, span_idx=0, span=(0, 5), text="span0", prev_span_repaired=False
     )
     pipe._on_easy_span_repaired(
-        cid=10, span_idx=0, span=(0, 5), text="span0_fixed", kind="json_patch", applied=True
+        cid=10,
+        span_idx=0,
+        span=(0, 5),
+        text="span0_fixed",
+        kind="json_patch",
+        applied=True,
     )
     pipe._on_easy_span_draft(
         cid=10, span_idx=1, span=(5, 10), text="span1", prev_span_repaired=True

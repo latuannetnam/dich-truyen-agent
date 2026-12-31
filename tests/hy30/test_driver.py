@@ -69,7 +69,11 @@ def test_three_branch_block_halt_and_resume_skips_completed_a(tmp_path):
         if branch == "T":
             attempt_num["T"] += 1
             if attempt_num["T"] == 1:
-                return {"status": "incomplete", "failed_chapter": 167, "reason": "missing_local"}
+                return {
+                    "status": "incomplete",
+                    "failed_chapter": 167,
+                    "reason": "missing_local",
+                }
         return {"status": "ok", "chapters": list(_blk.ids)}
 
     with Ledger(tmp_path / "ledger.sqlite") as led:
@@ -106,12 +110,19 @@ def test_continuous_40_milestones_and_stage_gating(tmp_path):
     cont = BLOCKS[-1]
     res = run_continuous_40_simulation(
         block=cont,
-        chapter_eval=lambda cid: {"chapter": cid, "label": "prose", "delta_L": -0.05, "delta_H": -0.02},
+        chapter_eval=lambda cid: {
+            "chapter": cid,
+            "label": "prose",
+            "delta_L": -0.05,
+            "delta_H": -0.02,
+        },
     )
     assert res["count"] == 40
     assert set(res["milestones"].keys()) == {"1019", "1039"}
 
-    args = SimpleNamespace(run="demo", machine="windows", stage="continuous", resume=False)
+    args = SimpleNamespace(
+        run="demo", machine="windows", stage="continuous", resume=False
+    )
     code, summary = run_stage(args, run_root=tmp_path)
     assert code == 3 and "missing_prerequisite" in summary["reason"]
 
