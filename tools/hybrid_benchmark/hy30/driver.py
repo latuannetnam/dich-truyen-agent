@@ -146,7 +146,10 @@ def export_mac_parent_manifest(
 
 def _check_qa_pause_state(outcome: dict[str, Any]) -> dict[str, Any]:
     """Never auto-approve pending QA warnings; report approval_required explicitly."""
-    if outcome.get("status") == "paused" and outcome.get("pending_approval") == "qa_approval":
+    if (
+        outcome.get("status") == "paused"
+        and outcome.get("pending_approval") == "qa_approval"
+    ):
         return {
             "status": "paused",
             "reason": "qa_approval_pending",
@@ -175,7 +178,16 @@ def run_block_three_branches(
     results: dict[str, Any] = {}
     halted = False
     for branch in order:
-        prefix = [run_id, machine, phase, block.key, branch, block.start, "block", "run"]
+        prefix = [
+            run_id,
+            machine,
+            phase,
+            block.key,
+            branch,
+            block.start,
+            "block",
+            "run",
+        ]
         matching_attempts: list[tuple[int, dict[str, dict[str, Any]]]] = []
         for raw_key, states in existing.items():
             try:
@@ -202,9 +214,19 @@ def run_block_three_branches(
             continue
         attempt = max((att for att, _s in matching_attempts), default=0) + 1
         key = make_key(
-            run_id, machine, phase, block.key, branch, block.start, "block", "run", attempt
+            run_id,
+            machine,
+            phase,
+            block.key,
+            branch,
+            block.start,
+            "block",
+            "run",
+            attempt,
         )
-        ledger.record(key, "intent", {"block": block.key, "branch": branch, "local": local})
+        ledger.record(
+            key, "intent", {"block": block.key, "branch": branch, "local": local}
+        )
         out = _check_qa_pause_state(branch_exec(branch, block, seed))
         results[branch] = out
         if out.get("status") == "ok":
@@ -273,12 +295,24 @@ def run_stage(
         if prev_gate is not None:
             rec_path = root / "receipts" / f"{prev_gate}.json"
             if not rec_path.is_file():
-                return 3, {"status": "blocked", "reason": f"missing_prerequisite:{prev_gate}"}
+                return 3, {
+                    "status": "blocked",
+                    "reason": f"missing_prerequisite:{prev_gate}",
+                }
             rec = read_json(rec_path)
             if rec.get("status") != "pass":
-                return 3, {"status": "blocked", "reason": f"prerequisite_not_passed:{prev_gate}"}
-            if stage == "continuous" and rec.get("interval") not in {"equivalent", "noninferior"}:
-                return 3, {"status": "blocked", "reason": "continuous_interval_not_resolved"}
+                return 3, {
+                    "status": "blocked",
+                    "reason": f"prerequisite_not_passed:{prev_gate}",
+                }
+            if stage == "continuous" and rec.get("interval") not in {
+                "equivalent",
+                "noninferior",
+            }:
+                return 3, {
+                    "status": "blocked",
+                    "reason": "continuous_interval_not_resolved",
+                }
 
     if getattr(args, "resume", False):
         ledger_path = root / "ledger.sqlite"
@@ -290,7 +324,9 @@ def run_stage(
     return 0, {"status": "ready", "stage": stage, "machine": machine}
 
 
-def _prepare_metadata(root: Path, run_id: str, machine: str) -> tuple[int, dict[str, Any]]:
+def _prepare_metadata(
+    root: Path, run_id: str, machine: str
+) -> tuple[int, dict[str, Any]]:
     if machine == "mac":
         parent_path = root / "mac-transfer" / "parent.json"
         if not parent_path.is_file():
@@ -325,7 +361,9 @@ def _prepare_metadata(root: Path, run_id: str, machine: str) -> tuple[int, dict[
     }
 
 
-def _status_summary(root: Path, run_id: str, machine: str) -> tuple[int, dict[str, Any]]:
+def _status_summary(
+    root: Path, run_id: str, machine: str
+) -> tuple[int, dict[str, Any]]:
     receipts_dir = root / "receipts"
     gates: dict[str, str] = {}
     if receipts_dir.is_dir():
@@ -340,10 +378,77 @@ def _status_summary(root: Path, run_id: str, machine: str) -> tuple[int, dict[st
     }
 
 
-def _offline_check_placeholder(run_id: str) -> tuple[int, dict[str, Any]]:
-    return 0, {
-        "offline_ok": True,
+def _run_offline_check(run_id: str) -> tuple[int, dict[str, Any]]:
+    """Run full synthetic CPU pipeline checks (hash mismatch, context overflow, receipt, quota pause)."""
+    import tempfile
+    from .access import check_read
+    from .freeze import require_receipt
+    from .spans import fits
+    from .workspace import check_hash
+
+    checks: dict[str, bool] = {}
+    with tempfile.TemporaryDirectory(prefix=f"hy30-offline-{run_id}-") as tmp:
+        root = Path(tmp)
+        # 1. Hash mismatch rejected
+        sample = root / "ch.txt"
+        sample.write_bytes(b"synthetic-source")
+        try:
+            check_hash(sample, "0" * 64)
+            checks["hash_mismatch_rejected"] = False
+        except ValueError:
+            checks["hash_mismatch_rejected"] = True
+
+        # 2. Context overflow rejected
+        checks["context_overflow_rejected"] = not fits(3841, 8192) and fits(3840, 8192)
+
+        # 3. Closed receipt rejected
+        try:
+            require_receipt(
+                {"gate": "hybrid45", "freeze": "a", "status": "uncertain"},
+                "hybrid45",
+                "a",
+            )
+            checks["closed_receipt_rejected"] = False
+        except PermissionError:
+            checks["closed_receipt_rejected"] = True
+
+        # 4. Sealed continuous read denied
+        try:
+            check_read(BLOCKS[-1], 1000, "raw", None)
+            checks["sealed_read_denied"] = False
+        except PermissionError:
+            checks["sealed_read_denied"] = True
+
+        # 5. Quota pause preserved without auto-retry via fake runner + fake clock
+        fake_clock = [0.0]
+
+        def fake_branch(branch: str, _blk: Block, _seed: int) -> dict[str, Any]:
+            fake_clock[0] += 1.0
+            if branch == "T":
+                return {"status": "paused", "reason": "quota_pause_weekly"}
+            return {"status": "ok"}
+
+        with Ledger(root / "ledger.sqlite") as led:
+            paused = run_block_three_branches(
+                run_id=run_id,
+                machine="windows",
+                phase="hybrid45",
+                block=BLOCKS[2],
+                local=False,
+                seed=7,
+                ledger=led,
+                branch_exec=fake_branch,
+            )
+            checks["quota_pause_handled"] = (
+                paused["status"] == "incomplete"
+                and paused["branches"]["T"]["status"] == "paused"
+            )
+
+    offline_ok = all(checks.values())
+    return (0 if offline_ok else 3), {
+        "offline_ok": offline_ok,
         "run_id": run_id,
+        "checks": checks,
         "gpu_started": False,
         "agy_calls": 0,
         "sealed_reads": 0,
@@ -358,13 +463,17 @@ def dispatch(
 ) -> tuple[int, dict[str, Any]]:
     """Dispatch parsed CLI commands returning (exit_code, aggregate_summary)."""
     try:
-        base = Path(base_dir) if base_dir is not None else (Path(".tmp-bench") / "hy-mt3-30b")
+        base = (
+            Path(base_dir)
+            if base_dir is not None
+            else (Path(".tmp-bench") / "hy-mt3-30b")
+        )
         root = base / args.run
         cmd = args.command
         machine = getattr(args, "machine", "windows")
 
         if cmd == "offline-check":
-            return _offline_check_placeholder(args.run)
+            return _run_offline_check(args.run)
         if cmd == "prepare":
             return _prepare_metadata(root, args.run, machine)
         if cmd == "status":
@@ -375,7 +484,10 @@ def dispatch(
                 if rec_path.is_file():
                     rec = read_json(rec_path)
                     if rec.get("status") == "pass":
-                        return 3, {"status": "blocked", "reason": "stage_already_completed"}
+                        return 3, {
+                            "status": "blocked",
+                            "reason": "stage_already_completed",
+                        }
             return run_stage(args, run_root=root)
         if cmd in ("replay", "report"):
             try:
