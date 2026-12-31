@@ -16,9 +16,23 @@ from dich_truyen_agent.orchestrator.final_qa import (
 def test_defaults_use_two_chapter_batches_and_enforce_checked_last_region():
     assert DEFAULT_QA_BATCH_MAX_CHAPTERS == 2
     assert DEFAULT_QA_BATCH_MAX_CJK == DEFAULT_QA_BATCH_PAIR_MAX_CJK
-    chs = [{"chapter_id": i, "cjk": 2000, "is_note": False} for i in range(1, 6)]
-    batches = batch_easy_chapters_for_qa(chs)
-    assert [[c["chapter_id"] for c in b] for b in batches] == [[1, 2], [3, 4], [5]]
+    # Short chapters (3 * 1800 = 5400 <= 6000) merge the orphan tail into [3, 4, 5]
+    short_chs = [{"chapter_id": i, "cjk": 1800, "is_note": False} for i in range(1, 6)]
+    assert [
+        [c["chapter_id"] for c in b] for b in batch_easy_chapters_for_qa(short_chs)
+    ] == [
+        [1, 2],
+        [3, 4, 5],
+    ]
+    # Longer chapters (3 * 2500 = 7500 > 6000) keep [1, 2], [3, 4], [5]
+    long_chs = [{"chapter_id": i, "cjk": 2500, "is_note": False} for i in range(1, 6)]
+    assert [
+        [c["chapter_id"] for c in b] for b in batch_easy_chapters_for_qa(long_chs)
+    ] == [
+        [1, 2],
+        [3, 4],
+        [5],
+    ]
 
 
 def test_validate_bilingual_patch_with_meta_salvages_valid_lines_and_prevents_bracket_regression():

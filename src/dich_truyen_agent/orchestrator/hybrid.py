@@ -11,6 +11,7 @@ from .easy_prompt import (
     EASY_SAMPLING,
     describe_author_note_fidelity_issues,
     find_bracket_fidelity_bad_lines,
+    has_severe_bracket_collapse,
     is_runtime_author_note,
     plan_easy,
     render_easy_span,
@@ -1714,6 +1715,12 @@ class HybridTranslationPipeline:
                             cand_errs or note_errs,
                         )
                         return [], ch_repaired, ch_warnings, True, None
+            if not is_note and has_severe_bracket_collapse(chunk_raw, text):
+                logging.getLogger(__name__).warning(
+                    "Severe bracket collapse after local repair for chapter %s; escalating",
+                    cid,
+                )
+                return [], ch_repaired, ch_warnings, True, None
             if not ver.length_ratio_ok or ver.cjk_char_count > 0:
                 return [], ch_repaired, ch_warnings, True, None
             text, replaced = replace_residual_multiword_rejected_aliases(

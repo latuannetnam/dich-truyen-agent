@@ -41,6 +41,7 @@ from dich_truyen_agent.text_norm import (
 
 MAX_FINAL_QA_ROUNDS = 2
 DEFAULT_QA_BATCH_MAX_CHAPTERS = 2
+DEFAULT_QA_TAIL_MERGE_MAX_CJK = 6_000
 DEFAULT_QA_BATCH_PAIR_MAX_CJK = 6_800
 DEFAULT_QA_BATCH_TRIPLE_MAX_CJK = 7_500
 DEFAULT_QA_BATCH_MAX_CJK = DEFAULT_QA_BATCH_PAIR_MAX_CJK
@@ -638,6 +639,16 @@ def batch_easy_chapters_for_qa(
         if int(moved.get("cjk", 0)) + int(batches[-1][0].get("cjk", 0)) <= eff_pair_max:
             batches[-2].pop()
             batches[-1].insert(0, moved)
+    # Short-chapter tail merge: [..., 2, 1] -> [..., 3] when combined <= 6,000 CJK
+    if (
+        max_chapters == 2
+        and len(batches) >= 2
+        and len(batches[-1]) == 1
+        and len(batches[-2]) == 2
+    ):
+        tail_cjk = sum(max(0, int(c.get("cjk", 0))) for c in batches[-2] + batches[-1])
+        if tail_cjk <= DEFAULT_QA_TAIL_MERGE_MAX_CJK:
+            batches[-2].extend(batches.pop())
     return batches
 
 

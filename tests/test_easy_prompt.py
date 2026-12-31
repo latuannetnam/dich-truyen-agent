@@ -329,3 +329,20 @@ def test_find_bracket_fidelity_bad_lines_detects_cjk_bracket_count_and_number():
     )
     assert len(bad_miss) == 1
     assert bad_miss[0]["line"] == 1
+
+
+def test_has_severe_bracket_collapse_thresholds():
+    from dich_truyen_agent.orchestrator.easy_prompt import has_severe_bracket_collapse
+
+    raw_10 = "".join(f"【提示{i}】" for i in range(10))
+    raw_20 = "".join(f"【提示{i}】" for i in range(20))
+    raw_58 = "".join(f"【提示{i}】" for i in range(58))
+    vi = lambda n: "".join(f"[TB {i}]" for i in range(n))  # noqa: E731
+
+    assert has_severe_bracket_collapse(raw_10, vi(10)) is False
+    assert has_severe_bracket_collapse(raw_10, vi(9)) is False
+    assert has_severe_bracket_collapse(raw_20, vi(18)) is False  # 2/20 = 10%
+    assert has_severe_bracket_collapse(raw_10, vi(8)) is True  # 2/10 = 20%
+    assert has_severe_bracket_collapse(raw_58, vi(55)) is True  # 3 missing
+    assert has_severe_bracket_collapse(raw_58, vi(20)) is True  # 38 missing
+    assert has_severe_bracket_collapse("普通正文。", "Đoạn văn thường.") is False

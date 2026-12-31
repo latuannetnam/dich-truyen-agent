@@ -422,6 +422,16 @@ def find_bracket_fidelity_bad_lines(
     return bad
 
 
+def has_severe_bracket_collapse(raw_span: str, vi_text: str) -> bool:
+    """Return True when a local draft collapses multiple 【…】 pairs (line-merge/truncation)."""
+    src_count = len(_SRC_BK_EXTRACT_RE.findall(raw_span or ""))
+    if src_count == 0:
+        return False
+    tgt_count = len(_TGT_BK_EXTRACT_RE.findall(vi_text or ""))
+    missing = src_count - tgt_count
+    return missing >= 2 and (missing >= 3 or (missing / src_count) > 0.15)
+
+
 def _bracket_depth_balanced(text: str) -> bool:
     depth = 0
     for ch in text:
