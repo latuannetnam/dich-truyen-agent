@@ -1,0 +1,435 @@
+"""BenchPipeline: explicit Hy-MT3 hooks, strict local_only cloud blocking, and D/L capture."""
+
+from __future__ import annotations
+
+from hashlib import sha256
+from typing import Any
+
+from dich_truyen_agent.orchestrator.hybrid import HybridTranslationPipeline
+from dich_truyen_agent.orchestrator.runners.llama_server import LocalCompletionResult
+
+from .prompt import build_t_prompt, render_note_repair
+from .runtime import sampler as branch_sampler
+from .spans import (
+    INITIAL_H3_CAP_CJK,
+    MAX_OUTPUT_TOKENS,
+    fit_span_prompt,
+    generate_span_with_single_split,
+    plan_t_spans,
+)
+
+
+def _sha256_text(text: str) -> str:
+    return sha256((text or "").encode("utf-8")).hexdigest()
+
+
+class BenchPipeline(HybridTranslationPipeline):
+    """Benchmark subclass isolating local G/T translation and recording D/L/H0 lineage."""
+
+    def __init__(
+        self,
+        *,
+        local_only: bool,
+        profile: dict[str, Any] | None = None,
+        capture: Any = None,
+        **kwargs: Any,
+    ) -> None:
+        self.profile = dict(profile or {})
+        self.capture = capture
+        if local_only:
+            kwargs["agy_runner"] = None
+            kwargs["streaming_qa_coordinator"] = None
+            kwargs["easy_monitor_runner"] = None
+        super().__init__(**kwargs)
+        self.local_only = bool(local_only)
+        if self.local_only:
+            self.easy_monitor_runner = None
+        self._last_promoted_hashes: dict[int, str] = {}
+
+    def _emit(self, event: str, payload: dict[str, Any]) -> None:
+        if callable(self.capture):
+            self.capture(event, payload)
+
+    def _is_t_branch(self) -> bool:
+        return self.profile.get("branch") == "T"
+
+    def _effective_sampler(self) -> dict[str, Any]:
+        if isinstance(self.profile.get("sampler"), dict):
+            return dict(self.profile["sampler"])
+        return branch_sampler(self.profile.get("branch", "G"))
+
+    # --- Strict cloud blocks when local_only=True ---
+
+    def _translate_full_chapter_via_agy(self, **kwargs: Any):
+        if self.local_only:
+            return False, {
+                "status": "blocked",
+                "phase": "translate",
+                "error_code": "missing_local",
+            }
+        return super()._translate_full_chapter_via_agy(**kwargs)
+
+    def _escalate_chunk_to_agy(self, *args: Any, **kwargs: Any):
+        if self.local_only:
+            return "", None, {
+                "status": "blocked",
+                "phase": "translate",
+                "error_code": "missing_local",
+            }
+        return super()._escalate_chunk_to_agy(*args, **kwargs)
+
+    def _maybe_mine_window(self, *args: Any, **kwargs: Any):
+        if self.local_only:
+            return None
+        return super()._maybe_mine_window(*args, **kwargs)
+
+    # --- T branch planning / continuation / generation / note retry ---
+
+    def _plan_easy_spans(
+        self,
+        *,
+        cid: int,
+        raw_text: str,
+        prompt_ctx: dict[str, Any],
+        slot: int,
+    ) -> list[dict[str, Any]]:
+        if not self._is_t_branch():
+            return super()._plan_easy_spans(
+                cid=cid, raw_text=raw_text, prompt_ctx=prompt_ctx, slot=slot
+            )
+        cap = int(self.profile.get("cap") or INITIAL_H3_CAP_CJK)
+        planned = plan_t_spans(raw_text, cap_cjk=cap, local_only=self.local_only)
+        if planned["status"] != "local":
+            return [{"route": "agy", "reason": planned["reason"], "span": (0, len(raw_text))}]
+        mode = str(self.profile.get("mode") or "H3")
+        t_slot = int(self.profile.get("slot") or slot)
+        count_fn = self.profile.get("count_prompt")
+        out: list[dict[str, Any]] = []
+        for idx, (lo, hi) in enumerate(planned["spans"]):
+            span_raw = raw_text[lo:hi]
+            if callable(count_fn) and idx == 0:
+                fitted = fit_span_prompt(
+                    mode=mode,
+                    raw_span=span_raw,
+                    chapter_ctx=prompt_ctx.get("glossary") or {},
+                    style=prompt_ctx.get("style") or {},
+                    tail=str(prompt_ctx.get("tail") or ""),
+                    slot=t_slot,
+                    count_prompt=count_fn,
+                    note=bool(prompt_ctx.get("note", False)),
+                    previous_note=bool(prompt_ctx.get("prev_is_note", False)),
+                )
+                if not fitted["fits"]:
+                    return [
+                        {
+                            "route": "agy",
+                            "reason": fitted.get("reason", "needs_smaller_span"),
+                            "span": (lo, hi),
+                        }
+                    ]
+                messages = fitted["messages"]
+            else:
+                messages, _meta = build_t_prompt(
+                    mode,
+                    span_raw,
+                    prompt_ctx.get("glossary") or {},
+                    prompt_ctx.get("style") or {},
+                    str(prompt_ctx.get("tail") or ""),
+                    note=bool(prompt_ctx.get("note", False)),
+                    previous_note=bool(prompt_ctx.get("prev_is_note", False)),
+                )
+            out.append(
+                {
+                    "route": "local",
+                    "span": (lo, hi),
+                    "messages": messages,
+                    "max_tokens": MAX_OUTPUT_TOKENS,
+                    "raw_text_full": raw_text,
+                    "prompt_ctx": prompt_ctx,
+                }
+            )
+        return out
+
+    def _render_easy_continuation(
+        self,
+        *,
+        chunk_raw: str,
+        cid: int,
+        prompt_ctx: dict[str, Any],
+        prev_chunk_vi: str,
+        slot: int,
+        span_plan: dict[str, Any],
+    ) -> dict[str, Any]:
+        if not self._is_t_branch():
+            return super()._render_easy_continuation(
+                chunk_raw=chunk_raw,
+                cid=cid,
+                prompt_ctx=prompt_ctx,
+                prev_chunk_vi=prev_chunk_vi,
+                slot=slot,
+                span_plan=span_plan,
+            )
+        mode = str(self.profile.get("mode") or "H3")
+        t_slot = int(self.profile.get("slot") or slot)
+        count_fn = self.profile.get("count_prompt")
+        if callable(count_fn):
+            fitted = fit_span_prompt(
+                mode=mode,
+                raw_span=chunk_raw,
+                chapter_ctx=prompt_ctx.get("glossary") or {},
+                style=prompt_ctx.get("style") or {},
+                tail=str(prompt_ctx.get("tail") or ""),
+                slot=t_slot,
+                count_prompt=count_fn,
+                note=bool(prompt_ctx.get("note", False)),
+                previous_note=bool(prompt_ctx.get("prev_is_note", False)),
+                continuation=True,
+                prev_chunk_vi=prev_chunk_vi,
+            )
+            if not fitted["fits"]:
+                return {"route": "agy", "reason": fitted.get("reason", "needs_smaller_span")}
+            messages = fitted["messages"]
+        else:
+            messages, _meta = build_t_prompt(
+                mode,
+                chunk_raw,
+                prompt_ctx.get("glossary") or {},
+                prompt_ctx.get("style") or {},
+                "",
+                note=bool(prompt_ctx.get("note", False)),
+                previous_note=bool(prompt_ctx.get("prev_is_note", False)),
+                continuation=True,
+                prev_chunk_vi=prev_chunk_vi,
+            )
+        return {
+            "route": "local",
+            "span": span_plan["span"],
+            "messages": messages,
+            "max_tokens": MAX_OUTPUT_TOKENS,
+            "raw_text_full": span_plan.get("raw_text_full", chunk_raw),
+            "prompt_ctx": prompt_ctx,
+        }
+
+    def _generate_easy_span(
+        self,
+        *,
+        cid: int,
+        active_plan: dict[str, Any],
+        chunk_raw: str,
+        is_cont: bool,
+        is_note: bool,
+        style_data: dict[str, Any],
+        ctx_chunk: Any,
+        prev_tail: str,
+    ) -> tuple[Any, dict[str, Any] | None]:
+        if not self._is_t_branch():
+            return super()._generate_easy_span(
+                cid=cid,
+                active_plan=active_plan,
+                chunk_raw=chunk_raw,
+                is_cont=is_cont,
+                is_note=is_note,
+                style_data=style_data,
+                ctx_chunk=ctx_chunk,
+                prev_tail=prev_tail,
+            )
+        samp = self._effective_sampler()
+        mode = str(self.profile.get("mode") or "H3")
+        seed = self.profile.get("seed")
+        span = active_plan.get("span") or (0, len(chunk_raw))
+        full_raw = active_plan.get("raw_text_full") or chunk_raw
+        prompt_ctx = active_plan.get("prompt_ctx") or {}
+        stop_holder: list[dict[str, Any]] = []
+        last_res: list[LocalCompletionResult] = []
+
+        def _gen(sub_span: tuple[int, int], sub_tail: str) -> dict[str, Any]:
+            if sub_span == span and not last_res:
+                msgs = active_plan["messages"]
+            else:
+                sub_raw = full_raw[sub_span[0] : sub_span[1]]
+                msgs, _meta = build_t_prompt(
+                    mode,
+                    sub_raw,
+                    ctx_chunk,
+                    style_data,
+                    "" if is_cont else sub_tail,
+                    note=is_note,
+                    previous_note=bool(prompt_ctx.get("prev_is_note", False)),
+                    continuation=is_cont or (sub_span != span and sub_span[0] > span[0]),
+                    prev_chunk_vi=sub_tail,
+                )
+            res, stop = self._call_local_with_crash_breaker(
+                lambda m=msgs: self.llama_runner._chat_complete(  # noqa: SLF001
+                    m,
+                    max_tokens=MAX_OUTPUT_TOKENS,
+                    temperature=samp["temperature"],
+                    top_p=samp["top_p"],
+                    top_k=samp["top_k"],
+                    min_p=samp["min_p"],
+                    repeat_penalty=samp.get("repeat_penalty"),
+                    seed=seed,
+                    cache_prompt=True,
+                    logit_bias=self.llama_runner._ensure_cjk_logit_bias(),  # noqa: SLF001
+                )
+            )
+            if stop is not None:
+                stop_holder.append(stop)
+                return {
+                    "content": "",
+                    "finish_reason": "error",
+                    "truncated": False,
+                    "completion_tokens": 0,
+                }
+            last_res.append(res)
+            return {
+                "content": res.content,
+                "finish_reason": res.finish_reason,
+                "truncated": res.truncated,
+                "completion_tokens": res.completion_tokens,
+            }
+
+        outcome = generate_span_with_single_split(
+            full_raw, span, _gen, initial_tail=prev_tail
+        )
+        if stop_holder:
+            return None, stop_holder[0]
+        if outcome["status"] != "ok":
+            return None, {
+                "status": "blocked",
+                "phase": "translate",
+                "error_code": "missing_local",
+                "error_message": outcome.get("reason", "truncated_span"),
+            }
+        # Combine attempt telemetry while preserving the spliced content.
+        combined_prompt = sum(r.prompt_tokens for r in last_res)
+        combined_completion = sum(r.completion_tokens for r in last_res)
+        combined_wall = round(sum(r.wall_seconds for r in last_res), 3)
+        base = last_res[-1]
+        merged = LocalCompletionResult(
+            content=outcome["text"],
+            wall_seconds=combined_wall,
+            prompt_tokens=combined_prompt,
+            completion_tokens=combined_completion,
+            decode_tok_per_s=base.decode_tok_per_s,
+            draft_total=sum(r.draft_total for r in last_res),
+            draft_accepted=sum(r.draft_accepted for r in last_res),
+            cached_tokens=sum(r.cached_tokens for r in last_res),
+            raw_usage=dict(base.raw_usage),
+            finish_reason=base.finish_reason,
+            truncated=False,
+            requested_max_tokens=MAX_OUTPUT_TOKENS,
+        )
+        self._emit(
+            "t_span_attempts",
+            {
+                "chapter_id": cid,
+                "span": list(span),
+                "split_used": bool(outcome["split_used"]),
+                "attempt_count": len(outcome["attempts"]),
+            },
+        )
+        return merged, None
+
+    def _retry_easy_note(
+        self,
+        *,
+        cid: int,
+        chunk_raw: str,
+        note_guidance: str,
+        style_data: dict[str, Any],
+        ctx_chunk: Any,
+    ) -> tuple[Any, dict[str, Any] | None]:
+        if not self._is_t_branch():
+            return super()._retry_easy_note(
+                cid=cid,
+                chunk_raw=chunk_raw,
+                note_guidance=note_guidance,
+                style_data=style_data,
+                ctx_chunk=ctx_chunk,
+            )
+        samp = self._effective_sampler()
+        seed = self.profile.get("seed")
+        msgs = render_note_repair(chunk_raw, note_guidance, (), style_data)
+        return self._call_local_with_crash_breaker(
+            lambda m=msgs: self.llama_runner._chat_complete(  # noqa: SLF001
+                m,
+                max_tokens=MAX_OUTPUT_TOKENS,
+                temperature=samp["temperature"],
+                top_p=samp["top_p"],
+                top_k=samp["top_k"],
+                min_p=samp["min_p"],
+                repeat_penalty=samp.get("repeat_penalty"),
+                seed=seed,
+                cache_prompt=True,
+                logit_bias=self.llama_runner._ensure_cjk_logit_bias(),  # noqa: SLF001
+            )
+        )
+
+    # --- D / L / H0 capture hooks ---
+
+    def _on_easy_span_draft(
+        self,
+        *,
+        cid: int,
+        span_idx: int,
+        span: tuple[int, int],
+        text: str,
+        prev_span_repaired: bool,
+    ) -> None:
+        stage = "D_mixed_tail" if prev_span_repaired else "D"
+        self._emit(
+            "draft",
+            {
+                "chapter_id": cid,
+                "span_idx": span_idx,
+                "span": list(span),
+                "stage": stage,
+                "mixed_tail": bool(prev_span_repaired),
+                "sha256": _sha256_text(text),
+                "text": text,
+            },
+        )
+
+    def _on_easy_span_repaired(
+        self,
+        *,
+        cid: int,
+        span_idx: int,
+        span: tuple[int, int],
+        text: str,
+        kind: str,
+        applied: bool,
+    ) -> None:
+        self._emit(
+            "repair",
+            {
+                "chapter_id": cid,
+                "span_idx": span_idx,
+                "span": list(span),
+                "kind": kind,
+                "applied": bool(applied),
+                "sha256": _sha256_text(text),
+                "text": text,
+            },
+        )
+
+    def _on_easy_chapter_promoted(
+        self,
+        *,
+        cid: int,
+        text: str,
+        prom_hash: str,
+        is_note: bool,
+    ) -> None:
+        self._last_promoted_hashes[int(cid)] = prom_hash
+        stage = "L" if self.local_only else "H0"
+        self._emit(
+            "promoted",
+            {
+                "chapter_id": cid,
+                "stage": stage,
+                "is_note": bool(is_note),
+                "sha256": prom_hash,
+                "text": text,
+            },
+        )

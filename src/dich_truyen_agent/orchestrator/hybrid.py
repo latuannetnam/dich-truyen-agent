@@ -1450,6 +1450,118 @@ class HybridTranslationPipeline:
         except Exception:
             self.hs["glossary_windows_mined"]["warnings"] += 1
 
+    def _plan_easy_spans(
+        self,
+        *,
+        cid: int,
+        raw_text: str,
+        prompt_ctx: dict[str, Any],
+        slot: int,
+    ) -> list[dict[str, Any]]:
+        return plan_easy(raw_text, cid, prompt_ctx, slot)
+
+    def _render_easy_continuation(
+        self,
+        *,
+        chunk_raw: str,
+        cid: int,
+        prompt_ctx: dict[str, Any],
+        prev_chunk_vi: str,
+        slot: int,
+        span_plan: dict[str, Any],
+    ) -> dict[str, Any]:
+        return render_easy_span(
+            raw_span=chunk_raw,
+            chapter=cid,
+            context=prompt_ctx,
+            continuation=True,
+            continuation_tail=prev_chunk_vi,
+            slot=slot,
+        )
+
+    def _generate_easy_span(
+        self,
+        *,
+        cid: int,
+        active_plan: dict[str, Any],
+        chunk_raw: str,
+        is_cont: bool,
+        is_note: bool,
+        style_data: dict[str, Any],
+        ctx_chunk: GlossaryContext,
+        prev_tail: str,
+    ) -> tuple[Any, dict[str, Any] | None]:
+        return self._call_local_with_crash_breaker(
+            lambda msgs=active_plan["messages"], mt=active_plan["max_tokens"]: (
+                self.llama_runner._chat_complete(  # noqa: SLF001
+                    msgs,
+                    max_tokens=min(12288, max(512, int(mt))),
+                    temperature=EASY_SAMPLING["temperature"],
+                    top_p=EASY_SAMPLING["top_p"],
+                    top_k=EASY_SAMPLING["top_k"],
+                    min_p=EASY_SAMPLING["min_p"],
+                    cache_prompt=True,
+                    logit_bias=self.llama_runner._ensure_cjk_logit_bias(),  # noqa: SLF001
+                )
+            )
+        )
+
+    def _retry_easy_note(
+        self,
+        *,
+        cid: int,
+        chunk_raw: str,
+        note_guidance: str,
+        style_data: dict[str, Any],
+        ctx_chunk: GlossaryContext,
+    ) -> tuple[Any, dict[str, Any] | None]:
+        retry_prompt_raw = (
+            f"{chunk_raw}\n\n"
+            f"[YÊU CẦU SỬA LỖI BẮT BUỘC — KHÔNG DỊCH DÒNG NÀY]: {note_guidance}"
+        )
+        return self._call_local_with_crash_breaker(
+            lambda rt=retry_prompt_raw: self.llama_runner.translate_text(
+                chapter_id=cid,
+                style_data=style_data,
+                glossary_context_text=_format_local_glossary_compact(ctx_chunk),
+                prev_tail_text="",
+                raw_text=rt,
+            )
+        )
+
+    def _on_easy_span_draft(
+        self,
+        *,
+        cid: int,
+        span_idx: int,
+        span: tuple[int, int],
+        text: str,
+        prev_span_repaired: bool,
+    ) -> None:
+        return None
+
+    def _on_easy_span_repaired(
+        self,
+        *,
+        cid: int,
+        span_idx: int,
+        span: tuple[int, int],
+        text: str,
+        kind: str,
+        applied: bool,
+    ) -> None:
+        return None
+
+    def _on_easy_chapter_promoted(
+        self,
+        *,
+        cid: int,
+        text: str,
+        prom_hash: str,
+        is_note: bool,
+    ) -> None:
+        return None
+
     def _easy_ranges(
         self,
         *,
@@ -1490,7 +1602,12 @@ class HybridTranslationPipeline:
             "observed_slot": slot,
             "overrides": overrides,
         }
-        plans = plan_easy(raw_text, cid, prompt_ctx, slot)
+        plans = self._plan_easy_spans(
+            cid=cid,
+            raw_text=raw_text,
+            prompt_ctx=prompt_ctx,
+            slot=slot,
+        )
         if any(p["route"] == "agy" for p in plans):
             return [], 0, [], True, None
 
@@ -1499,6 +1616,7 @@ class HybridTranslationPipeline:
         ch_warnings: list[dict[str, str]] = []
         is_chunked = len(plans) > 1
         prev_chunk_vi = ""
+        prev_span_repaired = False
 
         for idx, span_plan in enumerate(plans):
             self.hs["local_chunks"]["total"] += 1
@@ -1507,30 +1625,29 @@ class HybridTranslationPipeline:
             is_cont = idx > 0
             active_plan = span_plan
             if is_cont:
-                active_plan = render_easy_span(
-                    raw_span=chunk_raw,
-                    chapter=cid,
-                    context=prompt_ctx,
-                    continuation=True,
-                    continuation_tail=prev_chunk_vi,
+                active_plan = self._render_easy_continuation(
+                    chunk_raw=chunk_raw,
+                    cid=cid,
+                    prompt_ctx=prompt_ctx,
+                    prev_chunk_vi=prev_chunk_vi,
                     slot=slot,
+                    span_plan=span_plan,
                 )
                 if active_plan["route"] != "local":
                     return [], ch_repaired, ch_warnings, True, None
 
-            res, stop = self._call_local_with_crash_breaker(
-                lambda msgs=active_plan["messages"], mt=active_plan["max_tokens"]: (
-                    self.llama_runner._chat_complete(  # noqa: SLF001
-                        msgs,
-                        max_tokens=min(12288, max(512, int(mt))),
-                        temperature=EASY_SAMPLING["temperature"],
-                        top_p=EASY_SAMPLING["top_p"],
-                        top_k=EASY_SAMPLING["top_k"],
-                        min_p=EASY_SAMPLING["min_p"],
-                        cache_prompt=True,
-                        logit_bias=self.llama_runner._ensure_cjk_logit_bias(),  # noqa: SLF001
-                    )
-                )
+            ctx_chunk = build_chapter_glossary_context(
+                self.workspace_root, cid, chunk_raw
+            )
+            res, stop = self._generate_easy_span(
+                cid=cid,
+                active_plan=active_plan,
+                chunk_raw=chunk_raw,
+                is_cont=is_cont,
+                is_note=is_note,
+                style_data=style_data,
+                ctx_chunk=ctx_chunk,
+                prev_tail=prev_chunk_vi if is_cont else prev_tail_chapter,
             )
             if stop is not None:
                 return [], ch_repaired, ch_warnings, False, stop
@@ -1542,15 +1659,19 @@ class HybridTranslationPipeline:
             raw_piece = (
                 cont_leak_re.sub("", res.content or "") if is_cont else res.content
             )
-            ctx_chunk = build_chapter_glossary_context(
-                self.workspace_root, cid, chunk_raw
-            )
             text = self._postprocess_chunk_text(
                 raw_piece,
                 chapter_id=cid,
                 is_continuation=is_cont,
                 ctx=ctx_chunk,
                 raw_text=chunk_raw,
+            )
+            self._on_easy_span_draft(
+                cid=cid,
+                span_idx=idx,
+                span=(int(s_start), int(s_end)),
+                text=text,
+                prev_span_repaired=prev_span_repaired,
             )
             ver = verify_chunk_translation(
                 chunk_raw,
@@ -1624,15 +1745,17 @@ class HybridTranslationPipeline:
                 self._record_local_invocation(
                     chapter_id=cid, subphase="local_repair", res=rep_res
                 )
+                span_was_repaired = False
                 if patches:
-                    text = _apply_line_patches(text, patches)
-                    text = self._postprocess_chunk_text(
-                        text,
+                    candidate_text = _apply_line_patches(text, patches)
+                    candidate_text = self._postprocess_chunk_text(
+                        candidate_text,
                         chapter_id=cid,
                         is_continuation=is_cont,
                         ctx=ctx_chunk,
                         raw_text=chunk_raw,
                     )
+                    text = candidate_text
                     ver = verify_chunk_translation(
                         chunk_raw,
                         text,
@@ -1646,12 +1769,22 @@ class HybridTranslationPipeline:
                         if is_note
                         else not find_bracket_fidelity_bad_lines(chunk_raw, text)
                     )
+                    span_was_repaired = True
                     if (
                         ver.ok or _is_adherence_acceptable(ver, after_repair=True)
                     ) and bracket_ok_after:
                         self.hs["local_surgical_repairs"]["succeeded"] += 1
                         self.hs["local_chunks"]["repaired"] += 1
                         ch_repaired += 1
+                self._on_easy_span_repaired(
+                    cid=cid,
+                    span_idx=idx,
+                    span=(int(s_start), int(s_end)),
+                    text=text,
+                    kind="json_patch",
+                    applied=span_was_repaired,
+                )
+                prev_span_repaired = prev_span_repaired or span_was_repaired
 
             if is_note and not is_chunked:
                 note_errs, note_guidance = describe_author_note_fidelity_issues(
@@ -1659,20 +1792,12 @@ class HybridTranslationPipeline:
                 )
                 if note_errs:
                     self.hs["local_surgical_repairs"]["attempted"] += 1
-                    retry_prompt_raw = (
-                        f"{chunk_raw}\n\n"
-                        f"[YÊU CẦU SỬA LỖI BẮT BUỘC — KHÔNG DỊCH DÒNG NÀY]: {note_guidance}"
-                    )
-                    rep_note_out, stop = self._call_local_with_crash_breaker(
-                        lambda rt=retry_prompt_raw: self.llama_runner.translate_text(
-                            chapter_id=cid,
-                            style_data=style_data,
-                            glossary_context_text=_format_local_glossary_compact(
-                                ctx_chunk
-                            ),
-                            prev_tail_text="",
-                            raw_text=rt,
-                        )
+                    rep_note_out, stop = self._retry_easy_note(
+                        cid=cid,
+                        chunk_raw=chunk_raw,
+                        note_guidance=note_guidance,
+                        style_data=style_data,
+                        ctx_chunk=ctx_chunk,
                     )
                     if stop is not None:
                         return [], ch_repaired, ch_warnings, False, stop
@@ -3057,6 +3182,12 @@ class HybridTranslationPipeline:
                                 atomic_write_text(
                                     prov_path,
                                     json.dumps(prov_data, indent=2, sort_keys=True),
+                                )
+                                self._on_easy_chapter_promoted(
+                                    cid=cid,
+                                    text=canonical_chapter_text(joined, cid),
+                                    prom_hash=prom_hash,
+                                    is_note=bool(is_easy_note),
                                 )
                                 self._prev_easy_was_note = bool(is_easy_note)
                                 if self.streaming_qa_coordinator is not None:
