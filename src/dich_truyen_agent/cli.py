@@ -1244,7 +1244,10 @@ def run_orchestrate(args: argparse.Namespace) -> Any:
                 easy_overrides["engine"] = "auto"
             if getattr(args, "hybrid_quality_profile", None) is not None:
                 easy_overrides["hybrid_quality_profile"] = args.hybrid_quality_profile
-            elif hybrid_cfg.get("hybrid_quality_profile") == "easy":
+            elif hybrid_cfg.get("hybrid_quality_profile") == "easy" and (
+                hybrid_cfg.get("engine") != "agy"
+                or hybrid_cfg.get("hybrid_quality_profile_explicit")
+            ):
                 easy_overrides["hybrid_quality_profile"] = "easy"
             if getattr(args, "hybrid_qa_mode", None) is not None:
                 easy_overrides["qa_mode"] = args.hybrid_qa_mode

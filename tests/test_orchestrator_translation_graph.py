@@ -466,6 +466,7 @@ def test_translate_node_uses_warm_stream_session_reuses_same_model_and_rotates_o
         escalation_model="gemini-4-neon-medium",
         translation_model="gemini-4-hydrogen-low",
         seed_chapters=2,
+        engine="agy",
     )
     gr = GraphRunner(fix.ops, FakeStreamRunner(), config)
     outcome = gr.run()
@@ -563,6 +564,7 @@ def test_translate_node_quota_fault_mid_batch_releases_attempt_and_closes_sessio
         stop_after="translate",
         batch_size=5,
         quota_auto_wait_5h=True,
+        engine="agy",
     )
     gr = GraphRunner(fix.ops, FakeRunner(), config)
     outcome = gr.run()
@@ -849,6 +851,7 @@ def test_translate_node_adaptive_budget_session_glossary_and_warm_null_inputs(
             stop_after="translate",
             batch_size=None,
             seed_chapters=0,
+            engine="agy",
         )
         gr = GraphRunner(fix.ops, AdaptiveFakeRunner(), config)
         outcome = gr.run()
@@ -1026,6 +1029,7 @@ def test_translate_node_delta_glossary_on_warm_turn_and_retry_fallback_reset(
         stop_after="translate",
         batch_size=None,
         seed_chapters=0,
+        engine="agy",
     )
     gr = GraphRunner(fix.ops, DeltaRetryRunner(), config)
     outcome = gr.run()
@@ -1204,6 +1208,7 @@ def test_translate_node_mid_session_quota_probe_keeps_healthy_session_open_and_c
         quota_floor_5h=0.10,
         quota_floor_weekly=0.10,
         quota_auto_wait_5h=False,
+        engine="agy",
     )
     gr = GraphRunner(fix.ops, ProbeRunner(), config, quota_guard=guard)
     outcome = gr.run()
@@ -1622,6 +1627,7 @@ def test_translate_node_surgical_repairs_cjk_residue_and_keeps_warm_session(
         stop_after="translate",
         batch_size=2,
         seed_chapters=0,
+        engine="agy",
     )
     gr = GraphRunner(fix.ops, CjkSurgicalRunner(), config)
     outcome = gr.run()
@@ -1793,6 +1799,7 @@ def test_translate_node_surgical_repairs_glossary_conflict_and_alias_in_one_turn
         stop_after="translate",
         batch_size=None,
         seed_chapters=0,
+        engine="agy",
     )
     gr = GraphRunner(fix.ops, CombinedRunner(), config)
     outcome = gr.run()
@@ -1913,6 +1920,7 @@ def test_translate_node_surgical_repairs_glossary_only_without_cjk_residue(
         stop_after="translate",
         batch_size=None,
         seed_chapters=0,
+        engine="agy",
     )
     gr = GraphRunner(fix.ops, GlossaryOnlyRunner(), config)
     outcome = gr.run()
@@ -2002,6 +2010,7 @@ def test_translate_node_reconciles_yaml_only_conflict_without_llm_turn(
         stop_after="translate",
         batch_size=None,
         seed_chapters=0,
+        engine="agy",
     )
     gr = GraphRunner(fix.ops, YamlOnlyRunner(), config)
     outcome = gr.run()
@@ -2141,6 +2150,7 @@ def test_translate_node_rejects_malformed_or_out_of_scope_surgical_patch(
         stop_after="translate",
         batch_size=None,
         seed_chapters=0,
+        engine="agy",
     )
     gr = GraphRunner(fix.ops, BadPatchRunner(), config)
     outcome = gr.run()
@@ -2249,6 +2259,7 @@ def test_translate_node_escalates_without_surgical_repair_when_length_ratio_fail
         stop_after="translate",
         batch_size=None,
         seed_chapters=0,
+        engine="agy",
     )
     gr = GraphRunner(fix.ops, LengthFailRunner(), config)
     outcome = gr.run()
@@ -2347,6 +2358,7 @@ def test_translate_node_scandir_guard_catches_sneaky_translation_mutation(
         stop_after="translate",
         batch_size=None,
         seed_chapters=0,
+        engine="agy",
     )
     gr = GraphRunner(fix.ops, SneakyRunner(), config)
     outcome = gr.run()
@@ -2555,6 +2567,7 @@ def test_translate_node_escalates_when_surgical_patch_leaves_conflicted_phrase_i
         translation_model="gemini-4-hydrogen-medium",
         escalation_model="gemini-4-neon-medium",
         fallback_model="claude-sonnet-5-5-medium",
+        engine="agy",
     )
     gr = GraphRunner(fix.ops, IncompletePatchRunner(), config)
     outcome = gr.run()
@@ -2727,6 +2740,7 @@ def test_translate_node_aborts_without_reconcile_when_rejected_alias_has_no_line
         translation_model="gemini-4-hydrogen-medium",
         escalation_model="gemini-4-neon-medium",
         fallback_model="claude-sonnet-5-5-medium",
+        engine="agy",
     )
     gr = GraphRunner(fix.ops, AliasNoLineRunner(), config)
     outcome = gr.run()

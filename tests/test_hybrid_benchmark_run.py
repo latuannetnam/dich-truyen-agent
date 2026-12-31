@@ -59,6 +59,7 @@ def test_observer_does_not_change_legacy_prompt_or_route(tmp_path, monkeypatch):
         seed_chapters=0,
         hybrid_glossary_mode="off",
         stop_after="translate",
+        hybrid_quality_profile="legacy",
     )
     prompts = []
 
@@ -103,6 +104,7 @@ def test_mixed_tail_and_replay_are_isolated(tmp_path, monkeypatch, recover):
         seed_chapters=0,
         hybrid_glossary_mode="off",
         stop_after="translate",
+        hybrid_quality_profile="legacy",
     )
     observer = run.StageCollector(ws, "kiem-lai")
     tails = []
@@ -475,6 +477,7 @@ def test_repeated_repair_crash_never_promotes(tmp_path, monkeypatch, route):
         seed_chapters=0,
         hybrid_glossary_mode="off",
         stop_after="translate",
+        hybrid_quality_profile="legacy",
     )
     bad = "# Chương 1: Mở\n\n" + "Trần Bình An 走. " + "Hắn bước đi. " * 40
 

@@ -263,6 +263,7 @@ def test_circuit_breaker_pauses_after_3_consecutive_crashes(tmp_path: Path) -> N
         seed_chapters=0,
         hybrid_glossary_mode="off",
         stop_after="translate",
+        hybrid_quality_profile="legacy",
     )
     mgr = _FakeManager()
 
@@ -291,6 +292,7 @@ def test_local_single_shot_and_surgical_repair_promotes_without_agy(
         seed_chapters=0,
         hybrid_glossary_mode="off",
         stop_after="translate",
+        hybrid_quality_profile="legacy",
     )
     mgr = _FakeManager()
     local = _FakeLocalRunner(
@@ -325,6 +327,7 @@ def test_chunk_escalation_uses_lazy_warm_hydrogen_session(tmp_path: Path) -> Non
         seed_chapters=0,
         hybrid_glossary_mode="off",
         stop_after="translate",
+        hybrid_quality_profile="legacy",
     )
     calls = {"n": 0}
 
@@ -401,6 +404,7 @@ def test_5h_quota_floor_continues_premined_local_chapter_then_waits_for_agy(
         hybrid_glossary_mode="agy",
         hybrid_glossary_window_chapters=1,
         stop_after="translate",
+        hybrid_quality_profile="legacy",
     )
     run_dir = ws / "reports" / "runs" / cfg.run_id
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -461,6 +465,7 @@ def test_rejected_alias_is_not_accepted_and_escalates(tmp_path: Path) -> None:
         seed_chapters=0,
         hybrid_glossary_mode="off",
         stop_after="translate",
+        hybrid_quality_profile="legacy",
     )
     esc_called = {"n": 0}
 
@@ -514,6 +519,7 @@ def test_residual_modern_pronoun_repairs_locally_without_escalating(
         seed_chapters=0,
         hybrid_glossary_mode="off",
         stop_after="translate",
+        hybrid_quality_profile="legacy",
     )
     esc_called = {"n": 0}
     repair_called = {"n": 0}
@@ -563,6 +569,7 @@ def test_chunk_cjk_quotes_normalized_before_verification(tmp_path: Path) -> None
         seed_chapters=0,
         hybrid_glossary_mode="off",
         stop_after="translate",
+        hybrid_quality_profile="legacy",
     )
     repair_called = {"n": 0}
 
@@ -683,6 +690,7 @@ def test_maybe_mine_window_skips_extreme_length_and_records_telemetry(
         hybrid_glossary_window_chapters=2,
         hybrid_max_local_cjk=400,
         stop_after="translate",
+        hybrid_quality_profile="legacy",
     )
     mining_prompts: list[str] = []
 
@@ -754,6 +762,7 @@ def test_maybe_mine_window_skips_extreme_length_and_records_telemetry(
         hybrid_glossary_mode="agy",
         hybrid_glossary_window_chapters=1,
         stop_after="translate",
+        hybrid_quality_profile="legacy",
     )
     pipe2, tracer2, _ = _make_pipeline(
         ws2,
@@ -1067,6 +1076,7 @@ def test_crash_breaker_stops_immediately_when_restart_fails(tmp_path: Path) -> N
         seed_chapters=0,
         hybrid_glossary_mode="off",
         stop_after="translate",
+        hybrid_quality_profile="legacy",
     )
 
     class _CrashRestartManager(_FakeManager):
@@ -1107,6 +1117,7 @@ def test_crash_breaker_stops_immediately_when_restart_fails(tmp_path: Path) -> N
         seed_chapters=0,
         hybrid_glossary_mode="off",
         stop_after="translate",
+        hybrid_quality_profile="legacy",
     )
     mgr_b = _UnavailableRestartManager()
     pipe_b, _, _ = _make_pipeline(ws_b, cfg_b, mgr_b, _FakeLocalRunner(crash_b))
@@ -1643,6 +1654,7 @@ def test_execute_start_skips_agy_preflight_when_purely_local(
             global_model="gemini-4-neon-high",
             start_at="translate",
             stop_after="translate",
+            hybrid_quality_profile="legacy",
         )
         out = orch.start(cfg)
         assert out.exit_code == 0
@@ -1881,6 +1893,7 @@ def test_missing_terms_only_triggers_surgical_repair_and_clears_warning(
         seed_chapters=0,
         hybrid_glossary_mode="off",
         stop_after="translate",
+        hybrid_quality_profile="legacy",
     )
     repair_kwargs: list[dict[str, Any]] = []
 
@@ -1925,6 +1938,7 @@ def test_crash_breaker_pauses_at_3_across_chunks_and_resets_on_local_promote(
         seed_chapters=0,
         hybrid_glossary_mode="off",
         stop_after="translate",
+        hybrid_quality_profile="legacy",
     )
     calls = {"n": 0}
     crashed_indices = {1, 3, 5}
@@ -1963,6 +1977,7 @@ def test_crash_breaker_pauses_at_3_across_chunks_and_resets_on_local_promote(
         seed_chapters=0,
         hybrid_glossary_mode="off",
         stop_after="translate",
+        hybrid_quality_profile="legacy",
     )
     c2 = {"n": 0}
 
@@ -2146,6 +2161,7 @@ def test_reactive_quota_exhaustion_in_escalation_full_chapter_and_mining(
         hybrid_glossary_mode="agy",
         quota_auto_wait_5h=True,
         stop_after="translate",
+        hybrid_quality_profile="legacy",
     )
     pipe, tracer, journal = _make_pipeline(
         ws,
@@ -2215,6 +2231,7 @@ def test_hybrid_glossary_mode_local_end_to_end_in_run_translation_loop(
         seed_chapters=0,
         hybrid_glossary_mode="local",
         stop_after="translate",
+        hybrid_quality_profile="legacy",
     )
     glossary_calls = {"n": 0}
 
@@ -2268,6 +2285,7 @@ def test_residual_unbalanced_multiline_quote_repairs_first_then_promotes_without
         seed_chapters=0,
         hybrid_glossary_mode="off",
         stop_after="translate",
+        hybrid_quality_profile="legacy",
     )
     esc_called = {"n": 0}
     repair_calls: list[dict[str, Any]] = []
@@ -2370,6 +2388,7 @@ def test_hybrid_static_chapter_glossary_and_oversized_fallback(
         hybrid_chunk_target_cjk=2500,
         hybrid_glossary_mode="off",
         stop_after="translate",
+        hybrid_quality_profile="legacy",
     )
     summary = RunSummary(
         run_id=cfg.run_id,
@@ -2463,6 +2482,7 @@ def test_hybrid_post_escalation_repair_and_residual_alias_safety_net(
         seed_chapters=0,
         hybrid_glossary_mode="off",
         stop_after="translate",
+        hybrid_quality_profile="legacy",
     )
     summary = RunSummary(
         run_id=cfg.run_id,
@@ -2563,6 +2583,7 @@ def test_hybrid_post_escalation_cjk_residue_falls_back_and_passes_llama_model(
         seed_chapters=0,
         hybrid_glossary_mode="off",
         llama_model="/tmp/fake-model.gguf",
+        hybrid_quality_profile="legacy",
     )
     run_dir_def = ws / "reports" / "runs" / cfg_default.run_id
     run_dir_def.mkdir(parents=True)
@@ -2591,6 +2612,7 @@ def test_hybrid_post_escalation_cjk_residue_falls_back_and_passes_llama_model(
         seed_chapters=0,
         hybrid_glossary_mode="off",
         stop_after="translate",
+        hybrid_quality_profile="legacy",
     )
     repairs = {"n": 0}
     full_ch_calls = {"n": 0}
@@ -3885,3 +3907,62 @@ def test_bracket_fidelity_unresolved_after_repair_does_not_count_as_succeeded(
     assert pipe.hs["local_surgical_repairs"]["attempted"] == 1
     assert pipe.hs["local_surgical_repairs"]["succeeded"] == 0
     assert pipe.hs["local_chunks"]["repaired"] == 0
+
+
+def test_severe_bracket_collapse_after_local_repair_escalates_to_agy(
+    tmp_path: Path,
+) -> None:
+    import re
+    from types import SimpleNamespace
+
+    raw = "第一章 系统\n" + "\n".join(f"【提示{i}】" for i in range(10))
+    ws = _setup_workspace(tmp_path / "bk-collapse", {1: raw})
+    cfg = OrchestratorConfig(
+        workspace_root=ws,
+        engine="hybrid",
+        hybrid_quality_profile="easy",
+        hybrid_quality_revision="easy-v2",
+        hybrid_glossary_mode="off",
+        seed_chapters=0,
+        stop_after="translate",
+    )
+    esc_called = {"n": 0}
+
+    def _chat(_messages: Any, **_kw: Any) -> LocalCompletionResult:
+        # Collapse 10 bracket pairs down to 4 (missing=6, severe!)
+        return LocalCompletionResult(
+            content="# Chương 1: Hệ Thống\n\n"
+            + "\n".join(f"[Thông báo {i}]" for i in range(4)),
+            wall_seconds=0.1,
+            finish_reason="stop",
+        )
+
+    def _repair(**_kw: Any) -> tuple[list[dict[str, Any]], LocalCompletionResult]:
+        return (
+            [],
+            LocalCompletionResult(content="{}", wall_seconds=0.1, finish_reason="stop"),
+        )
+
+    class _FakeEscSession:
+        def send_turn(self, prompt: str, timeout_seconds: float = 600.0) -> Any:
+            esc_called["n"] += 1
+            m = re.search(r"(?:output_txt|staged_txt):\s*(\S+)", prompt)
+            assert m is not None
+            Path(m.group(1)).write_text(
+                "# Chương 1: Hệ Thống\n\n"
+                + "\n".join(f"[Thông báo {i}]" for i in range(10)),
+                encoding="utf-8",
+            )
+            return _make_turn_result()
+
+        def close(self) -> None:
+            pass
+
+    agy = SimpleNamespace(open_translation_session=lambda **kw: _FakeEscSession())
+    local = _EasyFakeLocalRunner(_chat, repair_fn=_repair)
+    pipe, _tracer, _journal = _make_pipeline(
+        ws, cfg, _FakeManager(), local, agy_runner=agy
+    )
+    result = pipe.run_translation_loop()
+    assert result["status"] == "completed"
+    assert esc_called["n"] == 1

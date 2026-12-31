@@ -399,6 +399,7 @@ def test_injected_qa_error_blocks_without_approval_prompt(tmp_path: Path) -> Non
         start_at="auto",
         stop_after="export",
         auto_approve=True,
+        engine="agy",
     )
 
     with patch(

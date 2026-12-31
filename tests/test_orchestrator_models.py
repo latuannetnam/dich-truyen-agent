@@ -171,8 +171,8 @@ def test_package_version_and_quota_validation(tmp_path: Path) -> None:
     import dich_truyen_agent
     from dich_truyen_agent.models import CrawlSettings, TranslationSettings
 
-    assert dich_truyen_agent.__version__ == "2.12.0"
-    assert CrawlSettings().user_agent == "dich-truyen-agent/2.12.0"
+    assert dich_truyen_agent.__version__ == "2.13.0"
+    assert CrawlSettings().user_agent == "dich-truyen-agent/2.13.0"
     assert TranslationSettings().glossary_snapshot_interval == 50
 
     with pytest.raises(ValueError):
@@ -283,7 +283,9 @@ def test_hybrid_config_defaults_and_backward_compat(tmp_path: Path) -> None:
     from dich_truyen_agent.orchestrator.models import RunPolicy, RunSummary
 
     cfg = OrchestratorConfig(workspace_root=tmp_path)
-    assert cfg.engine == "agy"
+    assert cfg.engine == "auto"
+    assert cfg.hybrid_quality_profile == "easy"
+    assert cfg.hybrid_quality_revision == "easy-v2"
     assert cfg.llama_url == "http://127.0.0.1:1235"
     assert cfg.llama_n_cpu_moe is None
     assert cfg.llama_autostart is True
@@ -295,13 +297,16 @@ def test_hybrid_config_defaults_and_backward_compat(tmp_path: Path) -> None:
     assert cfg.hybrid_glossary_batch_candidates == 150
 
     policy = RunPolicy.from_config(cfg)
-    assert policy.engine == "agy"
+    assert policy.engine == "auto"
+    assert policy.hybrid_quality_profile == "easy"
     assert policy.llama_n_cpu_moe is None
     assert policy.hybrid_max_local_cjk == 0
 
-    # Legacy v2.10 RunPolicy dict without hybrid keys parses cleanly
+    # Legacy v2.10 RunPolicy dict without hybrid keys parses cleanly and stays pinned to agy/legacy
     legacy = RunPolicy.model_validate({"scope_limit": 5})
     assert legacy.engine == "agy"
+    assert legacy.hybrid_quality_profile == "legacy"
+    assert legacy.hybrid_quality_revision == "legacy-v2112"
     assert legacy.llama_n_cpu_moe is None
     assert legacy.hybrid_glossary_window_chapters == 10
 
@@ -459,11 +464,21 @@ def test_v2113_metadata_and_old_policy(
     env = tmp_path / ".env"
     env.write_text("", encoding="utf-8")
 
-    assert dich_truyen_agent.__version__ == "2.12.0"
-    assert CrawlSettings().user_agent == "dich-truyen-agent/2.12.0"
-    assert OrchestratorConfig(workspace_root=tmp_path).engine == "agy"
+    assert dich_truyen_agent.__version__ == "2.13.0"
+    assert CrawlSettings().user_agent == "dich-truyen-agent/2.13.0"
+    assert OrchestratorConfig(workspace_root=tmp_path).engine == "auto"
+    assert (
+        OrchestratorConfig(workspace_root=tmp_path, engine="agy").hybrid_quality_profile
+        == "legacy"
+    )
     assert (
         OrchestratorConfig.resolve_hybrid_settings(env_file=env)[
+            "hybrid_quality_profile"
+        ]
+        == "easy"
+    )
+    assert (
+        OrchestratorConfig.resolve_hybrid_settings(explicit_engine="agy", env_file=env)[
             "hybrid_quality_profile"
         ]
         == "legacy"

@@ -61,6 +61,7 @@ def test_paused_run_summary_contains_policy_and_resume_pins_it(tmp_path: Path) -
         global_model="test-global-model",
         translation_model="test-trans-model",
         allow_harness_permission_bypass=True,
+        engine="agy",
     )
 
     observed = []
@@ -229,14 +230,30 @@ def test_resolve_easy_policy_matrix(monkeypatch) -> None:
 
     monkeypatch.delenv("DICH_TRUYEN_HYBRID_QUALITY_PROFILE", raising=False)
 
-    # 1. Default agy keeps legacy profile and report-only QA
-    agy = resolve_easy_policy({}, {}, resume=False)
+    # 1. Default v2.13.0 new run resolves to auto / easy-v2 / selective / auto repair
+    default_new = resolve_easy_policy({}, {}, resume=False)
+    assert default_new["requested_engine"] == "auto"
+    assert default_new["effective_engine"] is None
+    assert default_new["hybrid_quality_profile"] == "easy"
+    assert default_new["hybrid_quality_revision"] == "easy-v2"
+    assert default_new["qa_mode"] == "selective"
+    assert default_new["qa_repair"] == "auto"
+
+    # 1b. Explicit agy keeps legacy profile and report-only QA
+    agy = resolve_easy_policy({}, {"engine": "agy"}, resume=False)
     assert agy["requested_engine"] == "agy"
     assert agy["effective_engine"] == "agy"
     assert agy["hybrid_quality_profile"] == "legacy"
     assert agy["hybrid_quality_revision"] == "legacy-v2112"
     assert agy["qa_mode"] is None
     assert agy["qa_repair"] == "report"
+
+    # 1c. Legacy resume without engine/profile stays pinned to agy / legacy-v2112
+    legacy_resume = resolve_easy_policy({}, {}, resume=True)
+    assert legacy_resume["requested_engine"] == "agy"
+    assert legacy_resume["effective_engine"] == "agy"
+    assert legacy_resume["hybrid_quality_profile"] == "legacy"
+    assert legacy_resume["hybrid_quality_revision"] == "legacy-v2112"
 
     # 2. auto separates requested_engine from undecided effective_engine
     auto_new = resolve_easy_policy({}, {"engine": "auto"}, resume=False)

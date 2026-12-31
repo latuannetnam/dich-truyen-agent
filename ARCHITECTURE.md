@@ -10,7 +10,7 @@ For setup and everyday usage, see [README.md](README.md).
 
 ## Architecture Versioning
 
-This document describes **Translation Orchestration Architecture v2.12**.
+This document describes **Translation Orchestration Architecture v2.13**.
 
 Architecture changes are versioned when they alter durable workspace contracts,
 CLI orchestration contracts, generated harness behavior, or recovery semantics.
@@ -18,6 +18,19 @@ Documentation-only clarifications do not create a new architecture version.
 
 Current versions:
 
+- **v2.13 - `auto` / `easy-v2` global default, Single-Writer Streaming QA & severe bracket-collapse guard:**
+  promotes `--engine auto` and `--hybrid-quality-profile easy` (`easy-v2`) to global
+  defaults for new runs (while keeping legacy `--resume` pinning to `agy`/`legacy-v2112`
+  and explicit `--engine agy` pure-cloud opt-out). Adds OOD-gated default calibration
+  (`templates/calibration/v2130-gemma4-26b-qat.json`, `v2130-features-v1`, `cross_reads = 0`),
+  `gemma4-assistant` MTP compatibility, local 1-turn `author_note` retry (with `:00` clock
+  normalization and echo guard), deterministic bracket repair hints + severe bracket-collapse
+  escalation (`has_severe_bracket_collapse`), 2-chapter genre-aware `final_qa` with short-chapter
+  tail anti-orphan merge (`<= 6,000` CJK), per-line patch salvage, selective Pass-2 outlier
+  polish (`OUTLIER_DEFECT_THRESHOLD = 6`), and single-writer in-memory `StreamingEasyQACoordinator`
+  overlapping cloud QA with local GPU translation (`90.4%–103.1%` throughput parity, `8.20–8.50`
+  blind quality across 4 books). Promoted by user decision for personal-reading defaults; see
+  [2026-12-30-v2131-streaming-qa-acceptance.md](docs/benchmarks/2026-12-30-v2131-streaming-qa-acceptance.md).
 - **v1 - gated sequential pipeline:** crawl approval, sequential translation,
   per-chapter promotion, glossary consistency, QA approval, and export gates.
 - **v2 - compact shared orchestration:** all harnesses use a shared 5-chapter
@@ -1399,11 +1412,10 @@ Cross-book evaluation revealed that local `Gemma-4-26B-A4B QAT` excels on modern
 - Unit and integration tests cover calibration digest/fingerprint/env resolution, 7-group difficulty classification, 3-way `auto` routing and workspace projection, `easy-v1` prompt/note/monitor/confirmation flows, interleaved batched `final_qa`, `qa_transaction` crash recovery, CLI policy pinning, and harness adapter/version/privacy sync.
 - Full offline quality gate passes via `uv lock --check --offline`, `pytest -q`, `ruff check`, `ruff format --check`, `tools/sync_harness_adapters.py --check`, and `tools/check_privacy_hygiene.py`.
 
-#### `v2.13-core` Addendum (Opt-In, Pending Chặng 2 Acceptance)
+#### `v2.13` Global Default Promotion (`v2.13.0`, User-Approved Practical Reading Defaults)
 
-- **Default easy revision (`easy-v2`):** `--engine auto` and `--hybrid-quality-profile easy` now default to `easy-v2` while retaining `easy-v1` resume, QA, and export compatibility (`SUPPORTED_EASY_REVISIONS = {"easy-v1", "easy-v2"}`).
-- **Bundled OOD-gated calibration:** Default fallback calibration switches to `templates/calibration/v2130-gemma4-26b-qat.json` (`digest: fdc742935ce32a7a4a7f18dcb6f87c83d8d4d637eb3bc874dad7088caead0bed`, `feature_version: v2130-features-v1`, `cross_reads: 0`), adding an anchor-only OOD gate on `transliteration_dots_per_1k` (`median >= 0.35`, `p90 >= 0.5`) and `foreign_entities_per_1k` (`median >= 4.5`) so foreign-name-heavy books route to `uncertain` instead of falsely locking `easy`.
-- **Preflight remediation & `.env` reload:** Missing or invalid local `llama-server` config (`local_runtime_remediation_required`) or explicit calibration overrides (`calibration_remediation_required`) pause cleanly (`exit_code = 2`) with Vietnamese remediation instructions and automatically reload the corresponding `.env` keys on `--resume` (respecting explicit CLI `applied_overrides`).
-- **Quality & parallel `final_qa`:** `final_qa` batches up to `3` chapters (`<= 7,500` CJK; pairs `<= 6,800` CJK) across `max_workers=5` with anti-orphan tail rebalancing and `checked_last_region` truncation retry (dropping stale truncated entries before retry). Adds soft `<archaic_diction_hints>` (`easy-v2` only), locks middle-dot foreign transliterated terms (`·`/`・`/`•`) across `hybrid_glossary.py` and `easy_prompt.py`, and verifies author notes via `verify_author_note_fidelity`.
-- **Default stability:** Global CLI default remains `--engine agy` until Chặng 2 (`v2.13-acceptance`) passes and unseals chapters `1100–1139`. See [2026-12-30-v2130-core-easy-v2-and-auto-routing-design.md](docs/superpowers/specs/2026-12-30-v2130-core-easy-v2-and-auto-routing-design.md).
+- **Global defaults updated:** New runs default to `--engine auto` and `--hybrid-quality-profile easy` (`easy-v2`, `qa_mode: selective`, `qa_repair: auto`). Existing runs resumed without explicit overrides keep legacy pinning (`agy` / `legacy-v2112`), and explicit `--engine agy` stays pure cloud (`legacy` profile, `qa_mode: null`, `qa_repair: report`).
+- **Single-Writer Streaming QA (`streaming_qa.py`):** Overlaps 2-chapter genre-aware `final_qa` (plus short-chapter tail anti-orphan merge `<= 6,000` CJK, per-line patch salvage, and selective Pass-2 outlier polish `>= 6` defects or unresolved bracket/patch issues) in RAM on `ThreadPoolExecutor(max_workers=2)` while the main thread remains the sole writer for `qa_transaction`, `easy-provenance.json`, `pre_qa_snapshots/`, and `tracer`.
+- **Resilience guards:** Adds `gemma4-assistant` MTP architecture compatibility, local 1-turn `author_note` retry (`:00` clock normalization + echo guard), deterministic `【…】` → `[…]` repair hints, and `has_severe_bracket_collapse` escalation (`missing >= 2` and `(missing >= 3 or missing/src > 15%)`) so merged system-panel chapters escalate cleanly to `agy`.
+- **Empirical basis:** Across `v2131` (45 chapters, 4 books, 3 genres), Streaming QA achieved `90.4%–103.1%` throughput parity vs `L0` and `8.20–8.50` blind quality (`0` crashes, `0` duplicate `qa_node` calls, `0` `author_note` escalations). Strict §9 `main_45_pass` remained `false` (`continuous 1100–1139` sealed); promoted as `v2.13.0` global default by user decision for personal-reading ergonomics. See [2026-12-30-v2131-streaming-qa-acceptance.md](docs/benchmarks/2026-12-30-v2131-streaming-qa-acceptance.md).
 

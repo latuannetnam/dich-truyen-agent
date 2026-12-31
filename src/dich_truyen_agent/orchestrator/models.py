@@ -44,7 +44,8 @@ QUALITY_REVISIONS = {
     "easy": "easy-v2",
 }
 SUPPORTED_EASY_REVISIONS: frozenset[str] = frozenset({"easy-v1", "easy-v2"})
-DEFAULT_QUALITY_PROFILE = "legacy"
+DEFAULT_ENGINE = "auto"
+DEFAULT_QUALITY_PROFILE = "easy"
 DEFAULT_QA_MODE = "selective"
 VALID_ENGINES = ("agy", "hybrid", "auto")
 VALID_QA_MODES = ("selective", "full")
@@ -130,7 +131,9 @@ def resolve_easy_policy(
         saved_req = saved.get("requested_engine") or saved.get("engine") or "agy"
         requested_engine = str(saved_req).strip().lower()
     else:
-        saved_req = saved.get("requested_engine") or saved.get("engine") or "agy"
+        saved_req = (
+            saved.get("requested_engine") or saved.get("engine") or DEFAULT_ENGINE
+        )
         requested_engine = str(saved_req).strip().lower()
 
     if requested_engine not in VALID_ENGINES:
@@ -156,7 +159,7 @@ def resolve_easy_policy(
             )
 
     # Validate unknown saved revision if profile not explicitly overridden
-    saved_profile = saved.get("hybrid_quality_profile", DEFAULT_QUALITY_PROFILE)
+    saved_profile = saved.get("hybrid_quality_profile", "legacy")
     saved_revision = saved.get(
         "hybrid_quality_revision", QUALITY_REVISIONS.get(saved_profile)
     )
@@ -210,7 +213,11 @@ def resolve_easy_policy(
             profile = env_profile_raw
             profile_explicit = True
         else:
-            profile = DEFAULT_QUALITY_PROFILE
+            profile = (
+                "legacy"
+                if (resume or requested_engine == "agy")
+                else DEFAULT_QUALITY_PROFILE
+            )
             profile_explicit = False
 
     if (
@@ -421,7 +428,7 @@ class OrchestratorConfig(BaseModel):
     quota_floor_weekly: float = Field(default=0.10, ge=0.0, lt=1.0)
     quota_auto_wait_5h: bool = True
     effective_model: str = "unknown"
-    engine: Literal["agy", "hybrid", "auto"] = "agy"
+    engine: Literal["agy", "hybrid", "auto"] = DEFAULT_ENGINE
     requested_engine: Literal["agy", "hybrid", "auto"] | None = None
     effective_engine: Literal["agy", "hybrid"] | None = None
     llama_url: str = "http://127.0.0.1:1235"
@@ -434,8 +441,10 @@ class OrchestratorConfig(BaseModel):
     llama_lora_disabled: bool = False
     llama_n_cpu_moe: int | None = Field(default=None, ge=0)
     llama_autostart: bool = True
-    hybrid_quality_profile: Literal["legacy", "balanced", "easy"] = "legacy"
-    hybrid_quality_revision: str = "legacy-v2112"
+    hybrid_quality_profile: Literal["legacy", "balanced", "easy"] = (
+        DEFAULT_QUALITY_PROFILE
+    )
+    hybrid_quality_revision: str = QUALITY_REVISIONS[DEFAULT_QUALITY_PROFILE]
     hybrid_quality_profile_explicit: bool = Field(default=False, exclude=True)
     hybrid_chunk_threshold_explicit: bool = False
     hybrid_chunk_target_explicit: bool = False
@@ -463,7 +472,9 @@ class OrchestratorConfig(BaseModel):
         values.setdefault(
             "hybrid_quality_profile_explicit", "hybrid_quality_profile" in values
         )
-        values.setdefault("hybrid_quality_profile", DEFAULT_QUALITY_PROFILE)
+        eng = str(values.get("engine", DEFAULT_ENGINE) or DEFAULT_ENGINE).lower()
+        default_prof = "legacy" if eng == "agy" else DEFAULT_QUALITY_PROFILE
+        values.setdefault("hybrid_quality_profile", default_prof)
         for name in CHUNK_DEFAULTS:
             values.setdefault(
                 f"hybrid_chunk_{name}_explicit", f"hybrid_chunk_{name}_cjk" in values
@@ -743,7 +754,9 @@ class OrchestratorConfig(BaseModel):
             "engine": (
                 explicit_engine.strip().lower()
                 if explicit_engine is not None and explicit_engine.strip()
-                else (_read_env_value("DICH_TRUYEN_ENGINE", env_file) or "agy").lower()
+                else (
+                    _read_env_value("DICH_TRUYEN_ENGINE", env_file) or DEFAULT_ENGINE
+                ).lower()
             ),
             "llama_url": _pick_str(
                 explicit_llama_url,
@@ -782,8 +795,11 @@ class OrchestratorConfig(BaseModel):
         profile = _pick_str(
             explicit_quality_profile, "DICH_TRUYEN_HYBRID_QUALITY_PROFILE"
         )
+        default_prof = (
+            "legacy" if settings["engine"] == "agy" else DEFAULT_QUALITY_PROFILE
+        )
         inputs: dict[str, Any] = {
-            "hybrid_quality_profile": (profile or DEFAULT_QUALITY_PROFILE).lower()
+            "hybrid_quality_profile": (profile or default_prof).lower()
         }
         for name, value in (
             ("threshold", explicit_chunk_threshold),
