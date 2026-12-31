@@ -880,6 +880,7 @@ def build_orchestrator_graph(
     config: OrchestratorConfig | None = None,
     quota_guard: UltraQuotaGuard | None = None,
     hybrid_observer: Callable[..., None] | None = None,
+    hybrid_factory: Callable[..., Any] | None = None,
 ) -> Any:
     """Construct and compile the LangGraph novel orchestration graph."""
     active_quota_guard = quota_guard
@@ -1677,7 +1678,7 @@ def build_orchestrator_graph(
                     tone=tone,
                     tracer=active_tracer,
                 )
-            hybrid_pipe = HybridTranslationPipeline(
+            hybrid_pipe = (hybrid_factory or HybridTranslationPipeline)(
                 config=effective_config,
                 workspace_root=workspace_root,
                 run_dir=run_dir,
@@ -3247,6 +3248,7 @@ class GraphRunner:
         tracer: ActivityTracer | None = None,
         quota_guard: UltraQuotaGuard | None = None,
         hybrid_observer: Callable[..., None] | None = None,
+        hybrid_factory: Callable[..., Any] | None = None,
     ) -> None:
         self.ops = ops
         self.runner = runner
@@ -3295,6 +3297,7 @@ class GraphRunner:
             config=self.config,
             quota_guard=self.quota_guard,
             hybrid_observer=hybrid_observer,
+            hybrid_factory=hybrid_factory,
         )
 
     def run(self, resume_decision: Any = None) -> RunOutcome:
