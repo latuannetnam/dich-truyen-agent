@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import argparse
+import ast
 from dataclasses import dataclass
+from hashlib import sha256
 import json
 from pathlib import Path
 import shutil
@@ -581,8 +583,70 @@ def write_outputs(rendered: list[RenderedFile]) -> None:
         item.path.write_text(item.content, encoding="utf-8", newline="\n")
 
 
+def _extract_string_constants(
+    path: Path, names: tuple[str, ...]
+) -> tuple[dict[str, str], list[str]]:
+    """Extract top-level literal string constants from a Python source file."""
+    if not path.is_file():
+        return {}, [f"missing: {path.name}"]
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    except SyntaxError as exc:
+        return {}, [f"invalid syntax in {path.name}: {exc.msg}"]
+
+    values: dict[str, str] = {}
+    wanted = set(names)
+    for node in tree.body:
+        target_name: str | None = None
+        value_node: ast.expr | None = None
+        if isinstance(node, ast.Assign) and len(node.targets) == 1:
+            if isinstance(node.targets[0], ast.Name):
+                target_name = node.targets[0].id
+                value_node = node.value
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            target_name = node.target.id
+            value_node = node.value
+        if target_name in wanted and value_node is not None:
+            try:
+                val = ast.literal_eval(value_node)
+            except (ValueError, SyntaxError):
+                continue
+            if isinstance(val, str):
+                values[target_name] = val
+
+    errors = [
+        f"missing string constant {name!r} in {path.name}"
+        for name in names
+        if name not in values
+    ]
+    return values, errors
+
+
+def _canonical_calibration_digest(path: Path) -> str:
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("calibration artifact must be a JSON object")
+    body = {k: v for k, v in data.items() if k != "digest"}
+    raw = json.dumps(body, sort_keys=True, separators=(",", ":"), default=str)
+    return sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _check_required_markers(
+    root: Path, relpath: str, markers: tuple[str, ...], errors: list[str]
+) -> str | None:
+    target = root / relpath
+    if not target.is_file():
+        errors.append(f"missing: {relpath}")
+        return None
+    text = target.read_text(encoding="utf-8")
+    for marker in markers:
+        if marker not in text:
+            errors.append(f"sync mismatch: {relpath} missing {marker!r}")
+    return text
+
+
 def check_version_sync(root: Path = ROOT) -> list[str]:
-    """Verify MAJOR.MINOR (and package __version__) match across project metadata and docs."""
+    """Verify version, defaults, and calibration metadata match across code and docs."""
     pyproject_path = root / "pyproject.toml"
     if not pyproject_path.is_file():
         return [f"missing: {pyproject_path.name}"]
@@ -605,36 +669,130 @@ def check_version_sync(root: Path = ROOT) -> list[str]:
             f'version mismatch: src/dich_truyen_agent/__init__.py does not contain __version__ = "{version}"'
         )
 
-    arch_path = root / "ARCHITECTURE.md"
-    if not arch_path.is_file():
-        errors.append("missing: ARCHITECTURE.md")
-    else:
-        arch_text = arch_path.read_text(encoding="utf-8")
-        expected_header = f"Translation Orchestration Architecture {tag}"
-        expected_bullet = f"- **{tag} -"
-        if expected_header not in arch_text:
-            errors.append(
-                f"version mismatch: ARCHITECTURE.md missing {expected_header!r}"
-            )
-        if expected_bullet not in arch_text:
-            errors.append(
-                f"version mismatch: ARCHITECTURE.md missing bullet {expected_bullet!r}"
-            )
+    models_consts, models_errs = _extract_string_constants(
+        root / "src" / "dich_truyen_agent" / "orchestrator" / "models.py",
+        ("DEFAULT_ENGINE", "DEFAULT_QUALITY_PROFILE"),
+    )
+    cal_consts, cal_errs = _extract_string_constants(
+        root / "src" / "dich_truyen_agent" / "orchestrator" / "calibration.py",
+        ("BUNDLED_DEFAULT_CALIBRATION_RELPATH", "BUNDLED_DEFAULT_CALIBRATION_DIGEST"),
+    )
+    errors.extend(models_errs)
+    errors.extend(cal_errs)
 
-    shared_path = root / ".harness" / "source" / "guides" / "shared-main-agent.md"
-    if not shared_path.is_file():
-        errors.append("missing: .harness/source/guides/shared-main-agent.md")
-    elif f"(`{tag}` / " not in shared_path.read_text(encoding="utf-8"):
-        errors.append(
-            f"version mismatch: .harness/source/guides/shared-main-agent.md missing (`{tag}` / "
-        )
+    default_engine = models_consts.get("DEFAULT_ENGINE")
+    default_profile = models_consts.get("DEFAULT_QUALITY_PROFILE")
+    cal_relpath = cal_consts.get("BUNDLED_DEFAULT_CALIBRATION_RELPATH")
+    cal_digest = cal_consts.get("BUNDLED_DEFAULT_CALIBRATION_DIGEST")
 
-    for guide_name in ("AGENTS.md", "CLAUDE.md"):
-        guide_path = root / guide_name
-        if not guide_path.is_file():
-            errors.append(f"missing: {guide_name}")
-        elif f"(`{tag}` / " not in guide_path.read_text(encoding="utf-8"):
-            errors.append(f"version mismatch: {guide_name} missing (`{tag}` / ")
+    if cal_relpath and cal_digest:
+        cal_file = root / cal_relpath
+        if not cal_file.is_file():
+            errors.append(f"missing bundled calibration artifact: {cal_relpath}")
+        else:
+            try:
+                actual_digest = _canonical_calibration_digest(cal_file)
+            except (OSError, ValueError, json.JSONDecodeError) as exc:
+                errors.append(
+                    f"invalid bundled calibration artifact {cal_relpath}: {exc}"
+                )
+            else:
+                if actual_digest != cal_digest:
+                    errors.append(
+                        f"calibration digest mismatch: {cal_relpath} has {actual_digest}, "
+                        f"expected {cal_digest}"
+                    )
+
+    arch_markers = [
+        f"Translation Orchestration Architecture {tag}",
+        f"- **{tag} -",
+    ]
+    if cal_relpath:
+        arch_markers.append(cal_relpath)
+    if cal_digest:
+        arch_markers.append(cal_digest)
+    _check_required_markers(root, "ARCHITECTURE.md", tuple(arch_markers), errors)
+
+    readme_markers = [f"# Dich Truyen Agent (v{version})", f"(`{tag}` / "]
+    if default_engine:
+        readme_markers.append(f"--engine {default_engine}")
+    if default_profile:
+        readme_markers.append(f"--hybrid-quality-profile {default_profile}")
+    if cal_relpath:
+        readme_markers.append(cal_relpath)
+    if cal_digest:
+        readme_markers.append(cal_digest)
+    _check_required_markers(root, "README.md", tuple(readme_markers), errors)
+
+    runbook_rel = "docs/runbooks/v212-easy-hybrid-and-auto-operations.md"
+    runbook_markers = [tag]
+    if default_engine:
+        runbook_markers.append(f"--engine {default_engine}")
+    if default_profile:
+        runbook_markers.append(f"--hybrid-quality-profile {default_profile}")
+    if cal_relpath:
+        runbook_markers.append(cal_relpath)
+    if cal_digest:
+        runbook_markers.append(cal_digest)
+    _check_required_markers(root, runbook_rel, tuple(runbook_markers), errors)
+
+    env_markers: list[str] = []
+    if default_engine:
+        env_markers.append(f"DICH_TRUYEN_ENGINE={default_engine}")
+    if default_profile:
+        env_markers.append(f"DICH_TRUYEN_HYBRID_QUALITY_PROFILE={default_profile}")
+    if cal_relpath:
+        env_markers.append(cal_relpath)
+    if cal_digest:
+        env_markers.append(cal_digest)
+    env_text = _check_required_markers(root, ".env.example", tuple(env_markers), errors)
+    if env_text is not None:
+        for line_no, line in enumerate(env_text.splitlines(), start=1):
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            if stripped.startswith("DICH_TRUYEN_DIFFICULTY_CALIBRATION="):
+                val = stripped.split("=", 1)[1].strip().strip('"').strip("'")
+                if cal_relpath and val and val != cal_relpath:
+                    errors.append(
+                        f"sync mismatch: .env.example:{line_no} uncommented "
+                        f"DICH_TRUYEN_DIFFICULTY_CALIBRATION={val!r} != {cal_relpath!r}"
+                    )
+            elif stripped.startswith("DICH_TRUYEN_DIFFICULTY_DIGEST="):
+                val = stripped.split("=", 1)[1].strip().strip('"').strip("'")
+                if cal_digest and val and val != cal_digest:
+                    errors.append(
+                        f"sync mismatch: .env.example:{line_no} uncommented "
+                        f"DICH_TRUYEN_DIFFICULTY_DIGEST={val!r} != {cal_digest!r}"
+                    )
+
+    guide_markers = [f"(`{tag}` / "]
+    if default_engine:
+        guide_markers.append(f"default **`{default_engine}`**")
+    if default_profile:
+        guide_markers.append(f"default **`{default_profile}`**")
+    if cal_relpath:
+        guide_markers.append(cal_relpath)
+    for guide_rel in (
+        ".harness/source/guides/shared-main-agent.md",
+        "AGENTS.md",
+        "CLAUDE.md",
+    ):
+        _check_required_markers(root, guide_rel, tuple(guide_markers), errors)
+
+    skill_markers: list[str] = []
+    if default_engine:
+        skill_markers.append(f"default `{default_engine}`")
+    if default_profile:
+        skill_markers.append(f"default `{default_profile}`")
+    if cal_relpath:
+        skill_markers.append(cal_relpath)
+    _check_required_markers(
+        root,
+        ".harness/source/skills/orchestrate-book.md",
+        tuple(skill_markers),
+        errors,
+    )
 
     return errors
 

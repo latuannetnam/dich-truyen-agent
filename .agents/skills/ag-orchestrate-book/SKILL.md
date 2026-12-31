@@ -123,14 +123,14 @@ uv run python main.py orchestrate --workspace books/<book-slug> `
 - `--quota-floor-weekly`: Minimum remaining weekly quota fraction before pausing safely (`exit code 2`) (default `0.10`).
 - `--no-quota-wait`: Pause immediately (`exit code 2`) instead of sleeping until the 5-hour quota window resets.
 - `--auto-approve`: Automatically approve crawl/QA gates with zero findings (refuses warnings).
-- `--engine <agy|hybrid|auto>`: Translation engine (default `agy`; `auto` uses the verified difficulty calibration artifact `templates/calibration/v2120-gemma4-26b-qat.json` via `.env` and routes to `agy` or `hybrid easy-v1`).
-- `--hybrid-quality-profile <legacy|balanced|easy>`: Opt-in hybrid quality profile (`legacy` default).
-- `--hybrid-qa-mode <selective|full>`: Bilingual semantic QA scope for `auto`/`easy`.
-- `--qa-repair <report|auto>`: Post-save final QA repair mode (new QA-only runs default to `report`).
+- `--engine <agy|hybrid|auto>`: Translation engine (default `auto` in `v2.13.0`; uses bundled `templates/calibration/v2130-gemma4-26b-qat.json` unless overridden in `.env`, routing to `hybrid easy-v2` + Single-Writer Streaming QA or pure cloud `agy`; pass `--engine agy` for pure cloud).
+- `--hybrid-quality-profile <legacy|balanced|easy>`: Hybrid quality profile (default `easy` -> `easy-v2` for `auto`/`hybrid`; `legacy` for `--engine agy`; `easy-v1`, `balanced`, and `legacy` kept for compatibility/rollback).
+- `--hybrid-qa-mode <selective|full>`: Bilingual semantic QA scope for `auto`/`easy` (default `selective`).
+- `--qa-repair <report|auto>`: Post-save final QA repair mode (default `auto` for `easy-v1`/`easy-v2`; new QA-only runs default to `report`).
 - `--qa-repair-manifest <path>`: Operator-supplied recovery manifest (only allowed with `--start-at qa --stop-after qa` on a content-blocked group).
 - `--allow-harness-permission-bypass`: Explicit opt-in flag to bypass harness interactive prompts.
 
-For step-by-step `--engine auto`, `easy-v1`, GPU/VRAM preflight, milestone monitoring, `needs_repair` recovery, and rollback procedures, follow `docs/runbooks/v212-easy-hybrid-and-auto-operations.md`.
+For step-by-step `--engine auto`, `easy-v2`, Single-Writer Streaming QA, GPU/VRAM preflight, milestone monitoring, `needs_repair` recovery, and rollback procedures, follow `docs/runbooks/v212-easy-hybrid-and-auto-operations.md`.
 
 ## Status and Exit Codes
 

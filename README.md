@@ -1,26 +1,34 @@
-# Dich Truyen Agent (v2.12.0)
+# Dich Truyen Agent (v2.13.0)
 
 Dich Truyen Agent is a coding-agent native workflow for crawling Chinese web
 novels, translating them sequentially into literary Vietnamese, checking
 translation quality through deterministic gates, and exporting EPUB 3.3 ebooks
 plus optional Calibre derivatives.
 
-Version `2.12.0` adds opt-in **Book Difficulty Classification & `--engine auto`
-Routing**, the unified **Easy-Hybrid (`easy-v1`)** local+cloud translation
-pipeline (`--hybrid-quality-profile easy`), periodic milestone quality
-monitoring with 2-strike confirmation, and **Transactional Interleaved Batched
-Bilingual `final_qa`** (`--qa-repair auto`), building on `v2.11`'s loopback
-`llama-server` hybrid engine and `v2.10`'s **Zero-Config Adaptive Session
-Engine** and **Surgical In-Session Repair**. Global defaults remain conservative
-(`--engine agy` and `--hybrid-quality-profile legacy`).
+Version `2.13.0` promotes **Book Difficulty Classification & `--engine auto`
+Routing** and the unified **Easy-Hybrid (`easy-v2`)** local+cloud translation
+pipeline (`--hybrid-quality-profile easy`, `qa_mode: selective`, `qa_repair: auto`)
+to global defaults for new runs, backed by the bundled calibration artifact
+`templates/calibration/v2130-gemma4-26b-qat.json` (`v2130-features-v1`,
+anchor-only OOD gate, `cross_reads = 0`). It adds **Single-Writer Streaming QA**
+(`StreamingEasyQACoordinator`), 2-chapter genre-aware `final_qa` with short-tail
+merge (`<= 6,000` CJK), per-line patch salvage, selective Pass-2 outlier polish
+(`>= 6` defects or unresolved bracket/patch issues), local 1-turn `author_note`
+retry (`:00` clock normalization + echo guard), `gemma4-assistant` MTP
+compatibility, and severe bracket-collapse escalation
+(`has_severe_bracket_collapse`). Legacy `--resume` workspaces without recorded
+engine/profile remain pinned to `agy`/`legacy-v2112`, and explicit `--engine agy`
+remains available as the pure-cloud override (`legacy`, `qa_mode: null`,
+`qa_repair: report`).
 
 The project is operated through lightweight Python CLI helpers and generated
 agent harness adapters. It avoids a long-running UI or centralized server, so
 the workspace stays local, resumable, and inspectable.
 
-- **Architecture & ADRs:** [ARCHITECTURE.md](ARCHITECTURE.md) (`v2.12` / `ADR-0001..ADR-0013`)
-- **v2.12 Operational Runbook (Hybrid & Auto Routing):** [docs/runbooks/v212-easy-hybrid-and-auto-operations.md](docs/runbooks/v212-easy-hybrid-and-auto-operations.md)
-- **v2.12 45-Chapter Benchmark Report:** [docs/benchmarks/2026-12-28-v2120-easy-hybrid-acceptance.md](docs/benchmarks/2026-12-28-v2120-easy-hybrid-acceptance.md)
+- **Architecture & ADRs:** [ARCHITECTURE.md](ARCHITECTURE.md) (`v2.13` / `ADR-0001..ADR-0013`)
+- **v2.13 Operational Runbook (Hybrid & Auto Routing):** [docs/runbooks/v212-easy-hybrid-and-auto-operations.md](docs/runbooks/v212-easy-hybrid-and-auto-operations.md)
+- **v2.13.1 Streaming QA 45-Chapter Acceptance Report:** [docs/benchmarks/2026-12-30-v2131-streaming-qa-acceptance.md](docs/benchmarks/2026-12-30-v2131-streaming-qa-acceptance.md)
+- **v2.12 45-Chapter Acceptance Report (Historical):** [docs/benchmarks/2026-12-28-v2120-easy-hybrid-acceptance.md](docs/benchmarks/2026-12-28-v2120-easy-hybrid-acceptance.md)
 
 ---
 
@@ -73,8 +81,10 @@ DICH_TRUYEN_QUOTA_FLOOR_5H=0.10
 DICH_TRUYEN_QUOTA_FLOOR_WEEKLY=0.10
 DICH_TRUYEN_QUOTA_AUTO_WAIT_5H=true
 DICH_TRUYEN_GLOSSARY_SNAPSHOT_INTERVAL=50
-DICH_TRUYEN_DIFFICULTY_CALIBRATION=templates/calibration/v2120-gemma4-26b-qat.json
-DICH_TRUYEN_DIFFICULTY_DIGEST=e108299c46236ff848ced61e8dcc1674bf7f962105fce6fa96be97274feecf0d
+# Optional difficulty calibration override for --engine auto.
+# Leave both unset to use the bundled v2.13.0 default automatically:
+# DICH_TRUYEN_DIFFICULTY_CALIBRATION=templates/calibration/v2130-gemma4-26b-qat.json
+# DICH_TRUYEN_DIFFICULTY_DIGEST=fdc742935ce32a7a4a7f18dcb6f87c83d8d4d637eb3bc874dad7088caead0bed
 ```
 
 Explicit CLI flags override `.env` / OS environment variables, which override
@@ -127,20 +137,23 @@ uv run python main.py orchestrate --url "<source-url>" --slug <book-slug> --styl
 - `--quota-floor-5h <float>` / `--quota-floor-weekly <float>`: Minimum remaining Ultra quota fractions (default `0.10`). Reaching the 5-hour floor releases locks and sleeps outside the graph until reset unless `--no-quota-wait` is passed; reaching the weekly floor pauses safely (`exit code 2`). Every `agy` session locks `"useG1Credits": false`.
 - `-y`, `--yes`: Clean-only auto-approval policy (auto-approves gates only when there are zero warnings and zero errors; non-blocking catalog ordinal quirks and clean short chapters are recorded under `catalog_notes`, and terminal punctuation QA checks the Chinese source ending).
 
-### 2. Hybrid & Auto Difficulty Routing (Opt-In)
+### 2. Auto Difficulty Routing & Easy-Hybrid (Default in v2.13.0)
 
-When a local loopback `llama-server` (`Gemma-4-26B-A4B QAT` + optional MTP) is configured in `.env`, you can opt into calibrated difficulty routing (`--engine auto`) or force the `easy-v1` hybrid pipeline (`--engine hybrid --hybrid-quality-profile easy`):
+New runs default to `--engine auto` and `--hybrid-quality-profile easy` (`easy-v2` + Single-Writer Streaming QA), using the bundled calibration artifact `templates/calibration/v2130-gemma4-26b-qat.json` automatically when `.env` leaves the calibration variables unset. Configure loopback `llama-server` paths in `.env` (`Gemma-4-26B-A4B QAT` + optional MTP) when running locally, or pass `--engine agy` for pure cloud translation:
 
 ```powershell
 $env:PYTHONUTF8=1
-# Calibrated auto routing (uses templates/calibration/v2120-gemma4-26b-qat.json)
-uv run python main.py orchestrate --workspace books/<book-slug> --engine auto --hybrid-qa-mode selective --qa-repair auto --start-at translate --stop-after qa
+# Default v2.13.0 auto routing (easy-v2 + Streaming QA, bundled v2130 calibration)
+uv run python main.py orchestrate --workspace books/<book-slug> --engine auto --start-at translate --stop-after qa
 
-# Direct easy-v1 hybrid run
+# Explicit pure-cloud override (disables local llama-server, uses legacy/report)
+uv run python main.py orchestrate --workspace books/<book-slug> --engine agy --start-at translate --stop-after qa
+
+# Direct easy-v2 hybrid run (skips difficulty classifier)
 uv run python main.py orchestrate --workspace books/<book-slug> --engine hybrid --hybrid-quality-profile easy --start-at translate --stop-after qa
 ```
 
-See [docs/runbooks/v212-easy-hybrid-and-auto-operations.md](docs/runbooks/v212-easy-hybrid-and-auto-operations.md) for GPU/VRAM preflight, `reports/difficulty.yaml` inspection, milestone 20/40 monitoring, `needs_repair` recovery (`--qa-repair-manifest`), and safe rollback.
+See [docs/runbooks/v212-easy-hybrid-and-auto-operations.md](docs/runbooks/v212-easy-hybrid-and-auto-operations.md) for GPU/VRAM preflight, `reports/difficulty.yaml` inspection, milestone 20/40 monitoring, Single-Writer Streaming QA, `needs_repair` recovery (`--qa-repair-manifest`), and safe rollback.
 
 ### 3. Existing Workspace Execution
 
@@ -159,7 +172,7 @@ $oc-orchestrate-book books/<book-slug>/
 $codex-orchestrate-book books/<book-slug>/
 ```
 
-### 3. Gate Approvals and Resuming
+### 4. Gate Approvals and Resuming
 
 When a crawl or QA report contains warnings:
 - **Interactive TTY:** The orchestrator displays the gate summary, report path, report hash, and chapter counts, then prompts `Approve [y/N]?`. Answering `y` continues immediately in the same process.
@@ -169,7 +182,7 @@ $env:PYTHONUTF8=1
 uv run python main.py orchestrate --workspace books/<book-slug> --resume --decision approve
 ```
 
-### 4. Explicit Workspace Initialization (Advanced / Manual)
+### 5. Explicit Workspace Initialization (Advanced / Manual)
 
 If you prefer to initialize a directory before running:
 
@@ -178,7 +191,7 @@ $env:PYTHONUTF8=1
 uv run python main.py init-book --slug <book-slug> --title "<title>" --source-url "<source-url>" --style <style> [--author "<author>"]
 ```
 
-### 5. Individual Phase Skills (Thin Compatibility Wrappers)
+### 6. Individual Phase Skills (Thin Compatibility Wrappers)
 
 Individual phase skills delegate directly to `orchestrate --start-at <phase> --stop-after <phase>`:
 

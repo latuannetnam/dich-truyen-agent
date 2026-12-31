@@ -20,7 +20,7 @@ Thin compatibility entrypoint for the chapter translation phase of the novel tra
    uv run python main.py orchestrate --workspace books/<book-slug> --start-at translate --stop-after translate [--engine <agy|hybrid|auto>] [--hybrid-quality-profile <legacy|balanced|easy>] [--agy-translation-model <model-slug>]
    ```
    - Automatically translates book metadata if not already translated.
-   - Uses Zero-Config Adaptive warm sessions on `agy` or opt-in calibrated difficulty routing / `easy-v1` hybrid (see `docs/runbooks/v212-easy-hybrid-and-auto-operations.md`).
+   - Uses calibrated difficulty routing (`--engine auto` default) / `easy-v2` hybrid with Single-Writer Streaming QA, or `--engine agy` pure-cloud Zero-Config Adaptive warm sessions (see `docs/runbooks/v212-easy-hybrid-and-auto-operations.md`).
    - Enforces strict narrative predecessor context and attempt-scoped staging verification.
    - Atomically promotes completed chapters and records progress in checkpoints.
 

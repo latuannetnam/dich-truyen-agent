@@ -179,20 +179,16 @@ Current versions:
   `reports/qa-revisions/`) with `--hybrid-qa-mode <selective|full>`,
   `--qa-repair <report|auto>`, and `--qa-repair-manifest <path>`. See ADR-0013 and
   [docs/runbooks/v212-easy-hybrid-and-auto-operations.md](docs/runbooks/v212-easy-hybrid-and-auto-operations.md).
-  - **`v2.13-core` opt-in update (pending `v2.13-acceptance`):** Bumps default revision for
-    `--engine auto` and `--hybrid-quality-profile easy` to `easy-v2` while preserving full
-    `easy-v1` resume, QA, and export compatibility (`SUPPORTED_EASY_REVISIONS = {"easy-v1", "easy-v2"}`).
-    Ships bundled default `templates/calibration/v2130-gemma4-26b-qat.json`
-    (`v2130-features-v1`, anchor-only OOD gate on `transliteration_dots_per_1k` and
-    `foreign_entities_per_1k`, `cross_reads = 0`). Converts invalid/missing local runtime or
-    calibration configs into Vietnamese remediation pauses (`exit_code = 2`,
-    `local_runtime_remediation_required` / `calibration_remediation_required`) with automatic
-    `.env` reload on `--resume`. Upgrades `final_qa` to balanced 3-chapter (`<= 7,500` CJK) /
-    2-chapter (`<= 6,800` CJK) parallel batching (`max_workers=5`, anti-orphan tail rebalance,
-    `checked_last_region` truncation retry), adds soft `<archaic_diction_hints>` for `easy-v2`
-    archaic tone, locks middle-dot (`·`/`・`/`•`) foreign transliterated terms, and enforces
-    `verify_author_note_fidelity`. Global CLI default stays `--engine agy` until Chặng 2
-    (`v2.13-acceptance`) passes and unseals chapters `1100–1139`. See
+  - **`v2.13-core` opt-in update (superseded by `v2.13` global default promotion above):**
+    Bumped default revision for `--engine auto` and `--hybrid-quality-profile easy` to
+    `easy-v2` while preserving full `easy-v1` resume, QA, and export compatibility
+    (`SUPPORTED_EASY_REVISIONS = {"easy-v1", "easy-v2"}`). Shipped bundled default
+    `templates/calibration/v2130-gemma4-26b-qat.json` (`v2130-features-v1`, anchor-only
+    OOD gate on `transliteration_dots_per_1k` and `foreign_entities_per_1k`,
+    `cross_reads = 0`), Vietnamese remediation pauses (`exit_code = 2`),
+    soft `<archaic_diction_hints>`, middle-dot (`·`/`・`/`•`) foreign term locking, and
+    `verify_author_note_fidelity`. Initially kept `--engine agy` as global default until
+    `v2.13.0` promoted `--engine auto` and `easy-v2` + Single-Writer Streaming QA. See
     [2026-12-30-v2130-core-easy-v2-and-auto-routing-design.md](docs/superpowers/specs/2026-12-30-v2130-core-easy-v2-and-auto-routing-design.md).
 
 
@@ -200,8 +196,10 @@ Versioned changes must update:
 
 - `pyproject.toml` (`version = "X.Y.Z"`) and `src/dich_truyen_agent/__init__.py` (`__version__`).
 - `ARCHITECTURE.md`, including an ADR entry for the decision.
+- `README.md`, `.env.example`, and `docs/runbooks/v212-easy-hybrid-and-auto-operations.md`.
 - `.harness/source/**` when generated harness behavior changes.
-- Generated adapters via `tools/sync_harness_adapters.py`.
+- Generated adapters via `tools/sync_harness_adapters.py` (mechanically enforced by
+  `tools/sync_harness_adapters.py --check` and `.githooks/pre-commit`).
 - Tests that prove CLI contracts, generated adapter sync, and compatibility
   with existing quality gates.
 
@@ -229,12 +227,12 @@ books/<book-slug>/
     ├── source-scope.yaml   # Provenance-backed frozen prefix scope (when --limit is set)
     ├── difficulty.yaml     # v2.12 projected book difficulty classification & routing decision
     ├── routing-pointer.json # v2.12 cross-run routing lock & epoch pointer
-    ├── easy-provenance.json # v2.12 per-chapter easy-v1 provenance, is_note & qa_audited_sha256
+    ├── easy-provenance.json # v2.12/v2.13 per-chapter easy-v1/easy-v2 provenance, is_note & qa_audited_sha256
     ├── qa-report.yaml      # Translation QA findings
-    ├── qa-repair.yaml      # v2.12 post-save batched bilingual final QA & repair report
-    ├── qa-revisions/       # v2.12 transactional QA revision backups & recovery state
+    ├── qa-repair.yaml      # v2.12/v2.13 post-save batched bilingual final QA & repair report
+    ├── qa-revisions/       # v2.12/v2.13 transactional QA revision backups & recovery state
     ├── glossary-conflicts.yaml # Glossary merge conflict log
-    └── runs/               # Orchestrator run summaries, SQLite checkpoints, routing.jsonl & attempt journals
+    └── runs/               # Orchestrator run summaries, SQLite checkpoints, routing.jsonl, pre_qa_snapshots/ & attempt journals
 ```
 
 External runtime locks are stored outside the book workspace at
@@ -1414,7 +1412,7 @@ Cross-book evaluation revealed that local `Gemma-4-26B-A4B QAT` excels on modern
 
 #### `v2.13` Global Default Promotion (`v2.13.0`, User-Approved Practical Reading Defaults)
 
-- **Global defaults updated:** New runs default to `--engine auto` and `--hybrid-quality-profile easy` (`easy-v2`, `qa_mode: selective`, `qa_repair: auto`). Existing runs resumed without explicit overrides keep legacy pinning (`agy` / `legacy-v2112`), and explicit `--engine agy` stays pure cloud (`legacy` profile, `qa_mode: null`, `qa_repair: report`).
+- **Global defaults updated:** New runs default to `--engine auto` and `--hybrid-quality-profile easy` (`easy-v2`, `qa_mode: selective`, `qa_repair: auto`), using bundled calibration `templates/calibration/v2130-gemma4-26b-qat.json` (`digest: fdc742935ce32a7a4a7f18dcb6f87c83d8d4d637eb3bc874dad7088caead0bed`) when `.env` leaves calibration variables unset. Existing runs resumed without explicit overrides keep legacy pinning (`agy` / `legacy-v2112`), and explicit `--engine agy` stays pure cloud (`legacy` profile, `qa_mode: null`, `qa_repair: report`).
 - **Single-Writer Streaming QA (`streaming_qa.py`):** Overlaps 2-chapter genre-aware `final_qa` (plus short-chapter tail anti-orphan merge `<= 6,000` CJK, per-line patch salvage, and selective Pass-2 outlier polish `>= 6` defects or unresolved bracket/patch issues) in RAM on `ThreadPoolExecutor(max_workers=2)` while the main thread remains the sole writer for `qa_transaction`, `easy-provenance.json`, `pre_qa_snapshots/`, and `tracer`.
 - **Resilience guards:** Adds `gemma4-assistant` MTP architecture compatibility, local 1-turn `author_note` retry (`:00` clock normalization + echo guard), deterministic `【…】` → `[…]` repair hints, and `has_severe_bracket_collapse` escalation (`missing >= 2` and `(missing >= 3 or missing/src > 15%)`) so merged system-panel chapters escalate cleanly to `agy`.
 - **Empirical basis:** Across `v2131` (45 chapters, 4 books, 3 genres), Streaming QA achieved `90.4%–103.1%` throughput parity vs `L0` and `8.20–8.50` blind quality (`0` crashes, `0` duplicate `qa_node` calls, `0` `author_note` escalations). Strict §9 `main_45_pass` remained `false` (`continuous 1100–1139` sealed); promoted as `v2.13.0` global default by user decision for personal-reading ergonomics. See [2026-12-30-v2131-streaming-qa-acceptance.md](docs/benchmarks/2026-12-30-v2131-streaming-qa-acceptance.md).

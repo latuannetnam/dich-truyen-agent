@@ -1,10 +1,10 @@
-# Operational Runbook: `v2.12` / `v2.13-core` Book Difficulty Routing (`--engine auto`) & Easy-Hybrid (`easy-v2`)
+# Operational Runbook: `v2.13` Book Difficulty Routing (`--engine auto`) & Easy-Hybrid (`easy-v2` + Streaming QA)
 
-This runbook guides Main Agents and operators running Dich Truyen Agent with opt-in book-difficulty routing (`--engine auto`), the unified Easy-Hybrid translation pipeline (`--hybrid-quality-profile easy`, now defaulting to **`easy-v2`** while maintaining full **`easy-v1`** resume/QA/export compatibility), periodic quality monitoring, and transactional batched `final_qa`.
+This runbook guides Main Agents and operators running Dich Truyen Agent with the **`v2.13.0` default** book-difficulty routing (`--engine auto`), the unified Easy-Hybrid translation pipeline (`--hybrid-quality-profile easy` -> **`easy-v2`**, maintaining full **`easy-v1`** resume/QA/export compatibility), **Single-Writer Streaming QA**, periodic quality monitoring, and transactional 2-chapter genre-aware `final_qa`.
 
-- **Architecture & ADR:** [ARCHITECTURE.md](../../ARCHITECTURE.md) (`v2.12` / `ADR-0013` + `v2.13-core` addendum)
-- **Design specs:** [2026-12-28-v2120-book-difficulty-and-easy-hybrid-design.md](../superpowers/specs/2026-12-28-v2120-book-difficulty-and-easy-hybrid-design.md) · [2026-12-30-v2130-core-easy-v2-and-auto-routing-design.md](../superpowers/specs/2026-12-30-v2130-core-easy-v2-and-auto-routing-design.md)
-- **45-chapter acceptance report:** [2026-12-28-v2120-easy-hybrid-acceptance.md](../benchmarks/2026-12-28-v2120-easy-hybrid-acceptance.md)
+- **Architecture & ADR:** [ARCHITECTURE.md](../../ARCHITECTURE.md) (`v2.13` / `ADR-0013` + `v2.13` default promotion)
+- **Design specs:** [2026-12-28-v2120-book-difficulty-and-easy-hybrid-design.md](../superpowers/specs/2026-12-28-v2120-book-difficulty-and-easy-hybrid-design.md) · [2026-12-30-v2130-core-easy-v2-and-auto-routing-design.md](../superpowers/specs/2026-12-30-v2130-core-easy-v2-and-auto-routing-design.md) · [2026-12-30-v2131-streaming-qa-and-outlier-polish-design.md](../superpowers/specs/2026-12-30-v2131-streaming-qa-and-outlier-polish-design.md)
+- **Acceptance reports:** [2026-12-30-v2131-streaming-qa-acceptance.md](../benchmarks/2026-12-30-v2131-streaming-qa-acceptance.md) (primary `v2.13` 45-chapter report) · [2026-12-28-v2120-easy-hybrid-acceptance.md](../benchmarks/2026-12-28-v2120-easy-hybrid-acceptance.md) (historical `v2.12`)
 
 ---
 
@@ -41,7 +41,7 @@ If an explicit calibration override is partial, missing, or digest-mismatched, `
 ### 2.2 Verify Loopback `llama-server` & GPU VRAM
 Local inference is strictly loopback-only (`http://127.0.0.1:1235` by default) and requires `~10.5–11.5 GiB` free VRAM for `Gemma-4-26B-A4B-it-qat-UD-Q4_K_XL` + MTP at a `16k` slot.
 
-1. Confirm `.env` defines machine-local paths (`DICH_TRUYEN_LLAMA_BIN`, `DICH_TRUYEN_LLAMA_MODEL`, and optionally `DICH_TRUYEN_LLAMA_MTP_MODEL` or `none`). Missing or invalid runtime config pauses cleanly (`exit code 2`, `error_code: local_runtime_remediation_required`) and reloads `.env` automatically on `--resume` (preserving explicit CLI overrides).
+1. Confirm `.env` defines machine-local paths (`DICH_TRUYEN_LLAMA_BIN`, `DICH_TRUYEN_LLAMA_MODEL`, and optionally `DICH_TRUYEN_LLAMA_MTP_MODEL` or `none`; `gemma4-assistant` / `*_mtp` / `*_draft` MTP companion architectures are accepted automatically by `llama_server.py`). Missing or invalid runtime config pauses cleanly (`exit code 2`, `error_code: local_runtime_remediation_required`) and reloads `.env` automatically on `--resume` (preserving explicit CLI overrides).
 2. In interactive agent sessions, **ask the user before launching GPU workloads or stopping GPU containers** (e.g., WSL Docker services holding VRAM).
 3. Verify free VRAM and loopback health before running:
 
@@ -66,16 +66,19 @@ All cloud `agy` calls (seed chapters, escalation, `source_review`, `probe`, `eas
 Always set `$env:PYTHONUTF8=1` (and `$env:UV_CACHE_DIR="$PWD\.uv-cache"` in sandboxed sessions):
 
 ```powershell
-# 1. Full book lifecycle with calibrated auto routing (confirm --style with user first)
-uv run python main.py orchestrate --url "<source-url>" --slug <book-slug> --style <style> --engine auto [--limit <N>] [-y]
+# 1. Default v2.13.0 full lifecycle (--engine auto, easy-v2, Streaming QA; confirm --style with user first)
+uv run python main.py orchestrate --url "<source-url>" --slug <book-slug> --style <style> [--limit <N>] [-y]
 
-# 2. Run translate + batched final QA on an existing crawl-approved workspace using auto routing
-uv run python main.py orchestrate --workspace books/<book-slug> --engine auto --hybrid-qa-mode selective --qa-repair auto --start-at translate --stop-after qa
+# 2. Default translate + QA on an existing crawl-approved workspace (--engine auto, bundled v2130 calibration)
+uv run python main.py orchestrate --workspace books/<book-slug> --start-at translate --stop-after qa
 
-# 3. Force easy-v1 hybrid directly (skips difficulty classifier)
+# 3. Explicit pure-cloud override (never starts llama-server, uses legacy/report)
+uv run python main.py orchestrate --workspace books/<book-slug> --engine agy --start-at translate --stop-after qa
+
+# 4. Force easy-v2 hybrid directly (skips difficulty classifier)
 uv run python main.py orchestrate --workspace books/<book-slug> --engine hybrid --hybrid-quality-profile easy --hybrid-qa-mode selective --qa-repair auto --start-at translate --stop-after qa
 
-# 4. Run full per-chapter semantic QA instead of selective QA (higher cloud token cost)
+# 5. Full per-chapter semantic QA instead of selective QA (higher cloud token cost)
 uv run python main.py orchestrate --workspace books/<book-slug> --engine hybrid --hybrid-quality-profile easy --hybrid-qa-mode full --start-at translate --stop-after qa
 ```
 
@@ -94,7 +97,7 @@ Main Agents must preserve context protection at all times:
 | `books/<slug>/reports/easy-provenance.json` | `books/<slug>/staging/*.txt` |
 | `books/<slug>/reports/routing-pointer.json` | `books/<slug>/reports/qa-revisions/*/*.txt` |
 | `books/<slug>/reports/runs/<run_id>/routing.jsonl` | Full prose dumps from any benchmark clone |
-| `books/<slug>/reports/qa-repair.yaml` | |
+| `books/<slug>/reports/qa-repair.yaml` | `books/<slug>/reports/runs/<run_id>/pre_qa_snapshots/*.txt` |
 | `books/<slug>/reports/qa-report.yaml` | |
 
 ---
@@ -108,22 +111,25 @@ Main Agents must preserve context protection at all times:
    - Runs an isolated `source_review` (`<= 3` sentence-bounded excerpts of `<= 800` CJK each via `escalation_model`). High-confidence `hard` or `insufficient_data` routes directly to `agy`.
    - Otherwise runs up to `5` disposable post-seed probe chapters (never mutating `translations/` or `state.yaml`) and requires `>= 3` prose chapters with `local_mean >= 7.5`, `hybrid_mean >= 8.0`, `final_errors == 0`, and `note_failures == 0` to choose `hybrid`; any miss or error falls back safely to `agy` and stops any probe-spawned `llama-server`.
 
-### 5.2 Periodic `easy_monitor`, Foreign Term Locking & Author Notes
+### 5.2 Periodic `easy_monitor`, Foreign Term Locking, Author Notes & Bracket Guards
 - Every `20`th official `easy-v1`/`easy-v2` chapter (`ch. 20, 40, ...`) triggers an isolated quality audit (`score >= 8.0`, `errors == 0`, `brackets_ok == true`).
 - A single failure increments `streak` (`0 -> 1`) and rescues the chapter.
 - A second consecutive milestone failure triggers a **3-passage confirmation** (centered `<= 400` CJK excerpts at `1/6`, `3/6`, `5/6` of the interval). If `>= 2` passages fail, `RoutingStore` persists `locked_engine: agy` into `reports/routing-pointer.json` and `reports/difficulty.yaml`.
 - **Cross-run lock protection:** Plain `--resume` or `--engine auto` will **not** clear `locked_engine: agy`. To intentionally re-enter hybrid after investigating, pass an explicit override `--resume --engine hybrid` (which increments `routing_epoch` and resets `streak`/`audit_count` to `0`).
-- **Foreign `·` term locking & note fidelity:** Middle-dot transliterated foreign names (`·`/`・`/`•`) are extracted and pinned as required glossary entries (`hybrid_glossary.py`, `easy_prompt.py`), and runtime author notes are checked deterministically via `verify_author_note_fidelity` (header, numbers, completeness).
+- **Foreign `·` term locking:** Middle-dot transliterated foreign names (`·`/`・`/`•`) are extracted and pinned as required glossary entries (`hybrid_glossary.py`, `easy_prompt.py`).
+- **Author note fidelity & local 1-turn retry:** Runtime author notes are checked deterministically via `verify_author_note_fidelity` (header, numbers with `:00` clock normalization such as `8:00 -> 8 giờ`, completeness, and echo guard). Failures trigger a local 1-turn retry before falling back to `agy`.
+- **Deterministic bracket hints & severe bracket-collapse escalation:** `find_bracket_fidelity_bad_lines()` detects `【…】` → `[…]` mismatches and feeds local repair hints. When merged system panels collapse severely (`has_severe_bracket_collapse()`: `missing >= 2` and `(missing >= 3 or missing/src > 15%)`), the chapter escalates cleanly to `agy`.
 
 ---
 
-## 6. Post-Save Batched Bilingual `final_qa` & `needs_repair` Recovery
+## 6. Single-Writer Streaming QA, 2-Chapter Genre-Aware `final_qa` & `needs_repair` Recovery
 
-When an `easy-v1` or `easy-v2` workspace reaches `qa_node` (`--qa-repair auto`, default for `easy_revision_managed` workspaces):
+When an `easy-v1` or `easy-v2` workspace translates and reaches `qa_node` (`--qa-repair auto`, default for `easy_revision_managed` workspaces):
 
-1. **Balanced Interleaved Batched Bilingual QA:** Chapters recorded as `revision: easy-v1` or `easy-v2` in `reports/easy-provenance.json` (excluding `is_note: true` and chapters whose `qa_audited_sha256` already matches the current file SHA-256) are grouped into balanced batches of up to **`3` chapters / `7,500` CJK** (`2`-chapter pairs capped at `6,800` CJK, with anti-orphan tail rebalancing `[3, 1] -> [2, 2]`) and audited concurrently (`ThreadPoolExecutor(max_workers=5)`) using side-by-side `[L<n>] <source> || <translation>` alignment. For `easy-v2` chapters, soft `<archaic_diction_hints>` flag potential modern tone slips without forcing unnecessary defect entries, and `checked_last_region` verification drops stale truncated entries before retrying truncated responses.
-2. **Transactional Revision Commits:** Verified line patches are committed atomically via `qa_transaction` (`reports/qa-revisions/<rev_id>/` backup snapshots + `state.yaml` SHA-256 updates + `reports/qa-repair.yaml`). Interrupted revisions auto-recover on the next run.
-3. **Handling `needs_repair` (`exit code 3`):**
+1. **Single-Writer Streaming QA (`StreamingEasyQACoordinator`):** During `translate_node`, eligible `easy-v2` chapters (excluding `is_note: true` and chapters whose `qa_audited_sha256` already matches the current file SHA-256) are grouped into **2-chapter genre-aware batches (`<= 6,800` CJK, with short-chapter tail merge `<= 6,000` CJK `[2, 1] -> [3]` to avoid single-chapter tail overhead)** and audited in RAM on background workers (`ThreadPoolExecutor(max_workers=2)`) using side-by-side `[L<n>] <source> || <translation>` alignment while the GPU translates subsequent chapters. The main thread remains the **sole writer**: it snapshots pre-QA files to `reports/runs/<run_id>/pre_qa_snapshots/ch-XXXX.txt`, commits verified patches atomically via `qa_transaction`, and records `qa_audited_sha256` in `reports/easy-provenance.json`. When `qa_node` runs afterward, chapters whose `qa_audited_sha256` already matches their file SHA-256 are skipped with zero duplicate cloud calls.
+2. **Truncation Retry, Per-Line Patch Salvage & Selective Pass-2 Outlier Polish:** `checked_last_region` verification is enforced for `>= 2`-chapter batches (dropping stale truncated entries before retrying truncated responses). Per-line patch salvage (`validate_bilingual_patch_with_meta`) applies clean patches while rejecting any line with CJK leakage, archaic/modern pronoun regressions, or bracket-multiset regressions. Outlier chapters (`>= 6` defects, `OUTLIER_DEFECT_THRESHOLD = 6`, or unresolved bracket/patch issues) receive a targeted Pass-2 polish.
+3. **Transactional Revision Commits:** Verified line patches are committed atomically via `qa_transaction` (`reports/qa-revisions/<rev_id>/` backup snapshots + `state.yaml` SHA-256 updates + `reports/qa-repair.yaml`). Interrupted revisions auto-recover on the next run.
+4. **Handling `needs_repair` (`exit code 3`):**
    - If `final_qa` exhausts its bounded `2` auto-repair rounds with unresolved severe findings, `reports/qa-repair.yaml` records `status: needs_repair` and the orchestrator blocks (`exit code 3`).
    - Prepare a verified manifest JSON inside the workspace's `staging/` directory (e.g., `books/<book-slug>/staging/qa-fix.json`) and apply it exclusively inside a QA-only span:
 
