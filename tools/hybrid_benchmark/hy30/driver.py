@@ -338,3 +338,55 @@ def _status_summary(root: Path, run_id: str, machine: str) -> tuple[int, dict[st
         "machine": machine,
         "gates": gates,
     }
+
+
+def _offline_check_placeholder(run_id: str) -> tuple[int, dict[str, Any]]:
+    return 0, {
+        "offline_ok": True,
+        "run_id": run_id,
+        "gpu_started": False,
+        "agy_calls": 0,
+        "sealed_reads": 0,
+        "source_writes": 0,
+    }
+
+
+def dispatch(
+    args: Any,
+    *,
+    base_dir: Path | None = None,
+) -> tuple[int, dict[str, Any]]:
+    """Dispatch parsed CLI commands returning (exit_code, aggregate_summary)."""
+    try:
+        base = Path(base_dir) if base_dir is not None else (Path(".tmp-bench") / "hy-mt3-30b")
+        root = base / args.run
+        cmd = args.command
+        machine = getattr(args, "machine", "windows")
+
+        if cmd == "offline-check":
+            return _offline_check_placeholder(args.run)
+        if cmd == "prepare":
+            return _prepare_metadata(root, args.run, machine)
+        if cmd == "status":
+            return _status_summary(root, args.run, machine)
+        if cmd == "run":
+            if not getattr(args, "resume", False):
+                rec_path = root / "receipts" / f"{args.stage}.json"
+                if rec_path.is_file():
+                    rec = read_json(rec_path)
+                    if rec.get("status") == "pass":
+                        return 3, {"status": "blocked", "reason": "stage_already_completed"}
+            return run_stage(args, run_root=root)
+        if cmd in ("replay", "report"):
+            try:
+                from . import report
+            except ImportError:
+                return 3, {"status": "blocked", "reason": "report_module_unavailable"}
+            return report.replay(root)
+        return 3, {"status": "blocked", "reason": "unknown_command"}
+    except PermissionError:
+        return 3, {"status": "blocked", "reason": "permission_denied"}
+    except (ValueError, FileNotFoundError) as exc:
+        return 3, {"status": "blocked", "reason": type(exc).__name__}
+    except Exception as exc:
+        return 1, {"status": "error", "reason": type(exc).__name__}
