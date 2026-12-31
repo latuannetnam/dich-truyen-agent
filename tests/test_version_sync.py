@@ -67,7 +67,7 @@ def _seed_version_tree(
         f"# DICH_TRUYEN_DIFFICULTY_DIGEST={digest}\n",
         encoding="utf-8",
     )
-    (root / "docs" / "runbooks" / "v212-easy-hybrid-and-auto-operations.md").write_text(
+    (root / "docs" / "runbooks" / "hybrid-and-auto-operations.md").write_text(
         f"# Runbook v{minor}\n"
         f"Default `--engine {engine}` and `--hybrid-quality-profile {profile}`.\n"
         f"DICH_TRUYEN_DIFFICULTY_CALIBRATION={cal_relpath}\n"
@@ -117,7 +117,7 @@ def test_check_version_sync_detects_pyproject_drift(tmp_path: Path) -> None:
         "__init__.py",
         "ARCHITECTURE.md",
         "README.md",
-        "v212-easy-hybrid-and-auto-operations.md",
+        "hybrid-and-auto-operations.md",
         "shared-main-agent.md",
         "AGENTS.md",
         "CLAUDE.md",
@@ -137,7 +137,7 @@ def test_check_version_sync_detects_default_engine_and_profile_drift(
     for marker in (
         "README.md",
         ".env.example",
-        "v212-easy-hybrid-and-auto-operations.md",
+        "hybrid-and-auto-operations.md",
         "shared-main-agent.md",
         "orchestrate-book.md",
     ):

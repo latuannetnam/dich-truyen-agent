@@ -26,7 +26,7 @@ agent harness adapters. It avoids a long-running UI or centralized server, so
 the workspace stays local, resumable, and inspectable.
 
 - **Architecture & ADRs:** [ARCHITECTURE.md](ARCHITECTURE.md) (`v2.13` / `ADR-0001..ADR-0013`)
-- **v2.13 Operational Runbook (Hybrid & Auto Routing):** [docs/runbooks/v212-easy-hybrid-and-auto-operations.md](docs/runbooks/v212-easy-hybrid-and-auto-operations.md)
+- **v2.13 Operational Runbook (Hybrid & Auto Routing):** [docs/runbooks/hybrid-and-auto-operations.md](docs/runbooks/hybrid-and-auto-operations.md)
 - **v2.13.1 Streaming QA 45-Chapter Acceptance Report:** [docs/benchmarks/2026-12-30-v2131-streaming-qa-acceptance.md](docs/benchmarks/2026-12-30-v2131-streaming-qa-acceptance.md)
 - **v2.12 45-Chapter Acceptance Report (Historical):** [docs/benchmarks/2026-12-28-v2120-easy-hybrid-acceptance.md](docs/benchmarks/2026-12-28-v2120-easy-hybrid-acceptance.md)
 
@@ -153,7 +153,7 @@ uv run python main.py orchestrate --workspace books/<book-slug> --engine agy --s
 uv run python main.py orchestrate --workspace books/<book-slug> --engine hybrid --hybrid-quality-profile easy --start-at translate --stop-after qa
 ```
 
-See [docs/runbooks/v212-easy-hybrid-and-auto-operations.md](docs/runbooks/v212-easy-hybrid-and-auto-operations.md) for GPU/VRAM preflight, `reports/difficulty.yaml` inspection, milestone 20/40 monitoring, Single-Writer Streaming QA, `needs_repair` recovery (`--qa-repair-manifest`), and safe rollback.
+See [docs/runbooks/hybrid-and-auto-operations.md](docs/runbooks/hybrid-and-auto-operations.md) for GPU/VRAM preflight, `reports/difficulty.yaml` inspection, milestone 20/40 monitoring, Single-Writer Streaming QA, `needs_repair` recovery (`--qa-repair-manifest`), and safe rollback.
 
 ### 3. Existing Workspace Execution
 

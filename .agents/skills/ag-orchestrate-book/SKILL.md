@@ -130,7 +130,7 @@ uv run python main.py orchestrate --workspace books/<book-slug> `
 - `--qa-repair-manifest <path>`: Operator-supplied recovery manifest (only allowed with `--start-at qa --stop-after qa` on a content-blocked group).
 - `--allow-harness-permission-bypass`: Explicit opt-in flag to bypass harness interactive prompts.
 
-For step-by-step `--engine auto`, `easy-v2`, Single-Writer Streaming QA, GPU/VRAM preflight, milestone monitoring, `needs_repair` recovery, and rollback procedures, follow `docs/runbooks/v212-easy-hybrid-and-auto-operations.md`.
+For step-by-step `--engine auto`, `easy-v2`, Single-Writer Streaming QA, GPU/VRAM preflight, milestone monitoring, `needs_repair` recovery, and rollback procedures, follow `docs/runbooks/hybrid-and-auto-operations.md`.
 
 ## Status and Exit Codes
 

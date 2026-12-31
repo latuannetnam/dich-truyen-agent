@@ -724,7 +724,7 @@ def check_version_sync(root: Path = ROOT) -> list[str]:
         readme_markers.append(cal_digest)
     _check_required_markers(root, "README.md", tuple(readme_markers), errors)
 
-    runbook_rel = "docs/runbooks/v212-easy-hybrid-and-auto-operations.md"
+    runbook_rel = "docs/runbooks/hybrid-and-auto-operations.md"
     runbook_markers = [tag]
     if default_engine:
         runbook_markers.append(f"--engine {default_engine}")

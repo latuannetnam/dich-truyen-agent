@@ -178,7 +178,7 @@ Current versions:
   `qa_alignment.py`, `qa_transaction.py`, `reports/qa-repair.yaml`,
   `reports/qa-revisions/`) with `--hybrid-qa-mode <selective|full>`,
   `--qa-repair <report|auto>`, and `--qa-repair-manifest <path>`. See ADR-0013 and
-  [docs/runbooks/v212-easy-hybrid-and-auto-operations.md](docs/runbooks/v212-easy-hybrid-and-auto-operations.md).
+  [docs/runbooks/hybrid-and-auto-operations.md](docs/runbooks/hybrid-and-auto-operations.md).
   - **`v2.13-core` opt-in update (superseded by `v2.13` global default promotion above):**
     Bumped default revision for `--engine auto` and `--hybrid-quality-profile easy` to
     `easy-v2` while preserving full `easy-v1` resume, QA, and export compatibility
@@ -196,7 +196,7 @@ Versioned changes must update:
 
 - `pyproject.toml` (`version = "X.Y.Z"`) and `src/dich_truyen_agent/__init__.py` (`__version__`).
 - `ARCHITECTURE.md`, including an ADR entry for the decision.
-- `README.md`, `.env.example`, and `docs/runbooks/v212-easy-hybrid-and-auto-operations.md`.
+- `README.md`, `.env.example`, and `docs/runbooks/hybrid-and-auto-operations.md`.
 - `.harness/source/**` when generated harness behavior changes.
 - Generated adapters via `tools/sync_harness_adapters.py` (mechanically enforced by
   `tools/sync_harness_adapters.py --check` and `.githooks/pre-commit`).
@@ -1378,7 +1378,7 @@ Benchmarking on `books/kiem-lai` established that local `Gemma-4-26B-A4B QAT-UD-
 - **Architecture version:** v2.12
 - **Design spec:** [2026-12-28-v2120-book-difficulty-and-easy-hybrid-design.md](docs/superpowers/specs/2026-12-28-v2120-book-difficulty-and-easy-hybrid-design.md)
 - **Benchmark report:** [2026-12-28-v2120-easy-hybrid-acceptance.md](docs/benchmarks/2026-12-28-v2120-easy-hybrid-acceptance.md) · [2026-12-30-v2120-long-tang-field-evaluation.md](docs/benchmarks/2026-12-30-v2120-long-tang-field-evaluation.md) · [2026-12-30-qwen4-vs-gemma4-v2120-benchmark.md](docs/benchmarks/2026-12-30-qwen4-vs-gemma4-v2120-benchmark.md)
-- **Operational runbook:** [v212-easy-hybrid-and-auto-operations.md](docs/runbooks/v212-easy-hybrid-and-auto-operations.md)
+- **Operational runbook:** [hybrid-and-auto-operations.md](docs/runbooks/hybrid-and-auto-operations.md)
 
 #### Context
 
