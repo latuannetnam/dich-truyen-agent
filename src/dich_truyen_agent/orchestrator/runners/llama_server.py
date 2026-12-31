@@ -856,6 +856,8 @@ class LlamaServerRunner:
         top_p: float = 0.9,
         top_k: int | None = None,
         min_p: float | None = None,
+        repeat_penalty: float | None = None,
+        seed: int | None = None,
         cache_prompt: bool | None = None,
         logit_bias: dict[str, float] | None = None,
         balanced: bool = False,
@@ -873,6 +875,10 @@ class LlamaServerRunner:
             payload["top_k"] = top_k
         if min_p is not None:
             payload["min_p"] = min_p
+        if repeat_penalty is not None:
+            payload["repeat_penalty"] = repeat_penalty
+        if seed is not None:
+            payload["seed"] = seed
         if cache_prompt is not None:
             payload["cache_prompt"] = cache_prompt
         if logit_bias:
