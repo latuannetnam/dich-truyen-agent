@@ -587,7 +587,32 @@ def dispatch(
                         "status": "blocked",
                         "reason": "existing_receipt_invalid",
                     }
-            return run_stage(args, run_root=root)
+            if args.stage == "smoke":
+                from .smoke import run_smoke
+
+                return run_stage(
+                    args,
+                    run_root=root,
+                    stage_handler=lambda _, path: run_smoke(
+                        path, args.run, read_hy30_gguf()
+                    ),
+                )
+            if args.stage in {"dev", "pilot"} and machine == "windows":
+                from .t20 import run_t20
+
+                return run_t20(root, args.run, args.stage, read_hy30_gguf())
+            return run_stage(
+                args,
+                run_root=root,
+                stage_handler=lambda stage, _: (
+                    3,
+                    {
+                        "status": "blocked",
+                        "reason": "live_handler_unavailable",
+                        "stage": stage,
+                    },
+                ),
+            )
         if cmd in ("replay", "report"):
             try:
                 from . import report

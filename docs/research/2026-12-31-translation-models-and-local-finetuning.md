@@ -2,9 +2,9 @@
 
 **Tổng hợp ngày 31/12/2026 · Phạm vi dịch tiểu thuyết dài · Ưu tiên chất lượng trước tốc độ**
 
-**Quyết định đề xuất.** Đo Hy-MT3-30B-A3B nguyên bản trước, đối chứng với Gemma 4 26B-A4B QAT đang dùng. Nếu Hy đạt chất lượng mong muốn, ưu tiên tối ưu cách chạy. Nếu lỗi còn lại chủ yếu lặp theo thể loại, thử adapter trên Hy-MT3 1.8B để kiểm chứng dữ liệu rồi cân nhắc 7B. Nếu lỗi chính là mất mạch hoặc đảo nghĩa, kiểm tra cách chia đoạn và năng lực nền trước khi đầu tư huấn luyện.
+**Kết quả cập nhật ngày 01/01/2027.** Hy-MT3-30B-A3B đã qua smoke trên Windows, trượt dev và dừng ở vòng thử prompt T20-R1 vì cả ba cấu hình có ngữ cảnh đều thiếu độ phủ hợp lệ. Giữ Gemma 4 26B-A4B QAT làm mốc của project. Các phần dưới ghi lại giả thuyết và phương án ban đầu. T20-R1 có phạm vi 30B trên Windows. [Kết quả T20-R1](../benchmarks/2027-01-01-hy-mt3-t20-r1-potential.md)
 
-[Bản thiết kế đối chứng 30B](../superpowers/specs/2026-12-31-hy-mt3-30b-a3b-vs-gemma4-benchmark-design.md) tách điểm dịch local, chất lượng sau cloud QA và chi phí vận hành. Chưa có kết quả dịch truyện Hy-MT3, huấn luyện local hay đo Mac trong nghiên cứu này.
+Bản thiết kế đối chứng 30B quy định cách đo chất lượng local, chất lượng sau cloud QA và chi phí vận hành. Dữ liệu thu được thuộc các vòng smoke và dev trên Windows. [Bản thiết kế đối chứng 30B](../superpowers/specs/2026-12-31-hy-mt3-30b-a3b-vs-gemma4-benchmark-design.md)
 
 ## 1. Bằng chứng công khai nói được gì?
 

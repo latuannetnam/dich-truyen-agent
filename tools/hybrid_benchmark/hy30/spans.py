@@ -10,7 +10,7 @@ from typing import Any
 from dich_truyen_agent.orchestrator.easy_prompt import _split_safe_spans
 from dich_truyen_agent.orchestrator.session_budget import count_cjk_chars
 
-from .prompt import build_t_prompt
+from .prompt import R_MODES, build_t_prompt
 
 INITIAL_H3_CAP_CJK = 1000
 MAX_OUTPUT_TOKENS = 4096
@@ -90,7 +90,11 @@ def fit_span_prompt(
     """
     work_style: dict[str, Any] | str = dict(style) if isinstance(style, dict) else style
     work_tail = prev_chunk_vi if continuation else (tail or "")
-    had_tail = bool(work_tail) and mode == "H3" and not (note or previous_note)
+    had_tail = (
+        bool(work_tail)
+        and mode in {"H3", "R2", "R3", "R4"}
+        and not (note or previous_note)
+    )
     dropped = {"examples": 0, "optional_terms": 0, "tail_sentences": 0}
     soft_cap = 2500
 
@@ -118,7 +122,11 @@ def fit_span_prompt(
                 "tail_used": work_tail if had_tail else "",
             }
         # 1. Drop style examples
-        if isinstance(work_style, dict) and work_style.get("examples"):
+        if (
+            mode not in R_MODES
+            and isinstance(work_style, dict)
+            and work_style.get("examples")
+        ):
             dropped["examples"] += len(work_style["examples"])
             work_style = {**work_style, "examples": []}
             continue
@@ -211,6 +219,7 @@ def is_truncated_output(
     completion_tokens: int,
     text: str,
     max_output_tokens: int = MAX_OUTPUT_TOKENS,
+    source_span: str | None = None,
 ) -> bool:
     """Detect length-truncated outputs conservatively."""
     if truncated:
@@ -220,6 +229,15 @@ def is_truncated_output(
     if int(completion_tokens or 0) >= max_output_tokens:
         return True
     stripped = (text or "").rstrip()
+    if source_span is not None and not stripped:
+        return True
+    if (
+        finish_reason == "stop"
+        and source_span
+        and source_span.rstrip().endswith(("：", ":"))
+        and stripped.endswith(("：", ":"))
+    ):
+        return False
     if stripped and stripped[-1] in {",", ";", ":", "，", "；", "：", "、", "（", "("}:
         return True
     return False
@@ -231,6 +249,7 @@ def generate_span_with_single_split(
     generate_fn: Callable[[tuple[int, int], str], dict[str, Any]],
     *,
     initial_tail: str = "",
+    source_aware: bool = False,
 ) -> dict[str, Any]:
     """Generate a span; on truncation discard it, split once into left+right, and keep all costs."""
     attempts: list[dict[str, Any]] = []
@@ -241,6 +260,7 @@ def generate_span_with_single_split(
         truncated=bool(first.get("truncated", False)),
         completion_tokens=int(first.get("completion_tokens") or 0),
         text=str(first.get("content") or ""),
+        source_span=raw_text[slice(*span)] if source_aware else None,
     ):
         return {
             "status": "ok",
@@ -276,6 +296,7 @@ def generate_span_with_single_split(
         truncated=bool(left_res.get("truncated", False)),
         completion_tokens=int(left_res.get("completion_tokens") or 0),
         text=str(left_res.get("content") or ""),
+        source_span=raw_text[slice(*left)] if source_aware else None,
     ):
         return {
             "status": "incomplete",
@@ -293,6 +314,7 @@ def generate_span_with_single_split(
         truncated=bool(right_res.get("truncated", False)),
         completion_tokens=int(right_res.get("completion_tokens") or 0),
         text=str(right_res.get("content") or ""),
+        source_span=raw_text[slice(*right)] if source_aware else None,
     ):
         return {
             "status": "incomplete",

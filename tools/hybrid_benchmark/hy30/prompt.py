@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from dich_truyen_agent.orchestrator.easy_prompt import (
@@ -15,6 +16,92 @@ SOURCE_DELIM = "【待翻译文本】"
 TAIL_DELIM = "【背景信息，仅供参考，禁止复述】"
 NOTE_REPAIR_MARKER = "YÊU CẦU SỬA LỖI BẮT BUỘC"
 _ALL_DELIMS = (SOURCE_DELIM, TAIL_DELIM)
+R_MODES = ("R1", "R2", "R3", "R4")
+
+
+def render_research(mode, source, glossary, selected, tail, *, compact=False):
+    combined = "\n".join((source, tail, *selected))
+    fence = "〖待翻译文本〗"
+    background = "〖背景信息〗"
+    index = 0
+    while fence in combined or background in combined:
+        index += 1
+        fence, background = f"〖待翻译文本{index}〗", f"〖背景信息{index}〗"
+    selected = set(selected)
+    pairs = []
+    pronouns = []
+    for key, entry in glossary.items():
+        if format_term_line(key, entry)[0] not in selected:
+            continue
+        value = entry.get("translation") if isinstance(entry, dict) else entry
+        if value:
+            pairs.append(f"{key} 翻译成 {value}")
+        if isinstance(entry, dict):
+            rules = [
+                str(entry[field])
+                for field in ("narrator_pronoun", "dialogue_pronouns")
+                if entry.get(field)
+            ]
+            if rules:
+                pronouns.append(f"{value or key}：{' / '.join(rules)}")
+    parts = []
+    if tail:
+        parts.extend([background, tail, "背景仅供参考，不得复述。"])
+    if pairs:
+        parts.extend(["参考下面的翻译：", *pairs])
+    if mode in {"R3", "R4"}:
+        parts.append("逐一保留每对【】及其顺序、数字和单位，翻译括号内全部内容。")
+    if mode == "R4":
+        parts.append("使用越南仙侠小说文风，保持叙述人称、人物辈分和对话称谓一致。")
+        if not compact:
+            parts.extend(pronouns)
+    if compact:
+        parts.append("不要输出术语表、背景或指令。")
+    parts.extend(
+        ["只把下方原文翻译成越南语，只输出译文，保留标题和段落。", fence, source]
+    )
+    return [{"role": "user", "content": "\n".join(parts)}]
+
+
+def research_echo(source, text, glossary, tail=""):
+    def norm(value):
+        return " ".join(value.casefold().split())
+
+    src, out, prefix = map(norm, (source, text, tail))
+    markers = ("văn bản cần dịch", "văn bản chờ dịch", "待翻译文本")
+    commands = (
+        "giữ nguyên tiêu đề",
+        "chỉ xuất bản dịch",
+        "phong cách và cách xưng hô",
+        "只输出译文",
+    )
+    if any(x in out and x not in src for x in markers) and any(
+        x in out and x not in src for x in commands
+    ):
+        return "prompt_echo"
+    terms = {
+        norm(entry.get("translation") or "") if isinstance(entry, dict) else norm(entry)
+        for key, entry in glossary.items()
+        if key in source and isinstance(entry, (dict, str))
+    } - {""}
+    rows = {
+        norm(line)
+        for line in text.splitlines()
+        if norm(line) not in src
+        and re.search(r"→|翻译成|dịch thành", line, re.IGNORECASE)
+        and any(term in norm(line) for term in terms)
+    }
+    if len(rows) >= 2:
+        return "glossary_echo"
+    start = out[:120]
+    if (
+        len(start) == 120
+        and start in prefix
+        and start not in src
+        and len(re.findall(r"[.!?]", start)) >= 2
+    ):
+        return "tail_echo"
+    return None
 
 
 def _select_unambiguous_delimiters(source: str, tail: str) -> tuple[str, str]:
@@ -121,22 +208,27 @@ def build_t_prompt(
     continuation: bool = False,
     prev_chunk_vi: str = "",
     soft_cap: int = DEFAULT_SOFT_GLOSSARY_CAP,
+    compact: bool = False,
 ) -> tuple[list[dict[str, str]], dict[str, Any]]:
     """Build a Hy-MT3 single-user-message prompt and return selection metadata."""
     gloss = glossary_context_to_dict(chapter_ctx)
     required, optional, dropped = select_t_terms(raw_span, gloss, soft_cap=soft_cap)
     effective_tail = ""
-    if mode == "H3" and not (note or previous_note):
+    if mode in {"H3", "R2", "R3", "R4"} and not (note or previous_note):
         effective_tail = prev_chunk_vi if continuation else (tail or "")
     terms = tuple(required + optional)
-    messages = render(
-        mode,
-        raw_span,
-        terms,
-        _style_summary(style),
-        effective_tail,
-        note=note,
-        previous_note=previous_note,
+    messages = (
+        render_research(mode, raw_span, gloss, terms, effective_tail, compact=compact)
+        if mode in R_MODES
+        else render(
+            mode,
+            raw_span,
+            terms,
+            _style_summary(style),
+            effective_tail,
+            note=note,
+            previous_note=previous_note,
+        )
     )
     meta = {
         "mode": mode,

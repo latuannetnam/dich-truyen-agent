@@ -117,6 +117,7 @@ def test_refuses_foreign_server_and_counts_prompt_tokens():
         if request.url.path == "/apply-template":
             return httpx.Response(200, json={"prompt": "<bos>USER:hi"})
         if request.url.path == "/tokenize":
+            assert json.loads(request.content)["parse_special"] is True
             return httpx.Response(200, json={"tokens": [1, 2, 3, 4, 5]})
         return httpx.Response(404)
 

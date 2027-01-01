@@ -146,3 +146,32 @@ def test_blind_bundle_does_not_merge_same_text_with_different_glossary(tmp_path)
     # Each partition call receives the exact glossary_hash matching its candidate(s).
     seen_gloss = {ident["glossary_hash"] for _rid, _bt, ident in seen_calls_idents}
     assert seen_gloss == {"1" * 64, "2" * 64}
+
+
+def test_judge_only_receives_disputed_candidates(tmp_path):
+    judged = []
+
+    def review(role, texts, _context):
+        if role == "judge":
+            judged.extend(texts.values())
+        return {
+            key: dict(
+                reviewer=role,
+                values=[6 if role == "rev2" and value == "disputed" else 8] * 5,
+                errors=0,
+                findings=[],
+                brackets_ok=True,
+            )
+            for key, value in texts.items()
+        }
+
+    candidates = {"G": "agreed", "T": "disputed"}
+    grade_blind_bundle(
+        tmp_path,
+        chapter_key="test:1",
+        seed=42,
+        candidates=candidates,
+        context_identities={key: _ident(value) for key, value in candidates.items()},
+        reviewer_call=review,
+    )
+    assert judged == ["disputed"]

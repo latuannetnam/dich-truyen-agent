@@ -15,6 +15,17 @@ from tools.hybrid_benchmark.hy30.spans import (
 )
 
 
+def test_source_colon_is_valid_only_for_normal_stop():
+    args = dict(
+        source_span="他问：", text="Anh hỏi:", truncated=False, completion_tokens=32
+    )
+    assert not is_truncated_output(**args, finish_reason="stop")
+    assert is_truncated_output(**args, finish_reason="length")
+    assert is_truncated_output(
+        **{**args, "source_span": "他问。"}, finish_reason="stop"
+    )
+
+
 def test_span_boundaries():
     assert fits(3840, 8192) and not fits(3841, 8192)
     assert fits(12032, 16384) and not fits(12033, 16384)

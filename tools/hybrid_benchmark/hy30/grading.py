@@ -165,6 +165,7 @@ def grade_blind_bundle(
         [str, dict[str, str], dict[str, Any]], dict[str, dict[str, Any]]
     ],
     reviewer_ids: tuple[str, str, str] = ("rev1", "rev2", "judge"),
+    separate_orders: bool = False,
 ) -> dict[str, dict[str, Any]]:
     """Blind candidate outputs, isolate mapping under blind/, and resolve ratings strictly."""
     if len(set(reviewer_ids)) != 3:
@@ -216,10 +217,30 @@ def grade_blind_bundle(
         )
 
         part_ident = next(iter(hash_to_ident.values()))
-        r1_map = reviewer_call(reviewer_ids[0], blinded_texts, part_ident)
-        r2_map = reviewer_call(reviewer_ids[1], blinded_texts, part_ident)
-        judge_map: dict[str, dict[str, Any]] | None = None
 
+        def review(index, texts):
+            if not separate_orders:
+                return reviewer_call(reviewer_ids[index], texts, part_ident)
+            keys = list(texts)
+            if index == 1:
+                keys.reverse()
+            mapping = {f"v{index}-{i}": key for i, key in enumerate(keys)}
+            atomic_write_text(
+                Path(run_root) / "blind" / f"{safe_name}{suffix}-review{index}.json",
+                json.dumps(mapping, sort_keys=True),
+            )
+            ballots = reviewer_call(
+                reviewer_ids[index],
+                {k: texts[v] for k, v in mapping.items()},
+                part_ident,
+            )
+            if ballots.keys() != mapping.keys():
+                raise ValueError("invalid ballot coverage")
+            return {mapping[k]: v for k, v in ballots.items()}
+
+        r1_map = review(0, blinded_texts)
+        r2_map = review(1, blinded_texts)
+        disputed = {}
         for opaque_id, content_hash in opaque_to_hash.items():
             ident = hash_to_ident[content_hash]
             is_note = ident["label"] == "author_note"
@@ -228,18 +249,22 @@ def grade_blind_bundle(
                 for r in (r1_map.get(opaque_id), r2_map.get(opaque_id))
                 if r is not None
             ]
-            adj = None
             if len(rev_pair) == 2:
                 check_rating(rev_pair[0], note=is_note)
                 check_rating(rev_pair[1], note=is_note)
                 if needs_judge(rev_pair[0], rev_pair[1], is_note=is_note):
-                    if judge_map is None:
-                        judge_map = reviewer_call(
-                            reviewer_ids[2], blinded_texts, part_ident
-                        )
-                    adj = judge_map.get(opaque_id)
+                    disputed[opaque_id] = blinded_texts[opaque_id]
+            else:
+                raise ValueError("exactly two independent blind reviews are required")
+
+        judge_map = review(2, disputed) if disputed else {}
+        for opaque_id, content_hash in opaque_to_hash.items():
             resolved = resolve_product_rating(
-                identity=ident, reviews=rev_pair, adjudication=adj
+                identity=hash_to_ident[content_hash],
+                reviews=[r1_map[opaque_id], r2_map[opaque_id]],
+                adjudication=judge_map.get(opaque_id)
+                if opaque_id in disputed
+                else None,
             )
             for real_name in dedup_by_hash[content_hash]:
                 results[real_name] = dict(resolved)

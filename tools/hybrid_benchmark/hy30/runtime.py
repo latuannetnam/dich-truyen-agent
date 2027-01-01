@@ -244,7 +244,11 @@ def count_prompt(
 
         tok_resp = client.post(
             "/tokenize",
-            json={"content": rendered, "add_special": add_special},
+            json={
+                "content": rendered,
+                "add_special": add_special,
+                "parse_special": True,
+            },
         )
         if tok_resp.status_code != 200:
             raise RuntimeError(f"/tokenize failed with HTTP {tok_resp.status_code}")

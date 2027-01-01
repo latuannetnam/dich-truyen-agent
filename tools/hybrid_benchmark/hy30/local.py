@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 from hashlib import sha256
+import re
 from typing import Any
 
 from dich_truyen_agent.orchestrator.hybrid import HybridTranslationPipeline
 from dich_truyen_agent.orchestrator.runners.llama_server import LocalCompletionResult
 
 from .prompt import (
+    R_MODES,
     build_t_prompt,
     glossary_context_to_dict,
     render_note_repair,
+    research_echo,
     select_t_terms,
 )
 from .runtime import sampler as branch_sampler
@@ -19,6 +22,7 @@ from .spans import (
     INITIAL_H3_CAP_CJK,
     MAX_OUTPUT_TOKENS,
     fit_span_prompt,
+    fits,
     generate_span_with_single_split,
     plan_t_spans,
     split_span_once,
@@ -63,6 +67,48 @@ class BenchPipeline(HybridTranslationPipeline):
         if isinstance(self.profile.get("sampler"), dict):
             return dict(self.profile["sampler"])
         return branch_sampler(self.profile.get("branch", "G"))
+
+    def _easy_ranges(self, **kwargs):
+        result = super()._easy_ranges(**kwargs)
+        if self.profile.get("mode") not in R_MODES or not result[0]:
+            return result
+        source = kwargs["raw_text"]
+        text = "\n".join(result[0])
+        glossary = glossary_context_to_dict(kwargs["chapter_ctx"])
+        echo = research_echo(source, text, glossary, kwargs["prev_tail_chapter"])
+        source_pairs = re.findall(r"【([^】]*)】", source)
+        target_pairs = re.findall(r"\[([^\]]*)\]", text)
+
+        def numbers(items):
+            return [re.findall(r"[0-9]+", item) for item in items]
+
+        reason = echo or (
+            "bracket_count" if len(source_pairs) != len(target_pairs) else None
+        )
+        self._emit(
+            "research_validation",
+            {
+                "chapter_id": kwargs["cid"],
+                "reason": reason,
+                "source_pairs": len(source_pairs),
+                "target_pairs": len(target_pairs),
+                "numeric_warning": numbers(source_pairs) != numbers(target_pairs),
+            },
+        )
+        if reason:
+            return (
+                [],
+                result[1],
+                result[2],
+                False,
+                {
+                    "status": "blocked",
+                    "phase": "translate",
+                    "error_code": "missing_local",
+                    "error_message": reason,
+                },
+            )
+        return result
 
     # --- Strict cloud blocks when local_only=True ---
 
@@ -292,8 +338,10 @@ class BenchPipeline(HybridTranslationPipeline):
         prompt_ctx = active_plan.get("prompt_ctx") or {}
         stop_holder: list[dict[str, Any]] = []
         last_res: list[LocalCompletionResult] = []
+        echo_retried = False
 
         def _gen(sub_span: tuple[int, int], sub_tail: str) -> dict[str, Any]:
+            nonlocal echo_retried
             if sub_span == span and not last_res:
                 msgs = active_plan["messages"]
             else:
@@ -345,20 +393,61 @@ class BenchPipeline(HybridTranslationPipeline):
                         continuation=sub_cont,
                         prev_chunk_vi=sub_tail,
                     )
-            res, stop = self._call_local_with_crash_breaker(
-                lambda m=msgs: self.llama_runner._chat_complete(  # noqa: SLF001
-                    m,
-                    max_tokens=MAX_OUTPUT_TOKENS,
-                    temperature=samp["temperature"],
-                    top_p=samp["top_p"],
-                    top_k=samp["top_k"],
-                    min_p=samp["min_p"],
-                    repeat_penalty=samp.get("repeat_penalty"),
-                    seed=seed,
-                    cache_prompt=True,
-                    logit_bias=self.llama_runner._ensure_cjk_logit_bias(),  # noqa: SLF001
+
+            def complete(messages):
+                return self._call_local_with_crash_breaker(
+                    lambda: self.llama_runner._chat_complete(  # noqa: SLF001
+                        messages,
+                        max_tokens=MAX_OUTPUT_TOKENS,
+                        temperature=samp["temperature"],
+                        top_p=samp["top_p"],
+                        top_k=samp["top_k"],
+                        min_p=samp["min_p"],
+                        repeat_penalty=samp.get("repeat_penalty"),
+                        seed=seed,
+                        cache_prompt=True,
+                        logit_bias=self.llama_runner._ensure_cjk_logit_bias(),  # noqa: SLF001
+                    )
                 )
-            )
+
+            res, stop = complete(msgs)
+            if stop is None and mode in R_MODES:
+                sub_raw = full_raw[slice(*sub_span)]
+                glossary = glossary_context_to_dict(ctx_chunk)
+                echo = research_echo(sub_raw, res.content, glossary, sub_tail)
+                self._research_attempt(cid, sub_span, sub_raw, res, echo)
+                if echo and not echo_retried:
+                    echo_retried = True
+                    retry, _ = build_t_prompt(
+                        mode,
+                        sub_raw,
+                        ctx_chunk,
+                        style_data,
+                        sub_tail,
+                        note=is_note,
+                        previous_note=bool(prompt_ctx.get("prev_is_note")),
+                        continuation=is_cont or sub_span[0] > span[0],
+                        prev_chunk_vi=sub_tail,
+                        compact=True,
+                    )
+                    count_fn = self.profile.get("count_prompt")
+                    if callable(count_fn) and fits(
+                        count_fn(retry), int(self.profile["slot"])
+                    ):
+                        last_res.append(res)
+                        res, stop = complete(retry)
+                        if stop is None:
+                            echo = research_echo(
+                                sub_raw, res.content, glossary, sub_tail
+                            )
+                            self._research_attempt(cid, sub_span, sub_raw, res, echo)
+                if stop is None and echo:
+                    stop = {
+                        "status": "blocked",
+                        "phase": "translate",
+                        "error_code": "missing_local",
+                        "error_message": echo,
+                    }
             if stop is not None:
                 stop_holder.append(stop)
                 return {
@@ -376,7 +465,21 @@ class BenchPipeline(HybridTranslationPipeline):
             }
 
         outcome = generate_span_with_single_split(
-            full_raw, span, _gen, initial_tail=prev_tail
+            full_raw,
+            span,
+            _gen,
+            initial_tail=prev_tail,
+            source_aware=mode in R_MODES,
+        )
+        self._emit(
+            "t_span_attempts",
+            {
+                "chapter_id": cid,
+                "span": list(span),
+                "split_used": bool(outcome["split_used"]),
+                "attempt_count": len(outcome["attempts"]),
+                "reason": outcome.get("reason"),
+            },
         )
         if stop_holder:
             return None, stop_holder[0]
@@ -406,16 +509,33 @@ class BenchPipeline(HybridTranslationPipeline):
             truncated=False,
             requested_max_tokens=MAX_OUTPUT_TOKENS,
         )
+        return merged, None
+
+    def _research_attempt(self, cid, span, source, result, echo):
+        import unicodedata
+
         self._emit(
-            "t_span_attempts",
+            "research_attempt",
             {
                 "chapter_id": cid,
                 "span": list(span),
-                "split_used": bool(outcome["split_used"]),
-                "attempt_count": len(outcome["attempts"]),
+                "echo": echo,
+                "finish_reason": result.finish_reason,
+                "truncated": result.truncated,
+                "prompt_tokens": result.prompt_tokens,
+                "completion_tokens": result.completion_tokens,
+                "seconds": result.wall_seconds,
+                "hash": _sha256_text(result.content),
+                "source_end": unicodedata.category(source.rstrip()[-1:])
+                if source.strip()
+                else None,
+                "target_end": unicodedata.category(result.content.rstrip()[-1:])
+                if result.content.strip()
+                else None,
+                "source_pairs": source.count("【"),
+                "target_pairs": result.content.count("【") + result.content.count("["),
             },
         )
-        return merged, None
 
     def _retry_easy_note(
         self,
