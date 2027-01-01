@@ -13,10 +13,18 @@ from dich_truyen_agent.orchestrator.models import OrchestratorConfig
 from dich_truyen_agent.orchestrator.orchestrator import BookOrchestrator
 from dich_truyen_agent.storage import atomic_write_text
 
-from .freeze import GATE_CHAIN, digest, read_json, write_immutable_json
+from .freeze import (
+    GATE_CHAIN,
+    authorize_continuous_windows,
+    digest,
+    load_and_verify_receipt,
+    read_json,
+    write_immutable_json,
+)
 from .ledger import Ledger, make_key
 from .paired import summarize_continuous_40
 from .suite import BLOCKS, Block, manifest_records
+from .workspace import DEFAULT_BENCH_BASE
 
 MAC_BLOCKS: tuple[tuple[str, int, int], ...] = (
     ("gou-zai-chu-sheng-mo-men-dang-ren-cai", 745, 749),
@@ -168,9 +176,10 @@ def run_block_three_branches(
     seed: int,
     ledger: Ledger,
     branch_exec: Callable[[str, Block, int], dict[str, Any]],
+    block_index: int = 0,
 ) -> dict[str, Any]:
     """Run G, T (in alternating seeded order), and A (hybrid only) with ledger idempotency."""
-    order: list[str] = list(block_branch_order(0, seed))
+    order: list[str] = list(block_branch_order(block_index, seed))
     if not local:
         order.append("A")
 
@@ -212,6 +221,20 @@ def run_block_three_branches(
             # Resume must never re-run already completed branches (especially A).
             results[branch] = succeeded
             continue
+        # Block blind retry when any prior attempt has dangling intent or unknown_usage (I9).
+        has_unknown = any(
+            ("intent" in states and "result" not in states)
+            or ("result" in states and bool(states["result"].get("unknown_usage")))
+            for _att, states in matching_attempts
+        )
+        if has_unknown:
+            halted = True
+            results[branch] = {
+                "status": "blocked",
+                "reason": "unknown_usage",
+                "unknown_usage": True,
+            }
+            break
         attempt = max((att for att, _s in matching_attempts), default=0) + 1
         key = make_key(
             run_id,
@@ -243,8 +266,8 @@ def run_block_three_branches(
                     "unknown_usage": bool(out.get("unknown_usage", False)),
                 },
             )
-            # Halt this block on missing L/branch failure without fabricating H.
-            if local and out.get("status") != "ok":
+            # Halt on local failure or any quota/approval pause without spending cloud on A (I9).
+            if local or out.get("status") in {"paused", "quota_wait_5h"}:
                 break
     return {
         "block": block.key,
@@ -267,15 +290,49 @@ def run_continuous_40_simulation(
     return summarize_continuous_40(entries)
 
 
+def _validate_mac_parent_schema(parent: dict[str, Any]) -> None:
+    if not parent.get("parent_freeze_digest"):
+        raise ValueError("invalid_mac_parent_manifest")
+    if parent.get("unlocks_windows_continuous") is not False:
+        raise ValueError("invalid_mac_parent_manifest")
+    if not isinstance(parent.get("file_hashes"), dict) or not isinstance(
+        parent.get("sampler"), dict
+    ):
+        raise ValueError("invalid_mac_parent_manifest")
+    blocks = parent.get("blocks")
+    if not isinstance(blocks, list) or len(blocks) != len(MAC_BLOCKS):
+        raise ValueError("invalid_mac_parent_manifest")
+    got = {
+        (b.get("book"), b.get("start"), b.get("end"))
+        for b in blocks
+        if isinstance(b, dict)
+    }
+    if got != set(MAC_BLOCKS):
+        raise ValueError("invalid_mac_parent_manifest")
+
+
+def _load_verified_freeze_digest(root: Path) -> tuple[str, dict[str, Any]]:
+    freeze_path = root / "freeze.json"
+    if not freeze_path.is_file():
+        raise PermissionError("missing_freeze")
+    data = read_json(freeze_path)
+    fp = data.get("freeze_digest")
+    unsigned = {k: v for k, v in data.items() if k != "freeze_digest"}
+    if not fp or digest(unsigned) != fp:
+        raise PermissionError("freeze_digest_mismatch")
+    return str(fp), data
+
+
 def run_stage(
     args: Any,
     *,
     run_root: Path | None = None,
     stage_handler: Callable[[str, Path], tuple[int, dict[str, Any]]] | None = None,
+    evidence_by_gate: dict[str, dict[str, Any]] | None = None,
+    current_head: str | None = None,
 ) -> tuple[int, dict[str, Any]]:
-    """Enforce stage prerequisites before opening any slice or invoking stage_handler."""
-    base = Path(".tmp-bench") / "hy-mt3-30b"
-    root = run_root if run_root is not None else (base / args.run)
+    """Enforce verified freeze & receipt prerequisites before opening any slice (C1)."""
+    root = run_root if run_root is not None else (DEFAULT_BENCH_BASE / args.run)
     machine = getattr(args, "machine", "windows")
     stage = args.stage
 
@@ -285,8 +342,9 @@ def run_stage(
         parent_path = root / "mac-transfer" / "parent.json"
         if not parent_path.is_file():
             return 3, {"status": "blocked", "reason": "missing_mac_parent_manifest"}
-        parent = read_json(parent_path)
-        if not parent.get("parent_freeze_digest"):
+        try:
+            _validate_mac_parent_schema(read_json(parent_path))
+        except ValueError:
             return 3, {"status": "blocked", "reason": "invalid_mac_parent_manifest"}
     else:
         if machine != "windows":
@@ -299,25 +357,60 @@ def run_stage(
                     "status": "blocked",
                     "reason": f"missing_prerequisite:{prev_gate}",
                 }
-            rec = read_json(rec_path)
-            if rec.get("status") != "pass":
-                return 3, {
-                    "status": "blocked",
-                    "reason": f"prerequisite_not_passed:{prev_gate}",
-                }
-            if stage == "continuous" and rec.get("interval") not in {
-                "equivalent",
-                "noninferior",
-            }:
-                return 3, {
-                    "status": "blocked",
-                    "reason": "continuous_interval_not_resolved",
-                }
+            try:
+                fp, freeze_data = _load_verified_freeze_digest(root)
+                ev_map = evidence_by_gate or {}
+                if stage == "continuous":
+                    if "local45" not in ev_map or "hybrid45" not in ev_map:
+                        return 3, {
+                            "status": "blocked",
+                            "reason": "missing_prerequisite_evidence",
+                        }
+                    authorize_continuous_windows(
+                        root,
+                        run_id=args.run,
+                        machine="windows",
+                        freeze_fp=fp,
+                        local45_evidence=ev_map["local45"],
+                        hybrid45_evidence=ev_map["hybrid45"],
+                        expected_head=str(freeze_data.get("head") or ""),
+                        current_head=str(
+                            current_head
+                            if current_head is not None
+                            else freeze_data.get("head") or ""
+                        ),
+                    )
+                else:
+                    if prev_gate not in ev_map:
+                        return 3, {
+                            "status": "blocked",
+                            "reason": "missing_prerequisite_evidence",
+                        }
+                    load_and_verify_receipt(
+                        root,
+                        prev_gate,
+                        expected_run_id=args.run,
+                        expected_machine="windows",
+                        expected_freeze=fp,
+                        evidence=ev_map[prev_gate],
+                        expected_head=str(freeze_data.get("head") or ""),
+                        current_head=current_head,
+                    )
+            except PermissionError as exc:
+                return 3, {"status": "blocked", "reason": str(exc)}
 
     if getattr(args, "resume", False):
         ledger_path = root / "ledger.sqlite"
         if not ledger_path.is_file():
             return 3, {"status": "blocked", "reason": "missing_ledger_for_resume"}
+        try:
+            _load_verified_freeze_digest(root)
+        except PermissionError as exc:
+            return 3, {"status": "blocked", "reason": str(exc)}
+        with Ledger(ledger_path) as led:
+            rec_state = led.reconcile_resume()
+            if rec_state["unknown_usage"]:
+                return 3, {"status": "blocked", "reason": "unknown_usage"}
 
     if stage_handler is not None:
         return stage_handler(stage, root)
@@ -463,11 +556,7 @@ def dispatch(
 ) -> tuple[int, dict[str, Any]]:
     """Dispatch parsed CLI commands returning (exit_code, aggregate_summary)."""
     try:
-        base = (
-            Path(base_dir)
-            if base_dir is not None
-            else (Path(".tmp-bench") / "hy-mt3-30b")
-        )
+        base = Path(base_dir) if base_dir is not None else DEFAULT_BENCH_BASE
         root = base / args.run
         cmd = args.command
         machine = getattr(args, "machine", "windows")
@@ -483,18 +572,28 @@ def dispatch(
                 rec_path = root / "receipts" / f"{args.stage}.json"
                 if rec_path.is_file():
                     rec = read_json(rec_path)
-                    if rec.get("status") == "pass":
+                    stored_rd = rec.get("receipt_digest")
+                    unsigned_r = {k: v for k, v in rec.items() if k != "receipt_digest"}
+                    if (
+                        stored_rd
+                        and digest(unsigned_r) == stored_rd
+                        and rec.get("status") == "pass"
+                    ):
                         return 3, {
                             "status": "blocked",
                             "reason": "stage_already_completed",
                         }
+                    return 3, {
+                        "status": "blocked",
+                        "reason": "existing_receipt_invalid",
+                    }
             return run_stage(args, run_root=root)
         if cmd in ("replay", "report"):
             try:
                 from . import report
             except ImportError:
                 return 3, {"status": "blocked", "reason": "report_module_unavailable"}
-            return report.replay(root)
+            return report.replay(root, write_outputs=(cmd == "report"))
         return 3, {"status": "blocked", "reason": "unknown_command"}
     except PermissionError:
         return 3, {"status": "blocked", "reason": "permission_denied"}

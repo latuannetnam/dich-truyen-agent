@@ -3,12 +3,22 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from decimal import Decimal
 from math import isfinite
 from random import Random
 from statistics import fmean
 from typing import Any
 
 from .suite import BLOCKS, Block
+
+
+def _d(value: Any) -> Decimal:
+    return value if isinstance(value, Decimal) else Decimal(str(value))
+
+
+def _dmean(values: list[Decimal]) -> Decimal:
+    return sum(values, Decimal("0")) / Decimal(len(values))
+
 
 BOOTSTRAP_SEED = 20261231
 BOOTSTRAP_DRAWS = 10_000
@@ -27,7 +37,8 @@ def intervals(
     for _ in range(BOOTSTRAP_DRAWS):
         draw = rng.choices(blocks, k=9)
         for i in (0, 1):
-            samples[i].append(fmean(row[i] for block in draw for row in block))
+            vals = [_d(row[i]) for block in draw for row in block]
+            samples[i].append(float(_dmean(vals)))
     return [(v[249], v[9749]) for v in map(sorted, samples)]
 
 
@@ -133,37 +144,41 @@ def _wtl(deltas: list[float]) -> dict[str, int]:
     }
 
 
-def _axis_deltas(entries: list[dict[str, Any]], stage: str) -> list[float] | None:
+def _axis_deltas(entries: list[dict[str, Any]], stage: str) -> list[str] | None:
     vecs = [(e[stage]["T"].get("vector"), e[stage]["G"].get("vector")) for e in entries]
     if not all(
         t is not None and g is not None and len(t) == 5 and len(g) == 5 for t, g in vecs
     ):
         return None
-    return [fmean(float(t[i]) - float(g[i]) for t, g in vecs) for i in range(5)]
+    return [str(_dmean([_d(t[i]) - _d(g[i]) for t, g in vecs])) for i in range(5)]
 
 
 def _stage_stats(entries: list[dict[str, Any]], stage: str) -> dict[str, Any]:
-    deltas = [
-        float(e[stage]["T"]["score"]) - float(e[stage]["G"]["score"]) for e in entries
-    ]
-    by_book: dict[str, list[float]] = defaultdict(list)
+    deltas = [_d(e[stage]["T"]["score"]) - _d(e[stage]["G"]["score"]) for e in entries]
+    by_book: dict[str, list[Decimal]] = defaultdict(list)
     for e, d in zip(entries, deltas, strict=True):
         by_book[e["book"]].append(d)
     total_cjk = sum(int(e.get("raw_cjk") or 0) for e in entries)
     err_t = sum(int(e[stage]["T"].get("errors") or 0) for e in entries)
     err_g = sum(int(e[stage]["G"].get("errors") or 0) for e in entries)
     return {
-        "mean_delta": fmean(deltas),
-        "book_equal_delta": fmean(fmean(v) for v in by_book.values()),
-        "win_tie_loss": _wtl(deltas),
+        "mean_delta": float(_dmean(deltas)),
+        "book_equal_delta": float(_dmean([_dmean(v) for v in by_book.values()])),
+        "win_tie_loss": _wtl([float(d) for d in deltas]),
         "axis_deltas": _axis_deltas(entries, stage),
         "errors_t": err_t,
         "errors_g": err_g,
         "errors_per_1k_cjk_t": (1000.0 * err_t / total_cjk) if total_cjk > 0 else None,
         "errors_per_1k_cjk_g": (1000.0 * err_g / total_cjk) if total_cjk > 0 else None,
         "leave_one_book_out": {
-            drop: fmean(
-                d for e, d in zip(entries, deltas, strict=True) if e["book"] != drop
+            drop: float(
+                _dmean(
+                    [
+                        d
+                        for e, d in zip(entries, deltas, strict=True)
+                        if e["book"] != drop
+                    ]
+                )
             )
             for drop in sorted(by_book)
             if any(e["book"] != drop for e in entries)
@@ -195,13 +210,19 @@ def summarize_main_pairs(table: dict[str, Any]) -> dict[str, Any]:
             "note_count": len(b["entries"]) - len(prose),
         }
         if prose:
-            blk_summary["delta_L"] = fmean(
-                float(e["L"]["T"]["score"]) - float(e["L"]["G"]["score"]) for e in prose
+            blk_summary["delta_L"] = float(
+                _dmean(
+                    [_d(e["L"]["T"]["score"]) - _d(e["L"]["G"]["score"]) for e in prose]
+                )
             )
             if table["require_final"]:
-                blk_summary["delta_H"] = fmean(
-                    float(e["H"]["T"]["score"]) - float(e["H"]["G"]["score"])
-                    for e in prose
+                blk_summary["delta_H"] = float(
+                    _dmean(
+                        [
+                            _d(e["H"]["T"]["score"]) - _d(e["H"]["G"]["score"])
+                            for e in prose
+                        ]
+                    )
                 )
         per_block.append(blk_summary)
 
@@ -228,8 +249,8 @@ def summarize_main_pairs(table: dict[str, Any]) -> dict[str, Any]:
         delta_blocks = [
             [
                 (
-                    float(e["L"]["T"]["score"]) - float(e["L"]["G"]["score"]),
-                    float(e["H"]["T"]["score"]) - float(e["H"]["G"]["score"]),
+                    float(_d(e["L"]["T"]["score"]) - _d(e["L"]["G"]["score"])),
+                    float(_d(e["H"]["T"]["score"]) - _d(e["H"]["G"]["score"])),
                 )
                 for e in pb
             ]

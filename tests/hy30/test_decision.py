@@ -126,3 +126,57 @@ def test_gate4_continuous_never_pools_45():
     )
     assert res["status"] == "fail" and res["pooled_with_45"] is False
     assert "route_switched_to_agy" in res["reasons"]
+
+
+def test_exact_decimal_boundary_and_missing_axis_deltas():
+    # I11: 7.8 - 8.0 and 7.85 - 8.0 must NOT fail due to IEEE 754 float noise.
+    from tools.hybrid_benchmark.hy30.paired import (
+        build_paired_table,
+        summarize_main_pairs,
+    )
+    from tools.hybrid_benchmark.hy30.suite import BLOCKS
+
+    main_blocks = tuple(b for b in BLOCKS if b.phase == "main")
+    digests = {}
+    ratings = []
+    for bi, blk in enumerate(main_blocks):
+        for cid in blk.ids:
+            sh = f"{bi:02d}{cid:04d}".ljust(64, "0")
+            digests[(blk.book, cid)] = sh
+            for stage, t_score in (("L", 7.8), ("H", 7.85)):
+                for branch, score in (("G", 8.0), ("T", t_score)):
+                    ratings.append(
+                        {
+                            "machine": "windows",
+                            "freeze": "fp",
+                            "block": blk.key,
+                            "book": blk.book,
+                            "chapter": cid,
+                            "stage": stage,
+                            "branch": branch,
+                            "label": "prose",
+                            "status": "scored",
+                            "score": score,
+                            "vector": [score] * 5,
+                            "errors": 0,
+                            "raw_cjk": 1000,
+                            "source_hash": sh,
+                        }
+                    )
+    table = build_paired_table(
+        ratings, main_blocks, digests, machine="windows", freeze="fp"
+    )
+    summary = summarize_main_pairs(table)
+    g2 = evaluate_gate2_local(summary, eligible=45, paired=45)
+    assert g2["status"] == "pass"
+    g3 = evaluate_gate3_hybrid(
+        summary, operational_result={"passed": True, "status": "pass"}
+    )
+    assert g3["status"] == "pass" and g3["verdict"] == "equivalent"
+
+    # I10: missing axis_deltas must fail closed instead of skipping meaning/fluency checks.
+    bad_summary = {
+        **summary,
+        "L": {**summary["L"], "axis_deltas": None},
+    }
+    assert evaluate_gate2_local(bad_summary, eligible=45, paired=45)["status"] == "fail"

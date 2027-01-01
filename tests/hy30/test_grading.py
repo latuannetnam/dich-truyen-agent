@@ -1,7 +1,6 @@
 """Tests for strict blind rating schema validation and isolated adjudication."""
 
 from hashlib import sha256
-import json
 
 import pytest
 
@@ -108,9 +107,13 @@ def test_note_rating_has_no_prose_score():
 
 def test_blind_bundle_does_not_merge_same_text_with_different_glossary(tmp_path):
     seen_calls: list[tuple[str, list[str]]] = []
+    seen_calls_idents: list[tuple[str, list[str], dict]] = []
 
     def reviewer_call(reviewer_id, blinded_texts, _ident):
         seen_calls.append((reviewer_id, list(blinded_texts.keys())))
+        seen_calls_idents.append(
+            (reviewer_id, list(blinded_texts.keys()), dict(_ident))
+        )
         return {
             oid: dict(
                 reviewer=reviewer_id,
@@ -135,9 +138,11 @@ def test_blind_bundle_does_not_merge_same_text_with_different_glossary(tmp_path)
         context_identities=idents,
         reviewer_call=reviewer_call,
     )
-    assert len(seen_calls[0][1]) == 2
+    assert len(seen_calls[0][1]) == 1
+    assert len(seen_calls) == 4
     assert res["G_L"]["status"] == "scored" and res["T_L"]["status"] == "scored"
-    blind_file = json.loads(
-        (tmp_path / "blind" / "gz_165.json").read_text(encoding="utf-8")
-    )
-    assert len(blind_file["mapping"]) == 2
+    blind_files = list((tmp_path / "blind").glob("gz_165*.json"))
+    assert len(blind_files) == 2
+    # Each partition call receives the exact glossary_hash matching its candidate(s).
+    seen_gloss = {ident["glossary_hash"] for _rid, _bt, ident in seen_calls_idents}
+    assert seen_gloss == {"1" * 64, "2" * 64}

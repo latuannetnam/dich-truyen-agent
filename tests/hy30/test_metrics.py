@@ -106,3 +106,8 @@ def test_rescued_share_union_and_blockers():
     assert via_g["passed"] is True and via_g["cost_passed_via_g_only"] is True
     assert latency_percentiles([])["p50"] == "not_measured"
     assert memory_record()["peak_ram_mb"] == "not_measured"
+
+
+def test_reconcile_usage_flags_ledger_rows_missing_from_telemetry():
+    rec = reconcile_usage([], {"missing_inv": {"tokens": 77, "unknown_usage": False}})
+    assert rec["mismatched_ids"] == ["missing_inv"]

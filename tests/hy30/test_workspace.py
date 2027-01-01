@@ -258,3 +258,34 @@ def test_check_target_rejects_existing_and_outside(tmp_path):
         check_target(src, run_root, existing, allowed_base=base)
     with pytest.raises(PermissionError):
         check_target(src, run_root, tmp_path / "outside", allowed_base=base)
+
+
+def test_clone_block_does_not_create_dir_outside_base_or_empty_hash_bypass(tmp_path):
+    b = BLOCKS[0]
+    src, hashes = _make_source(tmp_path, b)
+    base = tmp_path / ".tmp-bench" / "hy-mt3-30b"
+    bad_root = tmp_path / "outside-root"
+    with pytest.raises(PermissionError):
+        clone_block(src, bad_root, b, b, hashes, allowed_base=base)
+    assert not bad_root.exists()
+
+    # Empty string digest must fail instead of bypassing check (I14).
+    good_root = base / "demo-empty-hash"
+    bad_hashes = {**hashes, f"raw:{b.start}": ""}
+    with pytest.raises(ValueError, match="digest"):
+        clone_block(src, good_root, b, b, bad_hashes, allowed_base=base)
+
+    # Appendix outside run_root must be rejected (C4).
+    outside_app = tmp_path / "evil-appendix.json"
+    hashes_no_snap = {k: v for k, v in hashes.items() if not k.startswith("snapshot:")}
+    with pytest.raises(PermissionError):
+        clone_block(
+            src,
+            base / "demo-app",
+            b,
+            b,
+            hashes_no_snap,
+            allowed_base=base,
+            snapshot_appendix_path=outside_app,
+        )
+    assert not outside_app.exists()

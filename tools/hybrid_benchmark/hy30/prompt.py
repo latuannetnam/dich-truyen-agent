@@ -162,8 +162,10 @@ def render_note_repair(
     parts = [
         "请将待翻译文本翻译为越南语，只输出译文，不要额外解释。",
         f"[{NOTE_REPAIR_MARKER}]: {guidance}",
-        "参考下面的翻译：",
-        *terms,
+    ]
+    if terms:
+        parts += ["参考下面的翻译：", *terms]
+    parts += [
         "风格和称谓要求：" + _style_summary(style),
         src_delim,
         raw_note,

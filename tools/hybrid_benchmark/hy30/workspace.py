@@ -16,7 +16,13 @@ from dich_truyen_agent.storage import atomic_write_text, sha256_file
 from tools.hybrid_benchmark.v2120.live_runner import _prepare_orchestrator_branch_clone
 from tools.hybrid_benchmark.v2120.workspace import _CH_NUM_RE, _filter_snapshot_glossary
 
-from .access import check_read, check_trusted_root, safe_file
+from .access import (
+    _is_link_or_junction,
+    check_read,
+    check_trusted_root,
+    safe_file,
+    safe_write_target,
+)
 from .suite import Block, validate_catalog_uniqueness
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
@@ -125,9 +131,42 @@ def clone_block(
 ) -> Path:
     """Create an isolated staging clone containing only predecessor, block raw, and snapshot."""
     check_read(block, block.start, "raw", opened)
-    source_root = Path(source).resolve()
+    # Check source for symlinks/junctions BEFORE resolve() (C4).
+    src_abs = Path(source).absolute()
+    if _is_link_or_junction(src_abs):
+        raise PermissionError("linked source path")
+    if src_abs.is_relative_to(PROJECT_ROOT.absolute()):
+        cur = PROJECT_ROOT.absolute()
+        for part in src_abs.relative_to(PROJECT_ROOT.absolute()).parts:
+            cur = cur / part
+            if _is_link_or_junction(cur):
+                raise PermissionError("linked source path")
+    source_root = src_abs.resolve()
     if not source_root.is_dir():
         raise ValueError(f"source book directory missing: {source_root}")
+
+    # Validate run_root containment BEFORE any mkdir/mkdtemp or appendix write (C4).
+    base = allowed_base if allowed_base is not None else DEFAULT_BENCH_BASE
+    base_resolved = check_trusted_root(base, base)
+    run_root_resolved = check_trusted_root(base_resolved, run_root)
+    if run_root_resolved.is_relative_to(source_root) or source_root.is_relative_to(
+        run_root_resolved
+    ):
+        raise PermissionError("run_root overlaps source")
+    books_dir = (PROJECT_ROOT / "books").resolve()
+    if run_root_resolved.is_relative_to(books_dir) or books_dir.is_relative_to(
+        run_root_resolved
+    ):
+        raise PermissionError("run_root overlaps protected books directory")
+
+    # Validate optional snapshot_appendix_path before touching filesystem (C4).
+    safe_appendix: Path | None = None
+    if snapshot_appendix_path is not None:
+        app_abs = Path(snapshot_appendix_path).absolute()
+        if not app_abs.is_relative_to(run_root.absolute()):
+            raise PermissionError("snapshot appendix escapes run_root")
+        rel_app = app_abs.relative_to(run_root.absolute()).as_posix()
+        safe_appendix = safe_write_target(run_root_resolved, source_root, rel_app)
 
     cat_path = safe_file(source_root, "chapters.yaml")
     state_path = safe_file(source_root, "state.yaml")
@@ -151,7 +190,9 @@ def clone_block(
         raise ValueError(f"predecessor {pred_id} not promoted (status={pred_status!r})")
     pred_state_sha = pred_trans.get("sha256")
     pred_expected = hashes.get(f"translation:{pred_id}")
-    if not pred_state_sha or (pred_expected and pred_expected != pred_state_sha):
+    if not pred_state_sha or (
+        pred_expected is not None and pred_expected != pred_state_sha
+    ):
         raise ValueError(f"predecessor {pred_id} missing or mismatched state digest")
     pred_name = _check_catalog_filename(str(pred_cat.get("translation_filename") or ""))
     pred_src = verify_source(
@@ -167,7 +208,9 @@ def clone_block(
             raise ValueError(f"missing chapter {cid} in catalog/state")
         raw_state_sha = (s_entry.get("raw") or {}).get("sha256")
         raw_expected = hashes.get(f"raw:{cid}")
-        if not raw_state_sha or (raw_expected and raw_expected != raw_state_sha):
+        if not raw_state_sha or (
+            raw_expected is not None and raw_expected != raw_state_sha
+        ):
             raise ValueError(f"chapter {cid} raw missing or mismatched state digest")
         raw_name = _check_catalog_filename(str(c_entry.get("raw_filename") or ""))
         raw_src = verify_source(
@@ -194,25 +237,25 @@ def clone_block(
         raise ValueError("snapshot glossary filtered to empty unexpectedly")
 
     # Record newly verified snapshot digest in immutable appendix when no digest was supplied.
-    if snap_expected is None and snapshot_appendix_path is not None:
+    if snap_expected is None and safe_appendix is not None:
         appendix: dict[str, Any] = {}
-        if snapshot_appendix_path.is_file():
-            appendix = json.loads(snapshot_appendix_path.read_text(encoding="utf-8"))
+        if safe_appendix.is_file():
+            appendix = json.loads(safe_appendix.read_text(encoding="utf-8"))
         key = f"{block.book}:{block.snapshot}"
         if key in appendix and appendix[key] != snap_digest:
             raise ValueError("snapshot appendix digest drift")
         appendix[key] = snap_digest
         atomic_write_text(
-            snapshot_appendix_path,
+            safe_appendix,
             json.dumps(appendix, indent=2, sort_keys=True),
         )
 
-    # Create staging target strictly under allowed_base / run_root.
+    # Create staging target strictly under validated run_root_resolved.
     safe_key = re.sub(r"[^a-z0-9_-]+", "-", block.key.lower()).strip("-")
-    run_root.mkdir(parents=True, exist_ok=True)
-    parent = Path(tempfile.mkdtemp(dir=run_root, prefix=f"{safe_key}-"))
+    run_root_resolved.mkdir(parents=True, exist_ok=True)
+    parent = Path(tempfile.mkdtemp(dir=run_root_resolved, prefix=f"{safe_key}-"))
     target = check_target(
-        source_root, run_root, parent / safe_key, allowed_base=allowed_base
+        source_root, run_root_resolved, parent / safe_key, allowed_base=base_resolved
     )
     (target / "raw").mkdir(parents=True, exist_ok=True)
     (target / "translations").mkdir(parents=True, exist_ok=True)

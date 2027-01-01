@@ -28,9 +28,24 @@ def check_read(block: Block, cid: int, kind: str, opened: Block | None) -> None:
         raise PermissionError("read denied")
 
 
-def check_trusted_root(trusted_base: Path, candidate: Path) -> Path:
+def check_trusted_root(
+    trusted_base: Path,
+    candidate: Path,
+    *,
+    repo_root: Path | None = None,
+) -> Path:
     """Verify candidate root resides strictly within a resolved, unlinked trusted_base."""
     base_abs = trusted_base.absolute()
+    if repo_root is not None:
+        repo_abs = repo_root.absolute()
+        if _is_link_or_junction(repo_abs):
+            raise PermissionError("linked repo root")
+        if base_abs.is_relative_to(repo_abs):
+            cur = repo_abs
+            for part in base_abs.relative_to(repo_abs).parts:
+                cur = cur / part
+                if _is_link_or_junction(cur):
+                    raise PermissionError("linked path")
     if _is_link_or_junction(base_abs):
         raise PermissionError("linked trusted root")
     base_resolved = base_abs.resolve()
@@ -45,8 +60,10 @@ def check_trusted_root(trusted_base: Path, candidate: Path) -> Path:
             current = current / part
             if _is_link_or_junction(current):
                 raise PermissionError("linked path")
-    elif _is_link_or_junction(cand_abs):
-        raise PermissionError("linked path")
+    else:
+        for ancestor in (cand_abs, *cand_abs.parents):
+            if _is_link_or_junction(ancestor):
+                raise PermissionError("linked path")
     if not cand_abs.resolve().is_relative_to(base_resolved):
         raise PermissionError("root escapes trusted base")
     return cand_abs.resolve()

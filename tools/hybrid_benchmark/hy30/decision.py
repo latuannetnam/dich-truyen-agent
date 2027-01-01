@@ -93,7 +93,9 @@ def _check_stage_thresholds(
     if _dec(stage["mean_delta"]) < -margin:
         reasons.append(f"{stage_name}_mean_below_margin")
     axis = stage.get("axis_deltas")
-    if axis is not None and len(axis) == 5:
+    if axis is None or len(axis) != 5:
+        reasons.append(f"{stage_name}_missing_axis_deltas")
+    else:
         if _dec(axis[0]) < -MARGIN_MEANING:
             reasons.append(f"{stage_name}_meaning_below_margin")
         if _dec(axis[1]) < -MARGIN_FLUENCY:

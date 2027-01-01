@@ -115,3 +115,23 @@ def test_zero_byte_reads_before_open(tmp_path, monkeypatch):
         == b"sealed"
     )
     assert read_count == 1
+
+
+def test_check_trusted_root_checks_ancestors_when_nested_from_repo_root(tmp_path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    link = repo / "mid"
+    try:
+        link.symlink_to(outside, target_is_directory=True)
+    except OSError:
+        subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(link), str(outside)],
+            check=True,
+            capture_output=True,
+        )
+    sub = link / "sub"
+    sub.mkdir()
+    with pytest.raises(PermissionError, match="linked path"):
+        check_trusted_root(sub, sub, repo_root=repo)

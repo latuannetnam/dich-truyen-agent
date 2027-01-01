@@ -226,6 +226,8 @@ class Ledger:
         for key, states in self.states_by_key().items():
             if "intent" in states and "result" not in states:
                 unknown_usage.append(key)
+            elif "result" in states and states["result"].get("unknown_usage"):
+                unknown_usage.append(key)
             elif "result" in states and states["result"].get("status") in {
                 "paused",
                 "quota_wait_5h",

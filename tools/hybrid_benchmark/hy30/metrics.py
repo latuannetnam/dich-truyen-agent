@@ -154,8 +154,11 @@ def reconcile_usage(
             total_operational += tokens
 
     for inv_id, led in ledger_results.items():
-        if inv_id not in seen_ids and led.get("unknown_usage"):
-            unknown_ids.append(inv_id)
+        if inv_id not in seen_ids:
+            if led.get("unknown_usage"):
+                unknown_ids.append(inv_id)
+            else:
+                mismatched_ids.append(inv_id)
 
     return {
         "operational_tokens": total_operational,

@@ -91,3 +91,12 @@ def test_single_process_lock_rejects_second_owner(tmp_path):
     with Ledger(db_path):
         with pytest.raises(RuntimeError, match="lock already held"):
             Ledger(db_path)
+
+
+def test_reconcile_resume_includes_result_unknown_usage(tmp_path):
+    db_path = tmp_path / "ledger.sqlite"
+    key = make_key("r1", "windows", "hybrid45", "b1", "T", 165, "all", "translate", 1)
+    with Ledger(db_path) as led:
+        led.record(key, "intent", {"input_digest": "a" * 64})
+        led.record(key, "result", {"unknown_usage": True})
+        assert led.reconcile_resume()["unknown_usage"] == [key]

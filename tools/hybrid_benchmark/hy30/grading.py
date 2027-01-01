@@ -169,65 +169,78 @@ def grade_blind_bundle(
     """Blind candidate outputs, isolate mapping under blind/, and resolve ratings strictly."""
     if len(set(reviewer_ids)) != 3:
         raise ValueError("reviewer_ids must contain three distinct reviewers")
-    # Deduplicate only when BOTH text content AND grading context identity match.
-    dedup_key_to_names: dict[tuple[str, ...], list[str]] = {}
-    dedup_key_to_text: dict[tuple[str, ...], str] = {}
-    dedup_key_to_identity: dict[tuple[str, ...], dict[str, Any]] = {}
+    # Partition by grading context identity so reviewers always receive matching glossary/label (C5).
+    ctx_fields = ("source_hash", "rubric", "glossary_hash", "label", "context_hash")
+    partitions: dict[tuple[str, ...], list[str]] = {}
     for name in sorted(candidates):
         ident = context_identities[name]
         text = candidates[name]
         c_hash = sha256(text.encode("utf-8")).hexdigest()
         if ident.get("content_hash") != c_hash:
             raise ValueError(f"content_hash mismatch for candidate {name}")
-        dk = tuple(str(ident[f]) for f in IDENTITY_FIELDS)
-        dedup_key_to_names.setdefault(dk, []).append(name)
-        dedup_key_to_text[dk] = text
-        dedup_key_to_identity[dk] = dict(ident)
-
-    # Sort keys deterministically before calling score.blind with per-chapter seed.
-    slot_inputs = {
-        "|".join(dk): dedup_key_to_text[dk] for dk in sorted(dedup_key_to_text)
-    }
-    blinded_texts, opaque_to_slot = blind(slot_inputs, seed=seed)
-    slot_to_dk = {"|".join(dk): dk for dk in dedup_key_to_text}
-
-    # Persist private mapping separately under blind/ (never passed to reviewer_call).
-    safe_name = re.sub(r"[^a-zA-Z0-9_-]+", "_", chapter_key)
-    atomic_write_text(
-        Path(run_root) / "blind" / f"{safe_name}.json",
-        json.dumps(
-            {"chapter_key": chapter_key, "seed": seed, "mapping": opaque_to_slot},
-            indent=2,
-            sort_keys=True,
-        ),
-    )
-
-    sample_ident = next(iter(dedup_key_to_identity.values()))
-    r1_map = reviewer_call(reviewer_ids[0], blinded_texts, sample_ident)
-    r2_map = reviewer_call(reviewer_ids[1], blinded_texts, sample_ident)
-    judge_map: dict[str, dict[str, Any]] | None = None
+        pk = tuple(str(ident[f]) for f in ctx_fields)
+        partitions.setdefault(pk, []).append(name)
 
     results: dict[str, dict[str, Any]] = {}
-    for opaque_id, slot_key in opaque_to_slot.items():
-        dk = slot_to_dk[slot_key]
-        ident = dedup_key_to_identity[dk]
-        is_note = ident["label"] == "author_note"
-        rev_pair = [
-            r for r in (r1_map.get(opaque_id), r2_map.get(opaque_id)) if r is not None
-        ]
-        adj = None
-        if len(rev_pair) == 2:
-            check_rating(rev_pair[0], note=is_note)
-            check_rating(rev_pair[1], note=is_note)
-            if needs_judge(rev_pair[0], rev_pair[1], is_note=is_note):
-                if judge_map is None:
-                    judge_map = reviewer_call(
-                        reviewer_ids[2], blinded_texts, sample_ident
-                    )
-                adj = judge_map.get(opaque_id)
-        resolved = resolve_product_rating(
-            identity=ident, reviews=rev_pair, adjudication=adj
+    safe_name = re.sub(r"[^a-zA-Z0-9_-]+", "_", chapter_key)
+    for part_idx, pk in enumerate(sorted(partitions)):
+        names_in_part = partitions[pk]
+        dedup_by_hash: dict[str, list[str]] = {}
+        hash_to_text: dict[str, str] = {}
+        hash_to_ident: dict[str, dict[str, Any]] = {}
+        for name in names_in_part:
+            ident = context_identities[name]
+            h = str(ident["content_hash"])
+            dedup_by_hash.setdefault(h, []).append(name)
+            hash_to_text[h] = candidates[name]
+            hash_to_ident[h] = dict(ident)
+
+        blinded_texts, opaque_to_hash = blind(
+            {h: hash_to_text[h] for h in sorted(hash_to_text)},
+            seed=seed + part_idx,
         )
-        for real_name in dedup_key_to_names[dk]:
-            results[real_name] = dict(resolved)
+        # Persist private mapping per partition under blind/ (never passed to reviewer_call).
+        suffix = f"_{part_idx}" if len(partitions) > 1 else ""
+        atomic_write_text(
+            Path(run_root) / "blind" / f"{safe_name}{suffix}.json",
+            json.dumps(
+                {
+                    "chapter_key": chapter_key,
+                    "partition": part_idx,
+                    "seed": seed + part_idx,
+                    "mapping": opaque_to_hash,
+                },
+                indent=2,
+                sort_keys=True,
+            ),
+        )
+
+        part_ident = next(iter(hash_to_ident.values()))
+        r1_map = reviewer_call(reviewer_ids[0], blinded_texts, part_ident)
+        r2_map = reviewer_call(reviewer_ids[1], blinded_texts, part_ident)
+        judge_map: dict[str, dict[str, Any]] | None = None
+
+        for opaque_id, content_hash in opaque_to_hash.items():
+            ident = hash_to_ident[content_hash]
+            is_note = ident["label"] == "author_note"
+            rev_pair = [
+                r
+                for r in (r1_map.get(opaque_id), r2_map.get(opaque_id))
+                if r is not None
+            ]
+            adj = None
+            if len(rev_pair) == 2:
+                check_rating(rev_pair[0], note=is_note)
+                check_rating(rev_pair[1], note=is_note)
+                if needs_judge(rev_pair[0], rev_pair[1], is_note=is_note):
+                    if judge_map is None:
+                        judge_map = reviewer_call(
+                            reviewer_ids[2], blinded_texts, part_ident
+                        )
+                    adj = judge_map.get(opaque_id)
+            resolved = resolve_product_rating(
+                identity=ident, reviews=rev_pair, adjudication=adj
+            )
+            for real_name in dedup_by_hash[content_hash]:
+                results[real_name] = dict(resolved)
     return results

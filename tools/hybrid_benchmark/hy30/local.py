@@ -8,7 +8,12 @@ from typing import Any
 from dich_truyen_agent.orchestrator.hybrid import HybridTranslationPipeline
 from dich_truyen_agent.orchestrator.runners.llama_server import LocalCompletionResult
 
-from .prompt import build_t_prompt, render_note_repair
+from .prompt import (
+    build_t_prompt,
+    glossary_context_to_dict,
+    render_note_repair,
+    select_t_terms,
+)
 from .runtime import sampler as branch_sampler
 from .spans import (
     INITIAL_H3_CAP_CJK,
@@ -16,6 +21,7 @@ from .spans import (
     fit_span_prompt,
     generate_span_with_single_split,
     plan_t_spans,
+    split_span_once,
 )
 
 
@@ -115,26 +121,52 @@ class BenchPipeline(HybridTranslationPipeline):
         t_slot = int(self.profile.get("slot") or slot)
         count_fn = self.profile.get("count_prompt")
         out: list[dict[str, Any]] = []
-        for idx, (lo, hi) in enumerate(planned["spans"]):
-            span_raw = raw_text[lo:hi]
-            if callable(count_fn) and idx == 0:
+
+        def _fit_or_split(
+            span_lo: int, span_hi: int, is_first: bool, depth: int = 0
+        ) -> list[dict[str, Any]]:
+            span_raw = raw_text[span_lo:span_hi]
+            if callable(count_fn) and (is_first or depth > 0):
                 fitted = fit_span_prompt(
                     mode=mode,
                     raw_span=span_raw,
                     chapter_ctx=prompt_ctx.get("glossary") or {},
                     style=prompt_ctx.get("style") or {},
-                    tail=str(prompt_ctx.get("tail") or ""),
+                    tail=str(prompt_ctx.get("tail") or "") if is_first else "",
                     slot=t_slot,
                     count_prompt=count_fn,
                     note=bool(prompt_ctx.get("note", False)),
                     previous_note=bool(prompt_ctx.get("prev_is_note", False)),
                 )
                 if not fitted["fits"]:
+                    # Try shrinking the span at a safe boundary before escalating (I7).
+                    halves = split_span_once(raw_text, (span_lo, span_hi))
+                    if halves is not None and depth < 3:
+                        left, right = halves
+                        left_plans = _fit_or_split(
+                            left[0], left[1], is_first, depth + 1
+                        )
+                        right_plans = _fit_or_split(
+                            right[0], right[1], False, depth + 1
+                        )
+                        if any(
+                            p["route"] != "local" for p in (*left_plans, *right_plans)
+                        ):
+                            return [
+                                {
+                                    "route": "agy",
+                                    "reason": fitted.get(
+                                        "reason", "needs_smaller_span"
+                                    ),
+                                    "span": (span_lo, span_hi),
+                                }
+                            ]
+                        return [*left_plans, *right_plans]
                     return [
                         {
                             "route": "agy",
                             "reason": fitted.get("reason", "needs_smaller_span"),
-                            "span": (lo, hi),
+                            "span": (span_lo, span_hi),
                         }
                     ]
                 messages = fitted["messages"]
@@ -148,16 +180,22 @@ class BenchPipeline(HybridTranslationPipeline):
                     note=bool(prompt_ctx.get("note", False)),
                     previous_note=bool(prompt_ctx.get("prev_is_note", False)),
                 )
-            out.append(
+            return [
                 {
                     "route": "local",
-                    "span": (lo, hi),
+                    "span": (span_lo, span_hi),
                     "messages": messages,
                     "max_tokens": MAX_OUTPUT_TOKENS,
                     "raw_text_full": raw_text,
                     "prompt_ctx": prompt_ctx,
                 }
-            )
+            ]
+
+        for idx, (lo, hi) in enumerate(planned["spans"]):
+            pieces = _fit_or_split(lo, hi, idx == 0)
+            if any(p["route"] != "local" for p in pieces):
+                return pieces[:1]
+            out.extend(pieces)
         return out
 
     def _render_easy_continuation(
@@ -260,18 +298,53 @@ class BenchPipeline(HybridTranslationPipeline):
                 msgs = active_plan["messages"]
             else:
                 sub_raw = full_raw[sub_span[0] : sub_span[1]]
-                msgs, _meta = build_t_prompt(
-                    mode,
-                    sub_raw,
-                    ctx_chunk,
-                    style_data,
-                    "" if is_cont else sub_tail,
-                    note=is_note,
-                    previous_note=bool(prompt_ctx.get("prev_is_note", False)),
-                    continuation=is_cont
-                    or (sub_span != span and sub_span[0] > span[0]),
-                    prev_chunk_vi=sub_tail,
-                )
+                count_fn = self.profile.get("count_prompt")
+                t_slot = int(self.profile.get("slot") or 8192)
+                sub_cont = is_cont or (sub_span != span and sub_span[0] > span[0])
+                if callable(count_fn):
+                    fitted = fit_span_prompt(
+                        mode=mode,
+                        raw_span=sub_raw,
+                        chapter_ctx=ctx_chunk,
+                        style=style_data,
+                        tail="" if sub_cont else sub_tail,
+                        slot=t_slot,
+                        count_prompt=count_fn,
+                        note=is_note,
+                        previous_note=bool(prompt_ctx.get("prev_is_note", False)),
+                        continuation=sub_cont,
+                        prev_chunk_vi=sub_tail if sub_cont else "",
+                    )
+                    if not fitted["fits"]:
+                        stop_holder.append(
+                            {
+                                "status": "blocked",
+                                "phase": "translate",
+                                "error_code": "missing_local",
+                                "error_message": fitted.get(
+                                    "reason", "needs_smaller_span"
+                                ),
+                            }
+                        )
+                        return {
+                            "content": "",
+                            "finish_reason": "error",
+                            "truncated": False,
+                            "completion_tokens": 0,
+                        }
+                    msgs = fitted["messages"]
+                else:
+                    msgs, _meta = build_t_prompt(
+                        mode,
+                        sub_raw,
+                        ctx_chunk,
+                        style_data,
+                        "" if is_cont else sub_tail,
+                        note=is_note,
+                        previous_note=bool(prompt_ctx.get("prev_is_note", False)),
+                        continuation=sub_cont,
+                        prev_chunk_vi=sub_tail,
+                    )
             res, stop = self._call_local_with_crash_breaker(
                 lambda m=msgs: self.llama_runner._chat_complete(  # noqa: SLF001
                     m,
@@ -363,7 +436,12 @@ class BenchPipeline(HybridTranslationPipeline):
             )
         samp = self._effective_sampler()
         seed = self.profile.get("seed")
-        msgs = render_note_repair(chunk_raw, note_guidance, (), style_data)
+        req_terms, opt_terms, _dropped = select_t_terms(
+            chunk_raw, glossary_context_to_dict(ctx_chunk)
+        )
+        msgs = render_note_repair(
+            chunk_raw, note_guidance, tuple(req_terms + opt_terms), style_data
+        )
         return self._call_local_with_crash_breaker(
             lambda m=msgs: self.llama_runner._chat_complete(  # noqa: SLF001
                 m,

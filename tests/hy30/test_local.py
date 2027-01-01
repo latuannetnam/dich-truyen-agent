@@ -208,3 +208,98 @@ def test_draft_mixed_tail_and_promoted_capture_events(tmp_path):
     assert events[2][1]["stage"] == "D_mixed_tail"
     assert events[2][1]["mixed_tail"] is True
     assert events[3][0] == "promoted" and events[3][1]["stage"] == "L"
+
+
+def test_t_note_retry_keeps_glossary_and_half_split_uses_count_prompt(tmp_path):
+    from dich_truyen_agent.models import GlossaryContextTerm
+
+    calls: list[dict] = []
+    counted: list[int] = []
+
+    class FakeRunner:
+        ctx_size = 8192
+
+        def _ensure_cjk_logit_bias(self):
+            return None
+
+        def _chat_complete(self, messages, **kwargs):
+            calls.append({"messages": messages, **kwargs})
+            if len(calls) == 1:
+                return LocalCompletionResult(
+                    content="cut,",
+                    wall_seconds=0.1,
+                    prompt_tokens=20,
+                    completion_tokens=4096,
+                    decode_tok_per_s=100.0,
+                    finish_reason="length",
+                    truncated=True,
+                )
+            return LocalCompletionResult(
+                content="ok.",
+                wall_seconds=0.1,
+                prompt_tokens=20,
+                completion_tokens=10,
+                decode_tok_per_s=100.0,
+                finish_reason="stop",
+                truncated=False,
+            )
+
+    pipe = _make_pipe(
+        tmp_path, branch="T", local_only=True, runner=FakeRunner(), capture=None
+    )
+    pipe.profile["count_prompt"] = lambda m: counted.append(len(m[0]["content"])) or 100
+
+    # I8: note retry retains matching glossary terms.
+    ctx = GlossaryContext(
+        chapter_id=5,
+        terms={
+            "请假": GlossaryContextTerm(
+                translation="xin nghỉ", category="term", is_canonical=True
+            )
+        },
+    )
+    pipe._retry_easy_note(
+        cid=5,
+        chunk_raw="请假一天。",
+        note_guidance="Giữ đủ ý.",
+        style_data={"name": "general"},
+        ctx_chunk=ctx,
+    )
+    assert "xin nghỉ" in calls[-1]["messages"][0]["content"]
+
+    # I6: half-split retry routes sub-spans through count_prompt / fit_span_prompt.
+    calls.clear()
+    counted.clear()
+    raw = "第一句完了。第二句完了。第三句完了。第四句完了。"
+    plan = pipe._plan_easy_spans(
+        cid=6,
+        raw_text=raw,
+        prompt_ctx={"glossary": {}, "style": {"name": "general"}, "tail": ""},
+        slot=8192,
+    )[0]
+    counted.clear()
+    res, stop = pipe._generate_easy_span(
+        cid=6,
+        active_plan=plan,
+        chunk_raw=raw,
+        is_cont=False,
+        is_note=False,
+        style_data={"name": "general"},
+        ctx_chunk=GlossaryContext(chapter_id=6, terms={}),
+        prev_tail="",
+    )
+    assert stop is None and res is not None
+    assert len(counted) >= 2
+
+    # I7: needs_smaller_span attempts safe split before giving up to agy.
+    # Prompt header itself contains 2 Chinese periods; raw has 4, each half has 2.
+    pipe.profile["count_prompt"] = lambda m: (
+        5000 if m[0]["content"].count("。") >= 5 else 100
+    )
+    plans = pipe._plan_easy_spans(
+        cid=7,
+        raw_text=raw,
+        prompt_ctx={"glossary": {}, "style": {"name": "general"}, "tail": ""},
+        slot=8192,
+    )
+    assert len(plans) >= 2 and all(p["route"] == "local" for p in plans)

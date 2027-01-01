@@ -46,7 +46,26 @@ def _build_synthetic_run(run_root: Path, *, include_h: bool = True) -> str:
         led.record(k, "result", {"tokens": 100, "seconds": 1.0})
 
     (run_root / "lineage.jsonl").write_text(
-        json.dumps({"chapter": 165, "stage": "L", "origin": "local"}) + "\n",
+        json.dumps(
+            {
+                "machine": "windows",
+                "phase": "hybrid45" if include_h else "local45",
+                "block": "main:165-169",
+                "book": "gz",
+                "chapter": 165,
+                "branch": "G",
+                "stage": "L",
+                "content_hash": "0" * 64,
+                "source_hash": "0" * 64,
+                "seed": 20261231,
+                "glossary_hash": "0" * 64,
+                "tail_hash": "0" * 64,
+                "origin": "local",
+                "event_ids": ["e1"],
+                "check_status": "ok",
+            }
+        )
+        + "\n",
         encoding="utf-8",
     )
 
@@ -159,7 +178,10 @@ def test_replay_is_deterministic_readonly_and_detects_tampering(tmp_path):
     tampered[0]["score"] = 5.0
     r_path.write_text(json.dumps(tampered), encoding="utf-8")
     code3, s3 = replay(run_root)
-    assert code3 == 3 and s3["reason"] == "decision_digest_mismatch"
+    assert code3 == 3 and s3["reason"] in {
+        "metrics_digest_mismatch",
+        "decision_digest_mismatch",
+    }
 
 
 def test_replay_missing_evidence_returns_3(tmp_path):
@@ -170,3 +192,60 @@ def test_replay_missing_evidence_returns_3(tmp_path):
     (run_root / "lineage.jsonl").unlink()
     code2, s2 = replay(run_root)
     assert code2 == 3 and s2["reason"] == "missing_lineage"
+
+
+def test_replay_checks_t_h_bracket_note_route_switch_and_readonly_metrics(tmp_path):
+    # C2: T H bracket failure must fail Gate 3 on replay.
+    r1 = tmp_path / "bk"
+    _build_synthetic_run(r1, include_h=True)
+    rp = r1 / "ratings" / "resolved.json"
+    rows = json.loads(rp.read_text(encoding="utf-8"))
+    for row in rows:
+        if row["stage"] == "H" and row["branch"] == "T":
+            row["brackets_ok"] = False
+            break
+    rp.write_text(json.dumps(rows), encoding="utf-8")
+    code, pub = replay(r1)
+    assert code == 0 and pub["status"] == "fail" and pub["unlocks_continuous"] is False
+
+    # C3: replay(write_outputs=False) fails if decision.json/metrics.json missing or tampered.
+    r2 = tmp_path / "ro"
+    _build_synthetic_run(r2, include_h=True)
+    assert replay(r2, write_outputs=False)[0] == 3
+    assert replay(r2, write_outputs=True)[0] == 0
+    (r2 / "metrics.json").write_text("{}", encoding="utf-8")
+    assert replay(r2, write_outputs=False)[0] == 3
+    assert replay(r2, write_outputs=True)[0] == 3
+
+    # C3: missing appendices must fail closed.
+    r3 = tmp_path / "noapp"
+    _build_synthetic_run(r3, include_h=False)
+    for f in (r3 / "appendices").glob("*.json"):
+        f.unlink()
+    assert replay(r3)[0] == 3
+
+    # I12: non-enum gate/verdict/interval and string delta_L rejected in public_summary.
+    with pytest.raises(ValueError):
+        public_summary(
+            {"gate": "free text", "status": "fail", "eligible": 45, "paired": 45}
+        )
+    with pytest.raises(ValueError):
+        public_summary(
+            {
+                "gate": "hybrid45",
+                "status": "fail",
+                "eligible": 45,
+                "paired": 45,
+                "verdict": "secret",
+            }
+        )
+    with pytest.raises(ValueError):
+        public_summary(
+            {
+                "gate": "hybrid45",
+                "status": "fail",
+                "eligible": 45,
+                "paired": 45,
+                "delta_L": "not-a-num",
+            }
+        )

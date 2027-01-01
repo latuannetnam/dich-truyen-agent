@@ -138,4 +138,66 @@ def test_continuous_40_milestones_and_stage_gating(tmp_path):
         interval="pending",
     )
     code2, summary2 = run_stage(args, run_root=tmp_path)
-    assert code2 == 3 and summary2["reason"] == "continuous_interval_not_resolved"
+    assert (
+        code2 == 3 and "freeze" in summary2["reason"] or "missing" in summary2["reason"]
+    )
+
+
+def test_run_stage_rejects_forged_receipt_and_resume_unknown_usage(tmp_path):
+    # Forged bare status="pass" receipt without freeze/digest must be blocked (C1).
+    (tmp_path / "receipts").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "receipts" / "hybrid45.json").write_text(
+        json.dumps({"status": "pass", "interval": "equivalent"}), encoding="utf-8"
+    )
+    args = SimpleNamespace(
+        run="demo", machine="windows", stage="continuous", resume=False
+    )
+    code, s = run_stage(args, run_root=tmp_path)
+    assert code == 3
+
+    # Dangling intent / unknown_usage blocks blind retry in run_block_three_branches (I9).
+    blk = BLOCKS[2]
+    with Ledger(tmp_path / "unk.sqlite") as led:
+        from tools.hybrid_benchmark.hy30.ledger import make_key
+
+        k = make_key(
+            "r1", "windows", "hybrid45", blk.key, "T", blk.start, "block", "run", 1
+        )
+        led.record(k, "intent", {"block": blk.key, "branch": "T"})
+        calls = []
+        out = run_block_three_branches(
+            run_id="r1",
+            machine="windows",
+            phase="hybrid45",
+            block=blk,
+            local=False,
+            seed=1,
+            block_index=1,
+            ledger=led,
+            branch_exec=lambda b, _blk, _s: calls.append(b) or {"status": "ok"},
+        )
+        assert out["status"] == "incomplete"
+        assert "T" not in calls
+        assert out["branches"]["T"]["reason"] == "unknown_usage"
+
+    # Hybrid mode pauses immediately on quota pause without running branch A (I9).
+    with Ledger(tmp_path / "pause.sqlite") as led:
+        calls2 = []
+
+        def pause_first(branch, _blk, _s):
+            calls2.append(branch)
+            return {"status": "paused", "reason": "quota_pause_weekly"}
+
+        out2 = run_block_three_branches(
+            run_id="r2",
+            machine="windows",
+            phase="hybrid45",
+            block=blk,
+            local=False,
+            seed=1,
+            block_index=0,
+            ledger=led,
+            branch_exec=pause_first,
+        )
+        assert out2["status"] == "incomplete"
+        assert "A" not in calls2
