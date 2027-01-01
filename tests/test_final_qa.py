@@ -435,14 +435,29 @@ def test_format_interleaved_bilingual_chapter_and_concurrent_batched_qa(
         DEFAULT_QA_BATCH_MAX_CHAPTERS,
         DEFAULT_QA_BATCH_MAX_CJK,
         DEFAULT_QA_MAX_WORKERS,
+        _build_bilingual_qa_prompt,
         _format_interleaved_bilingual_with_last_region,
         format_interleaved_bilingual_chapter,
         run_batched_bilingual_qa,
     )
 
     assert DEFAULT_QA_BATCH_MAX_CHAPTERS == 2
-    assert DEFAULT_QA_BATCH_MAX_CJK == 6_800
+    assert DEFAULT_QA_BATCH_MAX_CJK == 3_600
     assert DEFAULT_QA_MAX_WORKERS == 5
+    sample_prompt, _ = _build_bilingual_qa_prompt(
+        [
+            {
+                "chapter_id": 1,
+                "raw": "碧空白云。",
+                "vi": "# Chương 1: Trời\n\nMây xanh biếc trắng.",
+            }
+        ],
+        gloss_excerpt="",
+        style_name="tien_hiep",
+        tone="archaic",
+    )
+    assert "TUYỆT ĐỐI KHÔNG sửa lỗi chọn từ phong cách nhỏ" not in sample_prompt
+    assert "Nhóm B — Chuốt mượt đọc giải trí tự nhiên" in sample_prompt
 
     raw = "第一章 山门\n林青走进山门。\n【获得灵石100块】\n他微微点头。"
     vi = (
@@ -612,6 +627,7 @@ def test_graph_qa_node_preserves_batched_qa_repair_report_and_skips_note(
                         {
                             "chapters": {
                                 "1": {
+                                    "checked_last_region": "r2",
                                     "defects": [
                                         {
                                             "code": "negation_flip",
@@ -692,6 +708,7 @@ def test_run_batched_bilingual_qa_injects_archaic_pronoun_sweep(tmp_path: Path):
             "result": {
                 "chapters": {
                     "1": {
+                        "checked_last_region": "r2",
                         "defects": [],
                         "patches": [{"line": 3, "text": "Lão gật đầu."}],
                     }
@@ -756,7 +773,15 @@ def test_batched_qa_resolves_ledger_findings_and_runs_pronoun_followup_pass(
             # Round 1 mistakenly returns empty patches despite archaic pronoun hint
             return {
                 "status": "ok",
-                "result": {"chapters": {"1": {"defects": [], "patches": []}}},
+                "result": {
+                    "chapters": {
+                        "1": {
+                            "checked_last_region": "r2",
+                            "defects": [],
+                            "patches": [],
+                        }
+                    }
+                },
                 "usage": {
                     "input_tokens": 50,
                     "cache_read_tokens": 0,
@@ -809,11 +834,17 @@ def test_batch_easy_chapters_rebalances_orphan_tail_and_pairs_3k_chapters():
     )
     assert [[c["chapter_id"] for c in b] for b in b7] == [[1, 2, 3], [4, 5], [6, 7]]
 
-    # ~3k CJK chapters (like dense western fantasy) pair up instead of splitting into singles
+    # Under reader-first default (3,600 CJK), ~3k CJK chapters audit 1-on-1 for focused editing
     b5 = batch_easy_chapters_for_qa(
         [{"chapter_id": i, "cjk": 3000} for i in range(1, 6)]
     )
-    assert [[c["chapter_id"] for c in b] for b in b5] == [[1, 2], [3, 4], [5]]
+    assert [[c["chapter_id"] for c in b] for b in b5] == [[1], [2], [3], [4], [5]]
+
+    # Explicit 6,800 CJK cap still pairs ~3k CJK chapters
+    b5_paired = batch_easy_chapters_for_qa(
+        [{"chapter_id": i, "cjk": 3000} for i in range(1, 6)], max_cjk=6_800
+    )
+    assert [[c["chapter_id"] for c in b] for b in b5_paired] == [[1, 2], [3, 4], [5]]
 
 
 def test_triple_batch_retries_missing_or_short_checked_last_region_and_injects_soft_hints(

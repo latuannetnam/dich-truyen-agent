@@ -371,7 +371,7 @@ class _Rejected(Exception):
         super().__init__(_format_rejection_reason(decision))
 
 
-LOCAL_GLOSSARY_SUBBATCH_MAX = 80
+LOCAL_GLOSSARY_SUBBATCH_MAX = 40
 LOCAL_GLOSSARY_MAX_TOKENS = 3072
 
 
@@ -1197,7 +1197,8 @@ class HybridTranslationPipeline:
         self, catalog: ChapterCatalog, bstate: BookState, current_cid: int
     ) -> dict[str, Any] | None:
         if self.easy:
-            self._maybe_mine_local_window(catalog, bstate, current_cid)
+            if not self._maybe_mine_easy_cloud_window(catalog, bstate, current_cid):
+                self._maybe_mine_local_window(catalog, bstate, current_cid)
             return None
         if self.config.hybrid_glossary_mode != "agy":
             return None
@@ -1310,6 +1311,267 @@ class HybridTranslationPipeline:
     def _excluded_book_title_terms(self) -> set[str]:
         title = _load_cjk_book_title(self.workspace_root)
         return {title} if title else set()
+
+    def _maybe_mine_easy_cloud_window(
+        self, catalog: ChapterCatalog, bstate: BookState, current_cid: int
+    ) -> bool:
+        """Mine easy-mode glossary terms via a single read-only zero-tool cloud JSON turn.
+
+        Returns True when handled (already mined, empty batch, or succeeded).
+        Returns False to trigger seamless fallback to local glossary mining.
+        """
+        if is_chapter_in_mined_window(self.run_dir, current_cid):
+            return True
+        if self.agy_runner is None or not hasattr(
+            self.agy_runner, "open_translation_session"
+        ):
+            return False
+        model = self.config.translation_model or "gemini-helium-medium"
+        if self._check_agy_quota("translate", model) is not None:
+            return False
+
+        state_by_id = {c.chapter_id: c for c in bstate.chapters}
+        window_ids: list[int] = []
+        window_texts: list[str] = []
+        for ch in catalog.chapters:
+            if ch.chapter_id < current_cid:
+                continue
+            if (
+                self.config.seed_chapters > 0
+                and ch.chapter_id <= self.config.seed_chapters
+            ):
+                continue
+            st = state_by_id.get(ch.chapter_id)
+            if st and st.translation.status is StageStatus.COMPLETED:
+                continue
+            raw_p = self.paths.raw / ch.raw_filename
+            if not raw_p.is_file():
+                break
+            try:
+                raw_content = raw_p.read_text(encoding="utf-8")
+            except OSError:
+                break
+            window_ids.append(ch.chapter_id)
+            window_texts.append(raw_content)
+            if len(window_ids) >= self.config.hybrid_glossary_window_chapters:
+                break
+        if not window_ids:
+            return True
+
+        from dich_truyen_agent.models import GlossaryTerm
+        from dich_truyen_agent.orchestrator.runners.llama_server import (
+            _extract_json_object,
+        )
+        from dich_truyen_agent.text_norm import EAST_ASIAN_SCRIPT_RE
+
+        try:
+            glossary = _load_glossary(self.paths)
+            rejected_existing = load_rejected_candidates(self.workspace_root)
+            title_terms = self._excluded_book_title_terms()
+            cjk_title = next(iter(title_terms), None)
+            clean_window_texts = [
+                _strip_leading_book_title_header(t, cjk_title) for t in window_texts
+            ]
+            cands = extract_window_glossary_candidates(
+                clean_window_texts,
+                existing_terms=set(glossary.terms.keys()) | title_terms,
+                rejected_terms=rejected_existing,
+            )
+            batch = cands[: self.config.hybrid_glossary_batch_candidates]
+            stats = {
+                "candidates_sent": len(batch),
+                "terms_accepted": 0,
+                "candidates_rejected": 0,
+            }
+            if not batch:
+                record_mined_window(self.run_dir, window_ids[0], window_ids[-1], stats)
+                gm = self.hs["glossary_windows_mined"]
+                gm["windows"] += 1
+                for key, value in stats.items():
+                    gm[key] = gm.get(key, 0) + value
+                return True
+
+            cand_chars = {
+                ch
+                for c in batch
+                for ch in str(c.term or "")
+                if "\u4e00" <= ch <= "\u9fff"
+            }
+            glossary_items = list(glossary.terms.items())
+            matched = [
+                (k, v) for k, v in glossary_items if any(ch in k for ch in cand_chars)
+            ]
+            selected = matched[-30:] if matched else glossary_items[-15:]
+            existing_excerpt = "\n".join(
+                f"- {k} => {v.translation}" for k, v in selected
+            )
+            style_tone = str(self._load_style_data().get("tone") or "").strip().lower()
+            tone_note = (
+                "Tone cổ trang/tiên hiệp: CHỈ dùng đại từ cổ trang "
+                "(hắn/y/nàng/gã/lão/ông/bà/ta/ngươi/huynh/đệ/tỷ/muội); "
+                "tuyệt đối KHÔNG dùng tôi/anh ấy/cô ấy/cậu ta/ông ta/bà ta."
+                if style_tone == "archaic"
+                else "Dùng đại từ phù hợp ngữ cảnh và thể loại truyện."
+            )
+            payload_json = json.dumps([c.to_dict() for c in batch], ensure_ascii=False)
+            prompt = (
+                "Bạn là chuyên gia từ điển Hán–Việt cho tiểu thuyết mạng. "
+                "Từ danh sách `candidates` dưới đây, hãy xác nhận mục nào là TÊN RIÊNG / THUẬT NGỮ MỚI "
+                "(nhân vật, địa danh, tông môn, cảnh giới, pháp bảo, đan dược, công pháp, chức danh) "
+                "và đặt bản dịch Hán-Việt chuẩn xác, thống nhất với `<existing_glossary>`. "
+                "KHÔNG sửa term cũ đã có. TUYỆT ĐỐI không để sót chữ Hán/Nhật/Hàn trong `translation`. "
+                f"{tone_note}\n"
+                "Mục không phải tên riêng/thuật ngữ (từ thường, động từ, thành ngữ...) đưa vào `rejected`.\n"
+                'Chỉ trả về JSON hợp lệ duy nhất: {"accepted": {"<term>": {"translation": "<Hán-Việt>", '
+                '"category": "<character|location|sect|cultivation|item|other>", '
+                '"narrator_pronoun": "<bắt buộc cho character hoặc null>"}}, '
+                '"rejected": ["<term>", ...]}.\n\n'
+                + (
+                    f"<existing_glossary>\n{existing_excerpt}\n</existing_glossary>\n\n"
+                    if existing_excerpt
+                    else ""
+                )
+                + f"<candidates>\n{payload_json}\n</candidates>"
+            )
+            ro_settings = json.dumps(
+                {
+                    "useG1Credits": False,
+                    "agentMode": "accept-edits",
+                    "toolPermission": "request-review",
+                    "allowNonWorkspaceAccess": False,
+                    "permissions": {
+                        "allow": [],
+                        "deny": [
+                            "command(*)",
+                            "mcp(*)",
+                            "read_url(*)",
+                            "execute_url(*)",
+                            "write_file(*)",
+                        ],
+                    },
+                },
+                separators=(",", ":"),
+            )
+            sess = self.agy_runner.open_translation_session(
+                workspace=self.workspace_root,
+                model=model,
+                run_id=self.config.run_id,
+                settings_json=ro_settings,
+                timeout_seconds=min(300, self.config.translation_timeout_seconds),
+                log_dir=self.run_dir / "harness",
+            )
+            try:
+                res = sess.send_turn(
+                    prompt,
+                    timeout_seconds=min(300, self.config.translation_timeout_seconds),
+                )
+            finally:
+                try:
+                    sess.close()
+                except Exception:
+                    pass
+            res_data = res.data if isinstance(getattr(res, "data", None), dict) else {}
+            is_failed = (
+                getattr(res, "timed_out", False)
+                or getattr(res, "cancelled", False)
+                or getattr(res, "exit_code", 0) not in (None, 0)
+                or res_data.get("status") == "ERROR"
+            )
+            self._record_agy_invocation(
+                "glossary_mining",
+                res,
+                model=model,
+                status="failed" if is_failed else "ok",
+            )
+            if is_failed:
+                return False
+            raw_txt = str(
+                res_data.get("response")
+                or res_data.get("result")
+                or res_data.get("text")
+                or ""
+            )
+            parsed = _extract_json_object(raw_txt)
+            if not isinstance(parsed, dict):
+                return False
+            accepted_raw = parsed.get("accepted")
+            rejected_raw = parsed.get("rejected")
+            if not isinstance(accepted_raw, dict) or not isinstance(rejected_raw, list):
+                return False
+
+            allowed_terms = {c.term for c in batch}
+            new_terms: dict[str, GlossaryTerm] = {}
+            for raw_k, raw_v in accepted_raw.items():
+                term = str(raw_k or "").strip()
+                if (
+                    not term
+                    or term not in allowed_terms
+                    or term in glossary.terms
+                    or not isinstance(raw_v, dict)
+                ):
+                    continue
+                trans = str(raw_v.get("translation") or "").strip()
+                if not trans or EAST_ASIAN_SCRIPT_RE.search(trans):
+                    continue
+                cat = str(raw_v.get("category") or "other").strip().lower()
+                if cat not in {
+                    "character",
+                    "location",
+                    "sect",
+                    "cultivation",
+                    "item",
+                    "other",
+                }:
+                    cat = "other"
+                narr = raw_v.get("narrator_pronoun")
+                dial = raw_v.get("dialogue_pronouns")
+                new_terms[term] = GlossaryTerm(
+                    translation=trans,
+                    category=cat,
+                    source=f"chapter_{current_cid}_proposal",
+                    is_canonical=False,
+                    narrator_pronoun=str(narr).strip()
+                    if isinstance(narr, str) and narr.strip()
+                    else None,
+                    dialogue_pronouns=str(dial).strip()
+                    if isinstance(dial, str) and dial.strip()
+                    else None,
+                )
+
+            new_terms = sanitize_archaic_pronoun_fields(new_terms, tone=style_tone)
+            dedup_rej = list(
+                dict.fromkeys(
+                    str(x).strip()
+                    for x in rejected_raw
+                    if isinstance(x, str)
+                    and str(x).strip() in allowed_terms
+                    and str(x).strip() not in new_terms
+                    and str(x).strip() not in glossary.terms
+                )
+            )
+            if new_terms:
+                merged, _ = prepare_glossary_merge(
+                    self.workspace_root, current_cid, new_terms
+                )
+                atomic_write_yaml(self.paths.glossary, merged)
+                clear_glossary_caches()
+            if dedup_rej:
+                append_rejected_candidates(self.workspace_root, dedup_rej)
+            stats["terms_accepted"] = len(new_terms)
+            stats["candidates_rejected"] = len(dedup_rej)
+            record_mined_window(self.run_dir, window_ids[0], window_ids[-1], stats)
+            gm = self.hs["glossary_windows_mined"]
+            gm["windows"] += 1
+            for key, value in stats.items():
+                gm[key] = gm.get(key, 0) + value
+            return True
+        except Exception:
+            logging.getLogger(__name__).warning(
+                "Cloud-light easy glossary mining failed at chapter %s; falling back to local",
+                current_cid,
+                exc_info=True,
+            )
+            return False
 
     def _maybe_mine_local_window(
         self, catalog: ChapterCatalog, bstate: BookState, current_cid: int

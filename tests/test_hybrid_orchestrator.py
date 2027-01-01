@@ -3579,7 +3579,7 @@ def test_balanced_whole_chapter_rejection_formats_actionable_details(tmp_path: P
     assert "modern_pronoun:cậu ta (line 5)" in prompts[2]
 
 
-def test_maybe_mine_local_window_subbatch_80_and_focused_excerpt(
+def test_maybe_mine_local_window_subbatch_40_and_focused_excerpt(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from dich_truyen_agent.models import (
@@ -3660,12 +3660,183 @@ def test_maybe_mine_local_window_subbatch_80_and_focused_excerpt(
         return calls
 
     calls_50 = _run_case("win-50", 50)
-    assert [c[0] for c in calls_50] == [50]
+    assert [c[0] for c in calls_50] == [40, 10]
     assert all(c[1] <= 20 for c in calls_50)
 
     calls_100 = _run_case("win-100", 100)
-    assert [c[0] for c in calls_100] == [80, 20]
+    assert [c[0] for c in calls_100] == [40, 40, 20]
     assert all(c[1] <= 20 for c in calls_100)
+
+
+def test_maybe_mine_easy_cloud_window_success_and_local_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    from dich_truyen_agent.models import BookGlossary, BookState, ChapterCatalog
+    from dich_truyen_agent.orchestrator import hybrid as hybrid_mod
+    from dich_truyen_agent.orchestrator.hybrid_glossary import (
+        GlossaryCandidate,
+        load_rejected_candidates,
+    )
+    from dich_truyen_agent.storage import atomic_write_text, load_yaml_model
+
+    ws = _setup_workspace(tmp_path / "cloud-gloss-ok", {1: "徐杜前往弟子谷。" * 20})
+    paths = workspace_paths(ws.parent, ws.name)
+    cands = [
+        GlossaryCandidate(term="徐杜", frequency=4, snippets=["徐杜点头"]),
+        GlossaryCandidate(term="弟子谷", frequency=3, snippets=["来到弟子谷"]),
+        GlossaryCandidate(term="漓泉", frequency=2, snippets=["漓泉"]),
+        GlossaryCandidate(term="走走", frequency=2, snippets=["走走"]),
+    ]
+    monkeypatch.setattr(
+        hybrid_mod,
+        "extract_window_glossary_candidates",
+        lambda *_a, **_kw: cands,
+    )
+    seen_models: list[str] = []
+
+    class _FakeSess:
+        def send_turn(self, prompt: str, **_kw: Any):
+            assert "徐杜" in prompt
+            payload = json.dumps(
+                {
+                    "accepted": {
+                        "徐杜": {
+                            "translation": "Từ Đỗ",
+                            "category": "character",
+                            "narrator_pronoun": "ông ta",
+                        },
+                        "弟子谷": {
+                            "translation": "Đệ Tử Cốc",
+                            "category": "location",
+                            "narrator_pronoun": None,
+                        },
+                        "漓泉": {
+                            "translation": "漓 Tuyền",
+                            "category": "item",
+                        },
+                        "额外": {
+                            "translation": "Ngoài danh sách",
+                            "category": "other",
+                        },
+                    },
+                    "rejected": ["走走", "徐杜", "非候选"],
+                },
+                ensure_ascii=False,
+            )
+            return SimpleNamespace(
+                exit_code=0,
+                timed_out=False,
+                cancelled=False,
+                failure_detail=None,
+                data={
+                    "status": "SUCCESS",
+                    "response": payload,
+                    "usage": {"input_tokens": 100, "output_tokens": 50},
+                },
+                started_at=None,
+                ended_at=None,
+            )
+
+        def close(self) -> None:
+            pass
+
+    class _FakeAgy:
+        def open_translation_session(
+            self, *, model: str, settings_json: str, **_kw: Any
+        ):
+            seen_models.append(model)
+            parsed_settings = json.loads(settings_json)
+            assert parsed_settings["useG1Credits"] is False
+            assert parsed_settings["permissions"]["allow"] == []
+            return _FakeSess()
+
+    cfg = OrchestratorConfig(
+        workspace_root=ws,
+        engine="hybrid",
+        hybrid_quality_profile="easy",
+        seed_chapters=0,
+        translation_model="gemini-helium-medium",
+        stop_after="translate",
+    )
+    # Force archaic tone to verify modern pronoun stripping
+    atomic_write_text(paths.style, "name: tien_hiep\ntone: archaic\n")
+    local_calls: list[int] = []
+    local = _FakeLocalRunner(
+        lambda **kw: LocalCompletionResult(
+            content="# Chương 1: Mở\n\nTừ Đỗ đi. " * 20,
+            wall_seconds=0.1,
+            finish_reason="stop",
+        ),
+        glossary_fn=lambda **_kw: (
+            local_calls.append(1)
+            or (
+                {},
+                [],
+                LocalCompletionResult(
+                    content="{}", wall_seconds=0.1, finish_reason="stop"
+                ),
+            )
+        ),
+    )
+    pipe, _, _ = _make_pipeline(ws, cfg, _FakeManager(), local)
+    pipe.agy_runner = _FakeAgy()
+    catalog = load_yaml_model(paths.chapters, ChapterCatalog)
+    bstate = load_yaml_model(paths.state, BookState)
+
+    assert pipe._maybe_mine_window(catalog, bstate, 1) is None
+    assert seen_models == ["gemini-helium-medium"]
+    assert local_calls == []
+    gl = load_yaml_model(paths.glossary, BookGlossary)
+    assert "徐杜" in gl.terms
+    assert gl.terms["徐杜"].translation == "Từ Đỗ"
+    assert gl.terms["徐杜"].narrator_pronoun is None  # modern 'ông ta' stripped
+    assert "弟子谷" in gl.terms
+    assert "漓泉" not in gl.terms  # CJK residue dropped
+    assert "额外" not in gl.terms  # out-of-batch key dropped
+    rej = load_rejected_candidates(ws)
+    assert rej == {"走走"}
+
+    # Fallback: invalid cloud JSON falls back seamlessly to local glossary mining
+    ws2 = _setup_workspace(
+        tmp_path / "cloud-gloss-fallback", {1: "徐杜前往弟子谷。" * 20}
+    )
+    paths2 = workspace_paths(ws2.parent, ws2.name)
+
+    class _BadSess:
+        def send_turn(self, *_a: Any, **_kw: Any):
+            return SimpleNamespace(
+                exit_code=0,
+                timed_out=False,
+                cancelled=False,
+                failure_detail=None,
+                data={"status": "SUCCESS", "response": "not valid json"},
+                started_at=None,
+                ended_at=None,
+            )
+
+        def close(self) -> None:
+            pass
+
+    class _BadAgy:
+        def open_translation_session(self, **_kw: Any):
+            return _BadSess()
+
+    cfg2 = OrchestratorConfig(
+        workspace_root=ws2,
+        engine="hybrid",
+        hybrid_quality_profile="easy",
+        seed_chapters=0,
+        translation_model="gemini-helium-medium",
+        stop_after="translate",
+    )
+    pipe2, _, _ = _make_pipeline(ws2, cfg2, _FakeManager(), local)
+    pipe2.agy_runner = _BadAgy()
+    cat2 = load_yaml_model(paths2.chapters, ChapterCatalog)
+    st2 = load_yaml_model(paths2.state, BookState)
+    pipe2._maybe_mine_window(cat2, st2, 1)
+    assert local_calls == [1]
 
 
 class _EasyFakeLocalRunner(_FakeLocalRunner):

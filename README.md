@@ -11,12 +11,15 @@ pipeline (`--hybrid-quality-profile easy`, `qa_mode: selective`, `qa_repair: aut
 to global defaults for new runs, backed by the bundled calibration artifact
 `templates/calibration/v2130-gemma4-26b-qat.json` (`v2130-features-v1`,
 anchor-only OOD gate, `cross_reads = 0`). It adds **Single-Writer Streaming QA**
-(`StreamingEasyQACoordinator`), 2-chapter genre-aware `final_qa` with short-tail
-merge (`<= 6,000` CJK), per-line patch salvage, selective Pass-2 outlier polish
-(`>= 6` defects or unresolved bracket/patch issues), local 1-turn `author_note`
-retry (`:00` clock normalization + echo guard), `gemma4-assistant` MTP
-compatibility, and severe bracket-collapse escalation
-(`has_severe_bracket_collapse`). Legacy `--resume` workspaces without recorded
+(`StreamingEasyQACoordinator`), **1-chapter focused Reader-First `final_qa`**
+(`<= 3,600` CJK pairing & short-tail merge, `checked_last_region` enforced on
+`>= 1` ch, per-line patch salvage, rescue-only Pass-2 for bracket deficits or
+dropped/rejected patches), cloud-light `gemini-helium-medium` pre-window
+glossary mining (with automatic local fallback at sub-batch `40`), anti-calque
+local drafting rules, local 1-turn `author_note` retry (`:00` clock
+normalization + echo guard), `gemma4-assistant` MTP compatibility, and severe
+bracket-collapse escalation (`has_severe_bracket_collapse`). Legacy `--resume`
+workspaces without recorded
 engine/profile remain pinned to `agy`/`legacy-v2112`, and explicit `--engine agy`
 remains available as the pure-cloud override (`legacy`, `qa_mode: null`,
 `qa_repair: report`).

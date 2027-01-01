@@ -41,9 +41,10 @@ from dich_truyen_agent.text_norm import (
 
 MAX_FINAL_QA_ROUNDS = 2
 DEFAULT_QA_BATCH_MAX_CHAPTERS = 2
-DEFAULT_QA_TAIL_MERGE_MAX_CJK = 6_000
-DEFAULT_QA_BATCH_PAIR_MAX_CJK = 6_800
+DEFAULT_QA_TAIL_MERGE_MAX_CJK = 3_600
+DEFAULT_QA_BATCH_PAIR_MAX_CJK = 3_600
 DEFAULT_QA_BATCH_TRIPLE_MAX_CJK = 7_500
+DEFAULT_QA_TRIPLE_PAIR_MAX_CJK = 6_800
 DEFAULT_QA_BATCH_MAX_CJK = DEFAULT_QA_BATCH_PAIR_MAX_CJK
 DEFAULT_QA_MAX_WORKERS = 5
 SEVERE_DEFECT_CODES: tuple[str, ...] = (
@@ -612,7 +613,7 @@ def batch_easy_chapters_for_qa(
         pair_max_cjk
         if pair_max_cjk is not None
         else (
-            DEFAULT_QA_BATCH_PAIR_MAX_CJK
+            DEFAULT_QA_TRIPLE_PAIR_MAX_CJK
             if max_cjk == DEFAULT_QA_BATCH_TRIPLE_MAX_CJK and max_chapters >= 3
             else max_cjk
         )
@@ -881,7 +882,9 @@ def format_interleaved_bilingual_chapter(raw: str, vi: str) -> str:
     return _format_interleaved_bilingual_with_last_region(raw, vi)[0]
 
 
-OUTLIER_DEFECT_THRESHOLD = 6
+OUTLIER_DEFECT_THRESHOLD = (
+    0  # Deprecated: Pass-2 is rescue-only (brackets / dropped / rejected patches).
+)
 
 
 def _is_outlier_chapter(
@@ -893,13 +896,13 @@ def _is_outlier_chapter(
     had_patches: bool,
     validated: str | None,
 ) -> bool:
+    """Return True only when technical/patch rescue is needed after Pass-1."""
+    del defects
     if _has_bracket_deficit(raw, vi):
         return True
     if dropped_count > 0:
         return True
-    if had_patches and validated is None:
-        return True
-    return len(defects) >= OUTLIER_DEFECT_THRESHOLD
+    return bool(had_patches and validated is None)
 
 
 def _build_bilingual_qa_prompt(
@@ -909,6 +912,7 @@ def _build_bilingual_qa_prompt(
     style_name: str,
     tone: str,
     chapter_revisions: dict[int, str] | None = None,
+    rescue_note: str | None = None,
 ) -> tuple[str, dict[int, str | None]]:
     codes_str = ", ".join(SEVERE_DEFECT_CODES)
     is_archaic = str(tone or "").strip().lower() == "archaic"
@@ -960,47 +964,69 @@ def _build_bilingual_qa_prompt(
         else ".\n"
     )
     style_exception_note = (
-        "TUYỆT ĐỐI KHÔNG sửa lỗi chọn từ phong cách nhỏ, NGOẠI TRỪ các dòng nằm trong "
-        "<archaic_pronoun_fixes_required> (bắt buộc sửa) và các chỉnh sửa tùy chọn trong "
-        "<archaic_diction_hints> (chỉ sửa nếu lạc giọng cổ trang, không cần ghi vào defects): "
-        "riêng mọi dòng có đại từ hiện đại được liệt kê trong <archaic_pronoun_fixes_required> "
-        "thì BẮT BUỘC phải xuất vào patches để thay đại từ hiện đại sang đại từ cổ trang phù hợp "
-        "ngữ cảnh (hắn/y/lão/ông/lão giả/người/nàng/ta...) kể cả khi chương đó không có lỗi ngữ nghĩa nào khác "
-        "(có thể trả defects: [] kèm patches cho các dòng đại từ này). "
+        "Nhóm B — Chuốt mượt đọc giải trí tự nhiên: ĐƯỢC PHÉP đưa thẳng vào `patches` "
+        "(không bắt buộc ghi vào `defects` nếu không thuộc 7 mã lỗi trên) các dòng dịch bám cấu trúc "
+        "tiếng Trung cứng nhắc (word-by-word), ghép chữ nghĩa đen gượng gạo, tối nghĩa, lủng củng "
+        "hoặc lặp từ thô làm khựng mạch đọc. "
+        "Riêng mọi dòng có đại từ hiện đại trong <archaic_pronoun_fixes_required> thì BẮT BUỘC sửa "
+        "sang đại từ cổ trang phù hợp ngữ cảnh (hắn/y/lão/ông/lão giả/người/nàng/ta...) kể cả khi "
+        "không có lỗi ngữ nghĩa nào khác, và các gợi ý trong <archaic_diction_hints> sửa khi lạc giọng cổ trang. "
+        "Chốt chặn chống sửa lan man: giữ nguyên các dòng đã đúng nghĩa và đọc trôi chảy tự nhiên; "
+        "chỉ đưa vào `patches` những dòng thực sự sai nghĩa/xưng hô/ngoặc hoặc gượng gạo, tối nghĩa "
+        "(thông thường tối đa khoảng 15 dòng đáng sửa nhất mỗi chương, tuyệt đối không viết lại cả chương). "
         if is_archaic
-        else "TUYỆT ĐỐI KHÔNG sửa lỗi chọn từ phong cách nhỏ; chỉ sửa các lỗi nghiêm trọng thuộc 7 mã trên. "
+        else "Nhóm B — Chuốt mượt đọc giải trí tự nhiên: ĐƯỢC PHÉP đưa thẳng vào `patches` "
+        "(không bắt buộc ghi vào `defects` nếu không thuộc 7 mã lỗi trên) các dòng dịch bám cấu trúc "
+        "tiếng Trung cứng nhắc (word-by-word), ghép chữ nghĩa đen gượng gạo, tối nghĩa, lủng củng "
+        "hoặc lặp từ thô làm khựng mạch đọc. "
+        "Chốt chặn chống sửa lan man: giữ nguyên các dòng đã đúng nghĩa và đọc trôi chảy tự nhiên; "
+        "chỉ đưa vào `patches` những dòng thực sự sai nghĩa/ngoặc hoặc gượng gạo, tối nghĩa "
+        "(thông thường tối đa khoảng 15 dòng đáng sửa nhất mỗi chương, tuyệt đối không viết lại cả chương). "
     )
     archaic_patch_guard = (
         ", không dùng đại từ hiện đại nếu tone cổ trang" if is_archaic else ""
     )
+    rescue_block = (
+        f"\n<rescue_context>\n{rescue_note.strip()}\n</rescue_context>\n"
+        if rescue_note and rescue_note.strip()
+        else ""
+    )
 
     prompt = (
-        f"Bạn là biên tập viên song ngữ Trung–Việt ĐỘC LẬP cho {genre_label}. "
+        f"Bạn là biên tập viên song ngữ Trung–Việt ĐỘC LẬP cho {genre_label}, "
+        "ưu tiên chất lượng đọc giải trí: ĐÚNG NGHĨA, TỰ NHIÊN, TRÔI CHẢY. "
         "Mỗi đoạn nguyên tác `[rK | s...]` đặt ngay phía trên các dòng dịch tương ứng có đánh số 1-indexed `L<n>:`. "
         "Kiểm tra ĐẦY ĐỦ, KỸ LƯỠNG từ đoạn đầu đến đoạn cuối của MỌI chương trong lô "
-        "(tuyệt đối không bỏ sót chương thứ hai trong lô hay các đoạn đầu/giữa/cuối chương); "
-        "diễn đạt suy nghĩ nội bộ cô đọng, không viết thuyết minh dài cho đoạn đã đúng, "
-        "tập trung toàn bộ sự chú ý vào việc phát hiện đủ mọi lỗi NGHIÊM TRỌNG thuộc đúng 7 mã sau: "
+        "(tuyệt đối không bỏ sót chương thứ hai trong lô hay các đoạn đầu/giữa/cuối chương). "
+        "Ghi các lỗi nghiêm trọng vào `defects` theo đúng 7 mã sau: "
         f"[{codes_str}].\n"
-        "Danh mục kiểm tra bắt buộc:\n"
-        "1. `major_mistranslation`: dịch sai nghĩa thành ngữ/điển cố/ẩn dụ/động từ/mệnh đề, dịch đoán chữ"
+        "Nhóm A — Chuẩn nghĩa & thuật ngữ miền (bắt buộc kiểm tra kỹ):\n"
+        "1. `major_mistranslation`: dịch sai nghĩa thành ngữ/cụm 4 chữ ghép chữ nghĩa đen (calque, "
+        "ví dụ `碧空白云` = `trời xanh mây trắng`, không ghép rời `mây xanh biếc trắng`), "
+        "dịch thô động từ/thuật ngữ tu luyện (`吞吐` linh khí/nguyệt hoa = `thôn thổ / hít thở hấp thu`, "
+        "phân biệt `筋肉` = `gân thịt / cân nhục` với `骨` = `cốt`), phạm vi bổ nghĩa danh từ/lượng từ "
+        "(`新弟子谷` = `Tân Đệ Tử Cốc`, `六部功诀` = `sáu bộ công quyết`), mốc thời gian "
+        "(`还没 + V` = `vẫn chưa V`, không tự thêm `xong`), hướng hành động "
+        "(`把 X 的钱省下来` = `tiết kiệm khoản tiền vốn chi cho X`), dịch đoán chữ"
         + archaic_mistranslation_note
-        + "2. `negation_flip`: đảo ngược phủ định/khẳng định.\n"
+        + "2. `negation_flip`: đảo ngược phủ định/khẳng định; đặc biệt từ nối chuyển ý `否则` đầu vế phải "
+        "tách rõ `Bằng không,` (có dấu phẩy, tránh viết `Nếu không...` dính liền gây hiểu ngược).\n"
         "3. `role_reversal`: nhầm chủ-tân, nhầm vai nhân vật hoặc người nói.\n"
         "4. `wrong_canonical_name`: sai tên nhân vật, địa danh, tông môn, công pháp so với `<glossary>`, "
-        "dịch bất nhất cùng một tên riêng thành hai cách gọi khác nhau trong chương, hoặc dịch nhầm tên riêng thành danh từ thường / danh từ thường thành tên riêng.\n"
+        "dịch sai âm Hán-Việt hoặc bất nhất cùng một tên riêng trong chương, hoặc dịch nhầm tên riêng thành danh từ thường / ngược lại.\n"
         "5. `number_unit_error`: sai con số, thứ tự, đơn vị (vạn/nghìn/trăm, thời gian, số lượng, cảnh giới); "
         "KHÔNG coi số thứ tự chương ở dòng tiêu đề L1 `# Chương <id>:` là lỗi dù dòng s1 nguyên tác đánh số chương khác.\n"
         "6. `bracket_payload_error`: kiểm tra TỪNG cặp `【…】` → `[…]`, đảm bảo đủ cặp, dịch ĐÚNG nghĩa và ĐÚNG mọi con số bên trong `[…]`.\n"
         "7. `major_omission_or_hallucination`: bỏ sót câu/ý quan trọng hoặc thêm tình tiết không có trong nguyên tác; "
         "kiểm tra đủ mọi vế trong câu dài nhiều mệnh đề để phát hiện vế câu bị bỏ sót hoặc ghép nhầm chủ-vị giữa hai vế liền kề.\n"
         + style_exception_note
-        + "Với mỗi chương có lỗi nghiêm trọng, trả về `patches` đúng số dòng 1-indexed `n` từ tiền tố `L<n>:` "
+        + rescue_block
+        + "Với mỗi chương cần sửa, trả về `patches` đúng số dòng 1-indexed `n` từ tiền tố `L<n>:` "
         "(KHÔNG kèm tiền tố `L<n>:` trong `text`; giữ nguyên định dạng, bảo toàn `[…]` và số liệu, không để sót chữ Hán"
         + archaic_patch_guard
         + "). "
         "Bắt buộc ghi `checked_last_region` đúng bằng mã vùng `r<N>` cuối cùng đã kiểm tra của từng chương. "
-        "Chương sạch trả `defects: [], patches: []`. "
+        "Chương sạch và đã mượt trả `defects: [], patches: []`. "
         'Chỉ trả JSON nghiêm ngặt: {"chapters": {"<chapter_id>": '
         '{"checked_last_region": "r<N>", '
         '"defects": [{"code": "<1 trong 7 mã>", "line": <int>, "source_ids": ["s1"]}], '
@@ -1103,15 +1129,15 @@ def audit_easy_batch_in_memory(
     raw_ch_results = res_body.get("chapters")
     ch_results = dict(raw_ch_results) if isinstance(raw_ch_results, dict) else {}
 
-    # Enforce checked_last_region coverage check for multi-chapter batches (>= 2 chapters)
+    # Enforce checked_last_region coverage check for both single- and multi-chapter batches
     incomplete_chs: list[dict[str, Any]] = []
     for ch in batch:
         cid = int(ch["chapter_id"])
         ch_out = ch_results.get(str(cid)) or ch_results.get(cid)
-        missing_key = len(batch) >= 2 and not isinstance(ch_out, dict)
+        missing_key = len(batch) >= 1 and not isinstance(ch_out, dict)
         last_r_id = last_regions.get(cid)
         bad_last_region = (
-            len(batch) >= 2
+            len(batch) >= 1
             and last_r_id is not None
             and (
                 not isinstance(ch_out, dict)
@@ -1155,7 +1181,7 @@ def audit_easy_batch_in_memory(
         if isinstance(r_out, dict):
             ch_results[str(r_cid)] = r_out
 
-    outliers: list[tuple[dict[str, Any], str, bool, list[Any]]] = []
+    outliers: list[tuple[dict[str, Any], str, bool, list[Any], str]] = []
     pass1_meta: dict[int, tuple[bool, list[Any]]] = {}
     for ch in batch:
         cid = int(ch["chapter_id"])
@@ -1195,10 +1221,23 @@ def audit_easy_batch_in_memory(
             had_patches=has_patches,
             validated=validated,
         ):
-            outliers.append((ch, cur_vi, has_patches, defects))
+            reasons: list[str] = []
+            if _has_bracket_deficit(ch["raw"], cur_vi):
+                reasons.append(
+                    "Vẫn còn thiếu cặp ngoặc `[…]` hoặc con số bên trong `[…]` so với `【…】` ở nguyên tác; bắt buộc khôi phục đầy đủ."
+                )
+            if dropped > 0:
+                reasons.append(
+                    f"Ở lượt trước có {dropped} dòng patch bị loại do lỗi định dạng/sót chữ Hán/đại từ hiện đại/làm giảm ngoặc; hãy sửa lại sạch bằng tiếng Việt chuẩn."
+                )
+            elif has_patches and validated is None:
+                reasons.append(
+                    "Toàn bộ patch ở lượt trước bị bộ lọc từ chối; hãy kiểm tra kỹ lại dòng lỗi, không sót chữ Hán, giữ nguyên `[…]` và đại từ phù hợp."
+                )
+            outliers.append((ch, cur_vi, has_patches, defects, " ".join(reasons)))
 
-    # Pass 2 single-chapter polish strictly for outlier chapters using post-Pass-1 text
-    for out_ch, cur_vi, _has_patches, _defects in outliers:
+    # Pass 2 single-chapter rescue strictly for bracket deficits or dropped/rejected patches
+    for out_ch, cur_vi, _has_patches, _defects, rescue_note in outliers:
         o_cid = int(out_ch["chapter_id"])
         polish_ch = {
             "chapter_id": o_cid,
@@ -1213,6 +1252,7 @@ def audit_easy_batch_in_memory(
             style_name=style_name,
             tone=tone,
             chapter_revisions=chapter_revisions,
+            rescue_note=rescue_note,
         )
         p2_resp = agy_batch_call(
             p2_prompt,

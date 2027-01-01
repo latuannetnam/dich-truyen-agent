@@ -15,24 +15,31 @@ from dich_truyen_agent.orchestrator.final_qa import (
 
 def test_defaults_use_two_chapter_batches_and_enforce_checked_last_region():
     assert DEFAULT_QA_BATCH_MAX_CHAPTERS == 2
-    assert DEFAULT_QA_BATCH_MAX_CJK == DEFAULT_QA_BATCH_PAIR_MAX_CJK
-    # Short chapters (3 * 1800 = 5400 <= 6000) merge the orphan tail into [3, 4, 5]
+    assert DEFAULT_QA_BATCH_MAX_CJK == DEFAULT_QA_BATCH_PAIR_MAX_CJK == 3_600
+    # Very short chapters (3 * 1200 = 3600 <= 3600) merge the orphan tail into [3, 4, 5]
+    very_short_chs = [
+        {"chapter_id": i, "cjk": 1200, "is_note": False} for i in range(1, 6)
+    ]
+    assert [
+        [c["chapter_id"] for c in b] for b in batch_easy_chapters_for_qa(very_short_chs)
+    ] == [
+        [1, 2],
+        [3, 4, 5],
+    ]
+    # Short chapters (2 * 1800 = 3600, 3 * 1800 = 5400 > 3600) pair without merging tail
     short_chs = [{"chapter_id": i, "cjk": 1800, "is_note": False} for i in range(1, 6)]
     assert [
         [c["chapter_id"] for c in b] for b in batch_easy_chapters_for_qa(short_chs)
     ] == [
         [1, 2],
-        [3, 4, 5],
-    ]
-    # Longer chapters (3 * 2500 = 7500 > 6000) keep [1, 2], [3, 4], [5]
-    long_chs = [{"chapter_id": i, "cjk": 2500, "is_note": False} for i in range(1, 6)]
-    assert [
-        [c["chapter_id"] for c in b] for b in batch_easy_chapters_for_qa(long_chs)
-    ] == [
-        [1, 2],
         [3, 4],
         [5],
     ]
+    # Typical chapters (2200 CJK: 2 * 2200 = 4400 > 3600) audit 1-on-1
+    normal_chs = [{"chapter_id": i, "cjk": 2200, "is_note": False} for i in range(1, 6)]
+    assert [
+        [c["chapter_id"] for c in b] for b in batch_easy_chapters_for_qa(normal_chs)
+    ] == [[1], [2], [3], [4], [5]]
 
 
 def test_validate_bilingual_patch_with_meta_salvages_valid_lines_and_prevents_bracket_regression():
@@ -184,12 +191,80 @@ def test_audit_easy_batch_in_memory_genre_prompt_2ch_retry_and_outlier_pass2():
     assert "mạt thế" in prompts[0][1].lower()
     assert "tiên hiệp" not in prompts[0][1].lower()
     assert "夫人者" not in prompts[0][1]
-    assert res["patched_texts"][2].endswith("Hắn cầm đúng 3 khẩu súng trường.")
+    assert res["patched_texts"][2].endswith("Hắn cầm 3 khẩu súng.")
     assert 1 in res["audited_cids"] and 2 in res["audited_cids"]
     phases = [p for p, _ in prompts]
     assert "final_qa_retry_2" in phases
-    assert "final_qa_outlier_polish_2" in phases
+    # Cleanly patched 6-defect chapter MUST NOT waste a redundant Pass-2 call
+    assert "final_qa_outlier_polish_2" not in phases
     assert "final_qa_outlier_polish_1" not in phases
+
+
+def test_single_chapter_batch_enforces_checked_last_region_retry():
+    phases: list[str] = []
+    batch = [
+        {
+            "chapter_id": 10,
+            "raw": "碧空白云。",
+            "vi": "# Chương 10: Trời\n\nMây xanh biếc trắng.",
+            "cjk": 2200,
+            "is_note": False,
+        }
+    ]
+    last_r = _format_interleaved_bilingual_with_last_region(
+        batch[0]["raw"], batch[0]["vi"]
+    )[1]
+
+    def fake_agy(prompt: str, *, model: str, phase: str) -> dict[str, Any]:
+        del prompt, model
+        phases.append(phase)
+        if phase == "final_qa_batch_1":
+            return {
+                "status": "ok",
+                "duration_seconds": 0.5,
+                "usage": {
+                    "input_tokens": 100,
+                    "cache_read_tokens": 0,
+                    "output_tokens": 10,
+                },
+                "result": {
+                    "chapters": {
+                        "10": {
+                            "checked_last_region": "r0",
+                            "defects": [],
+                            "patches": [],
+                        }
+                    }
+                },
+            }
+        return {
+            "status": "ok",
+            "duration_seconds": 0.5,
+            "usage": {"input_tokens": 100, "cache_read_tokens": 0, "output_tokens": 20},
+            "result": {
+                "chapters": {
+                    "10": {
+                        "checked_last_region": last_r,
+                        "defects": [],
+                        "patches": [{"line": 3, "text": "Trời xanh mây trắng."}],
+                    }
+                }
+            },
+        }
+
+    res = audit_easy_batch_in_memory(
+        batch,
+        gloss_excerpt="",
+        rejected_aliases=set(),
+        style_name="tien_hiep",
+        tone="archaic",
+        agy_batch_call=fake_agy,
+        model="gemini-4-neon-medium",
+        batch_id=1,
+    )
+    assert res["status"] == "ok"
+    assert phases == ["final_qa_batch_1", "final_qa_retry_10"]
+    assert res["patched_texts"][10].endswith("Trời xanh mây trắng.")
 
 
 def test_outlier_pass2_triggers_on_bracket_deficit_and_dropped_patch_not_clean_chapter():
@@ -262,6 +337,8 @@ def test_outlier_pass2_triggers_on_bracket_deficit_and_dropped_patch_not_clean_c
                 },
             }
         if phase == "final_qa_outlier_polish_2":
+            assert "<rescue_context>" in prompt
+            assert "ngoặc" in prompt
             return {
                 "status": "ok",
                 "duration_seconds": 0.4,
@@ -334,6 +411,8 @@ def test_outlier_pass2_triggers_on_bracket_deficit_and_dropped_patch_not_clean_c
                 },
             }
         if phase == "final_qa_outlier_polish_3":
+            assert "<rescue_context>" in prompt
+            assert "1 dòng patch bị loại" in prompt
             return {
                 "status": "ok",
                 "duration_seconds": 0.4,

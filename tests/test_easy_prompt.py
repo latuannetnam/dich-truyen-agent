@@ -346,3 +346,31 @@ def test_has_severe_bracket_collapse_thresholds():
     assert has_severe_bracket_collapse(raw_58, vi(55)) is True  # 3 missing
     assert has_severe_bracket_collapse(raw_58, vi(20)) is True  # 38 missing
     assert has_severe_bracket_collapse("普通正文。", "Đoạn văn thường.") is False
+
+
+def test_plan_easy_includes_anti_calque_rules_for_prose_only():
+    from dich_truyen_agent.orchestrator.easy_prompt import plan_easy
+
+    prose_plan = plan_easy(
+        "第一章 碧空白云\n他吞吐月华，修炼筋肉。",
+        1,
+        {"style": {"name": "tien_hiep", "tone": "archaic"}, "glossary": {}},
+        16384,
+    )
+    prose_sys = prose_plan[0]["messages"][0]["content"]
+    assert "CHỐNG GHÉP CHỮ NGHĨA ĐEN" in prose_sys
+    assert "碧空白云" in prose_sys
+    assert "否则" in prose_sys
+
+    note_plan = plan_easy(
+        "更新通知\n明天早上8:00更新两章。",
+        2,
+        {
+            "style": {"name": "tien_hiep", "tone": "archaic"},
+            "glossary": {},
+            "note": True,
+        },
+        16384,
+    )
+    note_sys = note_plan[0]["messages"][0]["content"]
+    assert "CHỐNG GHÉP CHỮ NGHĨA ĐEN" not in note_sys
