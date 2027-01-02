@@ -171,8 +171,8 @@ def test_package_version_and_quota_validation(tmp_path: Path) -> None:
     import dich_truyen_agent
     from dich_truyen_agent.models import CrawlSettings, TranslationSettings
 
-    assert dich_truyen_agent.__version__ == "2.13.0"
-    assert CrawlSettings().user_agent == "dich-truyen-agent/2.13.0"
+    assert dich_truyen_agent.__version__ == "2.13.3"
+    assert CrawlSettings().user_agent == "dich-truyen-agent/2.13.3"
     assert TranslationSettings().glossary_snapshot_interval == 50
 
     with pytest.raises(ValueError):
@@ -464,8 +464,8 @@ def test_v2113_metadata_and_old_policy(
     env = tmp_path / ".env"
     env.write_text("", encoding="utf-8")
 
-    assert dich_truyen_agent.__version__ == "2.13.0"
-    assert CrawlSettings().user_agent == "dich-truyen-agent/2.13.0"
+    assert dich_truyen_agent.__version__ == "2.13.3"
+    assert CrawlSettings().user_agent == "dich-truyen-agent/2.13.3"
     assert OrchestratorConfig(workspace_root=tmp_path).engine == "auto"
     assert (
         OrchestratorConfig(workspace_root=tmp_path, engine="agy").hybrid_quality_profile

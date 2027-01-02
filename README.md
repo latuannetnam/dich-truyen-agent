@@ -1,4 +1,4 @@
-# Dich Truyen Agent (v2.13.0)
+# Dich Truyen Agent (v2.13.3)
 
 Dich Truyen Agent is a coding-agent native workflow for crawling Chinese web
 novels, translating them sequentially into literary Vietnamese, checking
@@ -24,12 +24,19 @@ engine/profile remain pinned to `agy`/`legacy-v2112`, and explicit `--engine agy
 remains available as the pure-cloud override (`legacy`, `qa_mode: null`,
 `qa_repair: report`).
 
+Version `2.13.3` keeps all `v2.13` Reader-First defaults unchanged and adds
+event-verified staging zero-padding recovery (`staging_recovery.py`, avoiding
+redundant fallback turns on shorter-padded writes like `chuong-026` →
+`chuong-0026`), explicit `tool_call_count` stream telemetry (`agy_stream.py`),
+and the reusable `v2133` benchmark/audit harness (`tools/hybrid_benchmark/v2133/`).
+
 The project is operated through lightweight Python CLI helpers and generated
 agent harness adapters. It avoids a long-running UI or centralized server, so
 the workspace stays local, resumable, and inspectable.
 
 - **Architecture & ADRs:** [ARCHITECTURE.md](ARCHITECTURE.md) (`v2.13` / `ADR-0001..ADR-0013`)
 - **v2.13 Operational Runbook (Hybrid & Auto Routing):** [docs/runbooks/hybrid-and-auto-operations.md](docs/runbooks/hybrid-and-auto-operations.md)
+- **v2.13.3 Reader-First Cost & Quality Report:** [docs/benchmarks/2027-01-01-v2133-reader-first-cost-and-quality.md](docs/benchmarks/2027-01-01-v2133-reader-first-cost-and-quality.md)
 - **v2.13.1 Streaming QA 45-Chapter Acceptance Report:** [docs/benchmarks/2026-12-30-v2131-streaming-qa-acceptance.md](docs/benchmarks/2026-12-30-v2131-streaming-qa-acceptance.md)
 - **v2.12 45-Chapter Acceptance Report (Historical):** [docs/benchmarks/2026-12-28-v2120-easy-hybrid-acceptance.md](docs/benchmarks/2026-12-28-v2120-easy-hybrid-acceptance.md)
 

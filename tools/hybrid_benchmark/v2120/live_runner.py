@@ -386,6 +386,7 @@ def _grade_single_blind(
     judge_model: str,
     seed: int,
     glossary_text: str = "",
+    evidence_sink: Callable[..., None] | None = None,
 ) -> dict[str, dict[str, Any]]:
     # Deduplicate identical candidate text hashes per §7 so each unique text is graded once.
     hash_to_names: dict[str, list[str]] = {}
@@ -525,6 +526,14 @@ def _grade_single_blind(
                 resolved = rate(
                     {"reviews": [r1[ok_id], r2[ok_id]], "adjudication": None}, label
                 )
+        if evidence_sink is not None:
+            evidence_sink(
+                h,
+                r1.get(ok_id),
+                r2.get(ok_id),
+                (judge_cache or {}).get(ok_id) if resolved.get("adjudicated") else None,
+                dict(resolved),
+            )
         for real_name in hash_to_names[h]:
             results[real_name] = dict(resolved)
     return results

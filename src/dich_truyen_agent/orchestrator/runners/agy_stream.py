@@ -56,6 +56,7 @@ class AgyStreamSession:
         self.model = model
         self.default_timeout_seconds = default_timeout_seconds
         self.on_event = on_event
+        self.turn_observer: Callable[[str, Any], None] | None = None
 
         ts = datetime.now(UTC).strftime("%Y%m%d_%H%M%S_%f")
         self.stdout_path = self.log_dir / f"stream_{ts}_stdout.ndjson"
@@ -197,6 +198,13 @@ class AgyStreamSession:
         except Exception:
             pass
 
+    def _observe_turn(self, event: str, value: Any) -> None:
+        if self.turn_observer is not None:
+            try:
+                self.turn_observer(event, value)
+            except Exception:
+                pass
+
     @staticmethod
     def _non_neg_int(val: Any) -> int:
         if val is None or isinstance(val, bool):
@@ -227,6 +235,18 @@ class AgyStreamSession:
         self, prompt: str, *, timeout_seconds: float | None = None
     ) -> HarnessRunResult:
         """Send one prompt turn over stdin NDJSON and block until its `result` event."""
+        if self.turn_observer is None:
+            return self._send_turn(prompt, timeout_seconds=timeout_seconds)
+        result = None
+        try:
+            result = self._send_turn(prompt, timeout_seconds=timeout_seconds)
+            return result
+        finally:
+            self._observe_turn("finished", result)
+
+    def _send_turn(
+        self, prompt: str, *, timeout_seconds: float | None = None
+    ) -> HarnessRunResult:
         if self._closed:
             raise RuntimeError("AgyStreamSession is already closed")
 
@@ -240,6 +260,9 @@ class AgyStreamSession:
             {"event": "user", "message": {"content": prompt}},
             ensure_ascii=False,
         )
+        if self.turn_observer is not None:
+            # A benchmark must reserve this turn before any prompt bytes can leave.
+            self.turn_observer("send", started_at)
         try:
             self._proc.stdin.write(payload + "\n")
             self._proc.stdin.flush()
@@ -259,6 +282,7 @@ class AgyStreamSession:
 
         step_count = 0
         llm_call_count = 0
+        tool_call_count = 0
         last_context_tokens: int | None = None
         seen_done_steps: set[int] = set()
         deadline = time.monotonic() + effective_timeout
@@ -334,6 +358,8 @@ class AgyStreamSession:
                             u_out = self._non_neg_int(su_usage.get("output_tokens"))
                             if u_in > 0 or u_cr > 0:
                                 last_context_tokens = u_in + u_cr + u_out
+                    elif is_new_done and su.get("step_type") == "tool":
+                        tool_call_count += 1
                 self._emit_event(evt)
             elif etype == "result":
                 raw_res = evt.get("result")
@@ -343,6 +369,7 @@ class AgyStreamSession:
                     res.get("conversation_id") or self.conversation_id
                 )
                 status = str(res.get("status", "ERROR"))
+                self._observe_turn("raw_usage", res.get("usage"))
                 delta_usage, cum_usage, delta_dur = self._compute_turn_deltas(res)
 
                 raw_err_msg = res.get("error")
@@ -383,6 +410,7 @@ class AgyStreamSession:
                         "duration_seconds": delta_dur,
                         "step_count": step_count,
                         "llm_call_count": llm_call_count,
+                        "tool_call_count": tool_call_count,
                         "context_tokens": last_context_tokens,
                         "model": self.model,
                         "error": scrubbed_err_msg,

@@ -393,10 +393,12 @@ class HybridTranslationPipeline:
         observer: Callable[..., None] | None = None,
         easy_monitor_runner: Any = None,
         streaming_qa_coordinator: Any = None,
+        stage_hook: Any = None,
     ) -> None:
         self.observer = observer
         self.easy_monitor_runner = easy_monitor_runner
         self.streaming_qa_coordinator = streaming_qa_coordinator
+        self.stage_hook = stage_hook
         self._benchmark_prompt: Callable | None = None
         self._prompt_meta: dict = {}
         self.config = config
@@ -1004,64 +1006,118 @@ class HybridTranslationPipeline:
                 attempt=attempt,
                 seed_chapters=self.config.seed_chapters,
             )
-            q_stop = self._check_agy_quota("translate", model)
-            if q_stop is not None:
-                if self.balanced and _is_pause_stop(q_stop):
-                    self._save_whole_pause(route, attempt)
-                return False, q_stop
-            reserve_err = self._reserve_attempt(chapter_id)
-            if reserve_err is not None:
-                return False, reserve_err
-            if self.balanced and resume_attempt is not None:
-                self._whole_pause_path(chapter_id).unlink(missing_ok=True)
-                resume_attempt = None
             staged_txt, staged_yaml = get_staging_paths(
                 self.paths, chapter_id, run_id=self.config.run_id, attempt=attempt
             )
-            staged_txt.parent.mkdir(parents=True, exist_ok=True)
-            staged_txt.unlink(missing_ok=True)
-            staged_yaml.unlink(missing_ok=True)
-            prompt = _build_translation_prompt(
-                project_root=project_root,
-                chapter_id=chapter_id,
-                work_data=work_for_prompt,
-                staged_txt=staged_txt,
-                staged_yaml=staged_yaml,
-                include_persona=True,
-                last_err=last_err,
-            )
-            if hasattr(self.agy_runner, "open_translation_session"):
-                sess = self.agy_runner.open_translation_session(
-                    workspace=self.workspace_root,
-                    model=model,
-                    run_id=self.config.run_id,
-                    timeout_seconds=self.config.translation_timeout_seconds,
-                )
+            recovered_before = False
+            if self.stage_hook is not None:
                 try:
-                    res = sess.send_turn(
-                        prompt, timeout_seconds=self.config.translation_timeout_seconds
+                    pre_action = self.stage_hook.before_attempt(
+                        self.paths,
+                        run_id=self.config.run_id,
+                        chapter_id=chapter_id,
+                        attempt=attempt,
+                        staged_txt=staged_txt,
+                        staged_yaml=staged_yaml,
                     )
-                finally:
-                    sess.close()
+                    recovered_before = pre_action == "recovered"
+                except Exception as exc:
+                    return False, _blocked(
+                        str(exc), "staging_recovery_reconciliation_required"
+                    )
+            if recovered_before:
+                res = None
+                turn_ok = True
             else:
-                res = self.agy_runner.run_phase(
-                    phase="chapter_translation",
-                    workspace=self.workspace_root,
-                    prompt=prompt,
-                    model=model,
-                    timeout_seconds=self.config.translation_timeout_seconds,
+                q_stop = self._check_agy_quota("translate", model)
+                if q_stop is not None:
+                    if self.balanced and _is_pause_stop(q_stop):
+                        self._save_whole_pause(route, attempt)
+                    return False, q_stop
+                reserve_err = self._reserve_attempt(chapter_id)
+                if reserve_err is not None:
+                    return False, reserve_err
+                if self.balanced and resume_attempt is not None:
+                    self._whole_pause_path(chapter_id).unlink(missing_ok=True)
+                    resume_attempt = None
+                staged_txt.parent.mkdir(parents=True, exist_ok=True)
+                staged_txt.unlink(missing_ok=True)
+                staged_yaml.unlink(missing_ok=True)
+                prompt = _build_translation_prompt(
+                    project_root=project_root,
+                    chapter_id=chapter_id,
+                    work_data=work_for_prompt,
+                    staged_txt=staged_txt,
+                    staged_yaml=staged_yaml,
+                    include_persona=True,
+                    last_err=last_err,
                 )
-            turn_ok = (
-                getattr(res, "exit_code", 0) == 0
-                and not getattr(res, "timed_out", False)
-                and not getattr(res, "cancelled", False)
-            )
-            if (
-                self.balanced
-                and isinstance(getattr(res, "data", None), dict)
-                and res.data.get("status") == "ERROR"
-            ):
-                turn_ok = False
+                if hasattr(self.agy_runner, "open_translation_session"):
+                    on_event = (
+                        self.stage_hook.prepare_turn(
+                            self.paths,
+                            run_id=self.config.run_id,
+                            chapter_id=chapter_id,
+                            attempt=attempt,
+                            worker_cwd=project_root,
+                        )
+                        if self.stage_hook is not None
+                        else None
+                    )
+                    sess_kwargs: dict[str, Any] = {
+                        "workspace": self.workspace_root,
+                        "model": model,
+                        "run_id": self.config.run_id,
+                        "timeout_seconds": self.config.translation_timeout_seconds,
+                    }
+                    if on_event is not None:
+                        sess_kwargs["on_event"] = on_event
+                    sess = self.agy_runner.open_translation_session(**sess_kwargs)
+                    try:
+                        res = sess.send_turn(
+                            prompt,
+                            timeout_seconds=self.config.translation_timeout_seconds,
+                        )
+                    finally:
+                        sess.close()
+                else:
+                    res = self.agy_runner.run_phase(
+                        phase="chapter_translation",
+                        workspace=self.workspace_root,
+                        prompt=prompt,
+                        model=model,
+                        timeout_seconds=self.config.translation_timeout_seconds,
+                    )
+                turn_ok = (
+                    getattr(res, "exit_code", 0) == 0
+                    and not getattr(res, "timed_out", False)
+                    and not getattr(res, "cancelled", False)
+                )
+                if (
+                    self.balanced
+                    and isinstance(getattr(res, "data", None), dict)
+                    and res.data.get("status") == "ERROR"
+                ):
+                    turn_ok = False
+                if self.stage_hook is not None:
+                    rq_preview = (
+                        is_quota_exhaustion_error(_combine_error_text(res))
+                        if not turn_ok
+                        else False
+                    )
+                    try:
+                        self.stage_hook.after_turn(
+                            res,
+                            run_id=self.config.run_id,
+                            chapter_id=chapter_id,
+                            attempt=attempt,
+                            quota_exhausted=rq_preview,
+                            model=model,
+                        )
+                    except Exception as exc:
+                        return False, _blocked(
+                            str(exc), "staging_recovery_reconciliation_required"
+                        )
             if turn_ok and staged_txt.is_file():
                 record = None
                 if self.balanced:
@@ -1137,6 +1193,14 @@ class HybridTranslationPipeline:
                         )
                     return True, None
                 last_err = prom.reason
+                if self.stage_hook is not None:
+                    self.stage_hook.record_cause(
+                        chapter_id,
+                        "ladder",
+                        "agy_promote_failed",
+                        attempt=attempt,
+                        model=model,
+                    )
                 inv = self._record_agy_invocation(
                     "chapter_translation",
                     res,
@@ -1176,6 +1240,14 @@ class HybridTranslationPipeline:
                 last_err = err_detail or (
                     "staged translation file missing" if turn_ok else "turn failed"
                 )
+                if self.stage_hook is not None:
+                    self.stage_hook.record_cause(
+                        chapter_id,
+                        "ladder",
+                        "agy_staging_missing" if turn_ok else "agy_turn_failed",
+                        attempt=attempt,
+                        model=model,
+                    )
                 inv = self._record_agy_invocation(
                     "chapter_translation",
                     res,

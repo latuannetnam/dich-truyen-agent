@@ -90,6 +90,10 @@ class WorkspaceLock:
         self.lock_path = lock_path
         self._file: Any = None
 
+    @property
+    def is_held(self) -> bool:
+        return self._file is not None
+
     def acquire(self) -> bool:
         self.lock_path.parent.mkdir(parents=True, exist_ok=True)
         try:
@@ -267,6 +271,33 @@ class BookOrchestrator:
             return self._supervise_quota_wait(workspace_root, outcome)
         return outcome
 
+    def _effective_hybrid_factory(
+        self,
+        workspace_root: Path,
+        run_dir: Path,
+        ext_lock: WorkspaceLock | None,
+    ) -> Callable[..., Any] | None:
+        if self.hybrid_factory is not None:
+            return self.hybrid_factory
+        if ext_lock is None or not isinstance(self.runner, AgyRunner):
+            return None
+        from dich_truyen_agent.orchestrator.hybrid import HybridTranslationPipeline
+        from dich_truyen_agent.orchestrator.staging_recovery import StagingRecoveryHook
+
+        hook = StagingRecoveryHook(
+            workspace_root=workspace_root,
+            run_dir=run_dir,
+            lock_checker=lambda: ext_lock.is_held,
+            mode="recover",
+            record_causes=False,
+        )
+
+        def _factory(**kwargs: Any) -> HybridTranslationPipeline:
+            kwargs.setdefault("stage_hook", hook)
+            return HybridTranslationPipeline(**kwargs)
+
+        return _factory
+
     def _run_once_start(self, config: OrchestratorConfig) -> RunOutcome:
         workspace_root = config.workspace_root
         ext_lock, legacy_lock = self._acquire_locks(workspace_root)
@@ -282,7 +313,7 @@ class BookOrchestrator:
             )
 
         try:
-            return self._execute_start(config)
+            return self._execute_start(config, ext_lock=ext_lock)
         finally:
             self._release_locks(ext_lock, legacy_lock)
 
@@ -301,7 +332,12 @@ class BookOrchestrator:
         except Exception:
             return None
 
-    def _execute_start(self, config: OrchestratorConfig) -> RunOutcome:
+    def _execute_start(
+        self,
+        config: OrchestratorConfig,
+        *,
+        ext_lock: WorkspaceLock | None = None,
+    ) -> RunOutcome:
         workspace_root = config.workspace_root
         paths = workspace_paths(workspace_root.parent, workspace_root.name)
 
@@ -575,7 +611,9 @@ class BookOrchestrator:
             tracer=tracer,
             quota_guard=self.quota_guard,
             hybrid_observer=self.hybrid_observer,
-            hybrid_factory=self.hybrid_factory,
+            hybrid_factory=self._effective_hybrid_factory(
+                workspace_root, run_dir, ext_lock
+            ),
         )
 
         try:
@@ -1127,7 +1165,9 @@ class BookOrchestrator:
                 tracer=tracer,
                 quota_guard=self.quota_guard,
                 hybrid_observer=self.hybrid_observer,
-                hybrid_factory=self.hybrid_factory,
+                hybrid_factory=self._effective_hybrid_factory(
+                    workspace_root, run_dir, ext_lock
+                ),
             )
 
             thread_config = {"configurable": {"thread_id": run_id}}

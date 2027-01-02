@@ -1,3 +1,3 @@
 """Deterministic helpers for the Dich Truyen Agent workflow."""
 
-__version__ = "2.13.0"
+__version__ = "2.13.3"

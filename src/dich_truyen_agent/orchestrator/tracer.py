@@ -343,6 +343,154 @@ def _quality_event(event: dict, run_id: str) -> dict:
     return row
 
 
+_TURN_ENUMS = {
+    "category": {
+        "production",
+        "quota",
+        "grader",
+        "shadow",
+        "replay",
+        "local",
+        "manual",
+    },
+    "phase": {
+        "crawl",
+        "profile_repair",
+        "metadata_translation",
+        "metadata",
+        "chapter_translation",
+        "translate",
+        "qa",
+        "export",
+        "source_review",
+    },
+    "subphase": {
+        "unknown",
+        "metadata",
+        "profile_repair",
+        "seed",
+        "bulk",
+        "glossary",
+        "verify",
+        "monitor",
+        "retry",
+        "fallback",
+        "pass1",
+        "pass2",
+        "rescue",
+        "shadow",
+        "grader",
+    },
+    "reason": {
+        "unknown",
+        "local_repair",
+        "numeric",
+        "brackets",
+        "residue",
+        "length",
+        "glossary",
+        "monitor",
+        "technical",
+        "timeout",
+        "staging",
+        "verify",
+        "quota",
+        "rotation",
+        "fallback",
+        "recitation",
+        "context",
+        "none",
+    },
+}
+_TURN_ID = re.compile(r"[A-Za-z0-9_-]{1,128}", re.ASCII)
+_TURN_HASH = re.compile(r"[a-f0-9]{64}", re.ASCII)
+
+
+def _turn_count(value: Any) -> bool:
+    return type(value) is int and 0 <= value < 2**63
+
+
+def turn_usage_metadata(event: dict) -> dict:
+    """Project benchmark context onto bounded enums, identifiers and counters."""
+    row = {}
+    for key, choices in _TURN_ENUMS.items():
+        value = event.get(key)
+        if isinstance(value, str) and value in choices:
+            row[key] = value
+    for key in ("worker", "batch_id", "attempt"):
+        value = event.get(key)
+        if _turn_count(value):
+            row[key] = value
+    chapters = event.get("chapter_ids")
+    if (
+        isinstance(chapters, (list, tuple))
+        and len(chapters) <= 1024
+        and all(_turn_count(chapter) for chapter in chapters)
+    ):
+        row["chapter_ids"] = list(chapters)
+    chain = event.get("reason_chain")
+    if (
+        isinstance(chain, (list, tuple))
+        and len(chain) <= 32
+        and all(
+            isinstance(reason, str) and reason in _TURN_ENUMS["reason"]
+            for reason in chain
+        )
+    ):
+        row["reason_chain"] = list(chain)
+    model = event.get("model")
+    if (
+        isinstance(model, str)
+        and _TURN_ID.fullmatch(model)
+        and scrub_sensitive_text(model) == model
+    ):
+        row["model"] = model
+    config = event.get("config_sha256")
+    if isinstance(config, str) and _TURN_HASH.fullmatch(config):
+        row["config_sha256"] = config
+    return row
+
+
+def _native_turn_event(event: dict, run_id: str) -> dict:
+    if not _TURN_ID.fullmatch(run_id) or scrub_sensitive_text(run_id) != run_id:
+        raise ValueError("invalid turn run ID")
+    row = turn_usage_metadata(event)
+    row.update(schema_version=1, run_id=run_id)
+    for key in ("session", "turn"):
+        value = event.get(key)
+        if not _turn_count(value) or value == 0:
+            raise ValueError("invalid turn identifier")
+        row[key] = value
+    status = event.get("status")
+    if status not in ("success", "failed", "cancelled", "timeout", "unknown"):
+        raise ValueError("invalid turn status")
+    row["status"] = status
+    row["started_at"] = datetime.fromisoformat(event["started_at"]).isoformat()
+    seconds = event.get("wall_seconds")
+    if type(seconds) in (int, float) and 0 <= seconds < 2**63:
+        row["wall_seconds"] = seconds
+    for key in ("llm_calls", "tool_calls", "context_tokens", "first_cache_read_tokens"):
+        value = event.get(key)
+        row[key] = value if _turn_count(value) else None
+    usage = event.get("usage")
+    row["usage"] = None
+    if (
+        event.get("usage_unknown") is False
+        and isinstance(usage, dict)
+        and all(
+            _turn_count(usage.get(key))
+            for key in _USAGE_KEYS
+            if key != "thinking_tokens"
+        )
+        and usage["input_tokens"] + usage["output_tokens"] == usage["total_tokens"]
+    ):
+        row["usage"] = {
+            key: usage[key] for key in _USAGE_KEYS if _turn_count(usage.get(key))
+        }
+    row["usage_unknown"] = row["usage"] is None
+    return row
+
+
 class ActivityTracer:
     """Manages the run directory, bounded log allocation, and atomic run_summary.json updates."""
 
@@ -415,6 +563,15 @@ class ActivityTracer:
                 self.summary.cache_hit_ratio = round(cr / max(1, inp + cr), 4)
 
             self._write_summary_locked()
+
+    def record_native_turn(self, event: dict) -> None:
+        """Persist benchmark usage without mutating the invocation summary."""
+        if threading.current_thread() is not threading.main_thread():
+            raise RuntimeError("turn usage must be persisted by the main thread")
+        with self._lock:
+            row = _native_turn_event(event, self.summary.run_id)
+            with (self.run_dir / "turns.jsonl").open("a", encoding="utf-8") as stream:
+                stream.write(json.dumps(row) + "\n")
 
     def record_quality(self, event: dict) -> None:
         """Append a decision without charging invocation usage a second time."""
